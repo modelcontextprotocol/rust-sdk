@@ -23,16 +23,42 @@ use tracing_subscriber::prelude::*;
 
 const MAX: usize = 4 * 1024;
 
-#[derive(Clone, Default)]
+thread_local! {
+    static OVERSIZED_LINE_LOGS: std::cell::RefCell<Option<Arc<AtomicUsize>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Counts the oversized line logs of the test thread that called `capture`.
+///
+/// One global subscriber serves every test. A subscriber set per thread with
+/// `set_default` is not enough here: tests run in parallel, and a test on a
+/// thread without a subscriber can cache the log's call site as never wanted,
+/// so the event is not seen and the count is flaky.
+#[derive(Clone)]
 struct OversizedLineLogs(Arc<AtomicUsize>);
 
 impl OversizedLineLogs {
+    fn capture() -> Self {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            tracing::subscriber::set_global_default(
+                tracing_subscriber::registry().with(CountOversizedLineLogs),
+            )
+            .expect("no other global subscriber in this test binary");
+        });
+        let count = Arc::new(AtomicUsize::new(0));
+        OVERSIZED_LINE_LOGS.with(|logs| *logs.borrow_mut() = Some(count.clone()));
+        Self(count)
+    }
+
     fn count(&self) -> usize {
         self.0.load(Ordering::Relaxed)
     }
 }
 
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for OversizedLineLogs {
+struct CountOversizedLineLogs;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CountOversizedLineLogs {
     fn on_event(
         &self,
         event: &tracing::Event<'_>,
@@ -43,7 +69,11 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for OversizedLineLogs 
             && *metadata.level() == tracing::Level::ERROR
             && metadata.fields().field("max_line_length").is_some()
         {
-            self.0.fetch_add(1, Ordering::Relaxed);
+            OVERSIZED_LINE_LOGS.with(|logs| {
+                if let Some(count) = logs.borrow().as_ref() {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+            });
         }
     }
 }
@@ -146,9 +176,7 @@ async fn oversized_request_recovers_an_escaped_string_id() {
 
 #[tokio::test]
 async fn oversized_request_id_survives_cancellation_while_discarding() {
-    let logs = OversizedLineLogs::default();
-    let _guard =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+    let logs = OversizedLineLogs::capture();
 
     let (peer, mut transport) = transport_with_replies(MAX);
     let (mut peer_read, mut peer_write) = tokio::io::split(peer);
@@ -209,9 +237,7 @@ async fn oversized_request_id_survives_cancellation_while_discarding() {
 #[case::terminated(true)]
 #[tokio::test]
 async fn oversized_line_is_logged_once_when_peer_closes(#[case] terminated: bool) {
-    let logs = OversizedLineLogs::default();
-    let _guard =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+    let logs = OversizedLineLogs::capture();
     let (mut peer, mut transport) = transport(MAX);
 
     peer.write_all(padded_request(53, MAX + 1).as_bytes())
