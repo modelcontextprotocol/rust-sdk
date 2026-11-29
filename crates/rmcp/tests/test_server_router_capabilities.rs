@@ -16,6 +16,24 @@ struct DefaultHandler;
 
 impl ServerHandler for DefaultHandler {}
 
+struct ToolsOnlyHandler;
+
+impl ServerHandler for ToolsOnlyHandler {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+}
+
+struct FalseListChangedHandler;
+
+impl ServerHandler for FalseListChangedHandler {
+    fn get_info(&self) -> ServerConfig {
+        let mut capabilities = ServerCapabilities::builder().enable_tools().build();
+        capabilities.tools.as_mut().unwrap().list_changed = Some(false);
+        ServerConfig::new(capabilities)
+    }
+}
+
 struct PreservingHandler;
 
 impl ServerHandler for PreservingHandler {
@@ -144,6 +162,20 @@ async fn router_capabilities_are_advertised_on_both_lifecycle_paths() {
     assert_router_tools(&discover, None);
     assert!(initialize.prompts.is_none());
     assert!(discover.prompts.is_none());
+
+    for with_prompt in [true, false] {
+        let (initialize, discover) =
+            response_capabilities(router(ToolsOnlyHandler, with_prompt)).await;
+        assert_router_tools(&initialize, Some(true));
+        assert_router_tools(&discover, None);
+        assert_eq!(initialize.prompts.is_some(), with_prompt);
+        assert_eq!(discover.prompts.is_some(), with_prompt);
+    }
+
+    let (initialize, discover) =
+        response_capabilities(router(FalseListChangedHandler, false)).await;
+    assert_router_tools(&initialize, Some(true));
+    assert_router_tools(&discover, Some(false));
 
     let (initialize, discover) = response_capabilities(router(PreservingHandler, true)).await;
     for capabilities in [&initialize, &discover] {

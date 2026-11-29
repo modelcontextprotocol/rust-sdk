@@ -70,6 +70,9 @@ where
         self
     }
 
+    /// Forces `tools.listChanged = Some(true)` for initialize: the deferred notifier installed
+    /// by `Router::new` sends `notifications/tools/list_changed` when tool routes are disabled or
+    /// enabled after initialization; `get_info` already declares it, while server/discover preserves the wrapped handler's value.
     fn add_router_capabilities(&self, capabilities: &mut ServerCapabilities) {
         self.add_router_discover_capabilities(capabilities);
         capabilities
