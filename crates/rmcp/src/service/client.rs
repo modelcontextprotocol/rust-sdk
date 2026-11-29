@@ -1445,8 +1445,9 @@ impl Peer<RoleClient> {
         let result = match result {
             Ok(result) => result,
             Err(error) => {
-                if let Some(ServerResult::DiscoverResult(result)) =
-                    self.stale_cached_response(&cache_key).await
+                if !matches!(error, ServiceError::McpError(_))
+                    && let Some(ServerResult::DiscoverResult(result)) =
+                        self.stale_cached_response(&cache_key).await
                 {
                     return Ok(result);
                 }
@@ -1721,7 +1722,8 @@ impl Peer<RoleClient> {
         let result = match result {
             Ok(result) => result,
             Err(error) => {
-                if let Some(key) = cache_key.as_deref()
+                if !matches!(error, ServiceError::McpError(_))
+                    && let Some(key) = cache_key.as_deref()
                     && let Some(ServerResult::ReadResourceResult(result)) =
                         self.stale_cached_response(key).await
                 {
@@ -1808,8 +1810,9 @@ impl Peer<RoleClient> {
                     self.invalidate_prompt_cache().await;
                     return Err(error);
                 }
-                if let Some(ServerResult::ListPromptsResult(result)) =
-                    self.stale_cached_response(&cache_key).await
+                if !matches!(error, ServiceError::McpError(_))
+                    && let Some(ServerResult::ListPromptsResult(result)) =
+                        self.stale_cached_response(&cache_key).await
                 {
                     return Ok(result);
                 }
@@ -1861,8 +1864,9 @@ impl Peer<RoleClient> {
                         .await;
                     return Err(error);
                 }
-                if let Some(ServerResult::ListResourcesResult(result)) =
-                    self.stale_cached_response(&cache_key).await
+                if !matches!(error, ServiceError::McpError(_))
+                    && let Some(ServerResult::ListResourcesResult(result)) =
+                        self.stale_cached_response(&cache_key).await
                 {
                     return Ok(result);
                 }
@@ -1914,8 +1918,9 @@ impl Peer<RoleClient> {
                         .await;
                     return Err(error);
                 }
-                if let Some(ServerResult::ListResourceTemplatesResult(result)) =
-                    self.stale_cached_response(&cache_key).await
+                if !matches!(error, ServiceError::McpError(_))
+                    && let Some(ServerResult::ListResourceTemplatesResult(result)) =
+                        self.stale_cached_response(&cache_key).await
                 {
                     return Ok(result);
                 }
@@ -1973,8 +1978,9 @@ impl Peer<RoleClient> {
                     self.invalidate_tool_cache().await;
                     return Err(error);
                 }
-                if let Some(ServerResult::ListToolsResult(result)) =
-                    self.stale_cached_response(&cache_key).await
+                if !matches!(error, ServiceError::McpError(_))
+                    && let Some(ServerResult::ListToolsResult(result)) =
+                        self.stale_cached_response(&cache_key).await
                 {
                     return Ok(result);
                 }
