@@ -8,7 +8,7 @@ use crate::{
     RoleServer, Service,
     model::{
         ClientNotification, ClientRequest, ListPromptsResult, ListToolsResult, ProtocolVersion,
-        ServerResult,
+        ServerCapabilities, ServerResult,
     },
     service::NotificationContext,
 };
@@ -69,6 +69,22 @@ where
         }
         self
     }
+
+    fn add_router_capabilities(&self, capabilities: &mut ServerCapabilities) {
+        self.add_router_discover_capabilities(capabilities);
+        capabilities
+            .tools
+            .get_or_insert_with(Default::default)
+            .list_changed = Some(true);
+    }
+
+    fn add_router_discover_capabilities(&self, capabilities: &mut ServerCapabilities) {
+        // Discovery preserves the wrapped handler's listChanged subscription contract.
+        capabilities.tools.get_or_insert_with(Default::default);
+        if !self.prompt_router.map.is_empty() {
+            capabilities.prompts.get_or_insert_with(Default::default);
+        }
+    }
 }
 
 impl<S> Service<RoleServer> for Router<S>
@@ -96,6 +112,26 @@ where
         context: crate::service::RequestContext<RoleServer>,
     ) -> Result<<RoleServer as crate::service::ServiceRole>::Resp, crate::ErrorData> {
         match request {
+            ClientRequest::InitializeRequest(request) => self
+                .service
+                .handle_request(ClientRequest::InitializeRequest(request), context)
+                .await
+                .map(|mut result| {
+                    if let ServerResult::InitializeResult(result) = &mut result {
+                        self.add_router_capabilities(&mut result.capabilities);
+                    }
+                    result
+                }),
+            ClientRequest::DiscoverRequest(request) => self
+                .service
+                .handle_request(ClientRequest::DiscoverRequest(request), context)
+                .await
+                .map(|mut result| {
+                    if let ServerResult::DiscoverResult(result) = &mut result {
+                        self.add_router_discover_capabilities(&mut result.capabilities);
+                    }
+                    result
+                }),
             ClientRequest::CallToolRequest(request) => {
                 if self
                     .tool_router
@@ -152,10 +188,7 @@ where
 
     fn get_info(&self) -> <RoleServer as crate::service::ServiceRole>::Info {
         let mut info = ServerHandler::get_info(&self.service);
-        info.capabilities
-            .tools
-            .get_or_insert_with(Default::default)
-            .list_changed = Some(true);
+        self.add_router_capabilities(&mut info.capabilities);
         info
     }
 
