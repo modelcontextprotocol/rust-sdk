@@ -3,7 +3,7 @@ use std::{borrow::Cow, sync::Arc};
 use prompt::{IntoPromptRoute, PromptRoute};
 use tool::{IntoToolRoute, ToolRoute};
 
-use super::ServerHandler;
+use super::{ServerHandler, shape_result_for_protocol_version};
 use crate::{
     RoleServer, Service,
     model::{
@@ -111,6 +111,7 @@ where
         request: <RoleServer as crate::service::ServiceRole>::PeerReq,
         context: crate::service::RequestContext<RoleServer>,
     ) -> Result<<RoleServer as crate::service::ServiceRole>::Resp, crate::ErrorData> {
+        let protocol_version = context.protocol_version();
         match request {
             ClientRequest::InitializeRequest(request) => self
                 .service
@@ -144,8 +145,12 @@ where
                         request.params,
                         context,
                     );
-                    let result = self.tool_router.call(tool_call_context).await?;
-                    Ok(ServerResult::from(result))
+                    let result = self
+                        .tool_router
+                        .call(tool_call_context)
+                        .await
+                        .map(ServerResult::from);
+                    shape_result_for_protocol_version(result, protocol_version.as_ref())
                 } else {
                     self.service
                         .handle_request(ClientRequest::CallToolRequest(request), context)
@@ -154,10 +159,13 @@ where
             }
             ClientRequest::ListToolsRequest(_) => {
                 let tools = self.tool_router.list_all();
-                Ok(ServerResult::ListToolsResult(ListToolsResult {
-                    tools,
-                    ..Default::default()
-                }))
+                shape_result_for_protocol_version(
+                    Ok(ServerResult::ListToolsResult(ListToolsResult {
+                        tools,
+                        ..Default::default()
+                    })),
+                    protocol_version.as_ref(),
+                )
             }
             ClientRequest::GetPromptRequest(request) => {
                 if self.prompt_router.has_route(request.params.name.as_ref()) {
@@ -167,8 +175,12 @@ where
                         request.params.arguments,
                         context,
                     );
-                    let result = self.prompt_router.get_prompt(prompt_context).await?;
-                    Ok(ServerResult::from(result))
+                    let result = self
+                        .prompt_router
+                        .get_prompt(prompt_context)
+                        .await
+                        .map(ServerResult::from);
+                    shape_result_for_protocol_version(result, protocol_version.as_ref())
                 } else {
                     self.service
                         .handle_request(ClientRequest::GetPromptRequest(request), context)
@@ -177,10 +189,13 @@ where
             }
             ClientRequest::ListPromptsRequest(_) => {
                 let prompts = self.prompt_router.list_all();
-                Ok(ServerResult::ListPromptsResult(ListPromptsResult {
-                    prompts,
-                    ..Default::default()
-                }))
+                shape_result_for_protocol_version(
+                    Ok(ServerResult::ListPromptsResult(ListPromptsResult {
+                        prompts,
+                        ..Default::default()
+                    })),
+                    protocol_version.as_ref(),
+                )
             }
             rest => self.service.handle_request(rest, context).await,
         }

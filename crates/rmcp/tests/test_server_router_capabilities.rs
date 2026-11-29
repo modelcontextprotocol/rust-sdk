@@ -36,7 +36,9 @@ impl ServerHandler for PreservingHandler {
 fn router<S: ServerHandler>(handler: S, with_prompt: bool) -> Router<S> {
     let router = Router::new(handler).with_tool(ToolRoute::new_dyn(
         Tool::new("test-tool", "test", Arc::new(Default::default())),
-        |_context| Box::pin(async { Ok(CallToolResult::default().into()) }),
+        |_context| {
+            Box::pin(async { Ok(CallToolResult::structured(serde_json::json!(["test"])).into()) })
+        },
     ));
 
     if with_prompt {
@@ -51,6 +53,13 @@ fn router<S: ServerHandler>(handler: S, with_prompt: bool) -> Router<S> {
 
 fn message(raw: &str) -> ClientJsonRpcMessage {
     serde_json::from_str(raw).unwrap()
+}
+
+async fn result_value(client: &mut impl Transport<rmcp::RoleClient>) -> serde_json::Value {
+    match client.receive().await.unwrap() {
+        ServerJsonRpcMessage::Response(response) => serde_json::to_value(response.result).unwrap(),
+        response => panic!("expected response, got {response:?}"),
+    }
 }
 
 async fn response_capabilities<S: ServerHandler>(
@@ -148,4 +157,117 @@ async fn router_capabilities_are_advertised_on_both_lifecycle_paths() {
             Some(true)
         );
     }
+}
+
+#[tokio::test]
+async fn router_lists_use_modern_cache_hints() {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server =
+        tokio::spawn(async move { router(DefaultHandler, true).serve(server_transport).await });
+    let mut client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+    let meta = r#""_meta": {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "test-client", "version": "0.0.1"},
+        "io.modelcontextprotocol/clientCapabilities": {}
+    }"#;
+
+    for (id, method) in [(1, "tools/list"), (2, "prompts/list")] {
+        client
+            .send(message(&format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{{{meta}}}}}"#
+            )))
+            .await
+            .unwrap();
+        let result = result_value(&mut client).await;
+        assert_eq!(result["ttlMs"], 0);
+        assert_eq!(result["cacheScope"], "private");
+    }
+
+    server.await.unwrap().unwrap().cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn router_tools_list_keeps_legacy_wire_shape() {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server =
+        tokio::spawn(async move { router(DefaultHandler, false).serve(server_transport).await });
+    let mut client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+
+    client
+        .send(message(
+            r#"{
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test-client", "version": "0.0.1"}
+                }
+            }"#,
+        ))
+        .await
+        .unwrap();
+    result_value(&mut client).await;
+
+    client
+        .send(message(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        ))
+        .await
+        .unwrap();
+    let result = result_value(&mut client).await;
+    for field in ["resultType", "ttlMs", "cacheScope"] {
+        assert!(result.get(field).is_none(), "unexpected {field}: {result}");
+    }
+
+    server.await.unwrap().unwrap().cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn router_calls_keep_legacy_wire_shape() {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server =
+        tokio::spawn(async move { router(DefaultHandler, true).serve(server_transport).await });
+    let mut client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+
+    client
+        .send(message(
+            r#"{
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test-client", "version": "0.0.1"}
+                }
+            }"#,
+        ))
+        .await
+        .unwrap();
+    result_value(&mut client).await;
+
+    for (id, method, params) in [
+        (2, "tools/call", r#"{"name":"test-tool","arguments":{}}"#),
+        (3, "prompts/get", r#"{"name":"test-prompt","arguments":{}}"#),
+    ] {
+        client
+            .send(message(&format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{params}}}"#
+            )))
+            .await
+            .unwrap();
+        let result = result_value(&mut client).await;
+        assert!(
+            result.get("resultType").is_none(),
+            "unexpected resultType for {method}: {result}"
+        );
+        if method == "tools/call" {
+            assert!(result.get("structuredContent").is_none(), "{result}");
+            assert_eq!(result["content"][0]["text"], r#"["test"]"#);
+        }
+    }
+
+    server.await.unwrap().unwrap().cancel().await.unwrap();
 }

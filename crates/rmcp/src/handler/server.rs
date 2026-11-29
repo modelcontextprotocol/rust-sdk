@@ -78,6 +78,45 @@ fn invalid_handler_result(error: impl std::fmt::Display) -> McpError {
     McpError::internal_error(format!("handler returned an invalid result: {error}"), None)
 }
 
+pub(crate) fn shape_result_for_protocol_version(
+    result: Result<ServerResult, McpError>,
+    protocol_version: Option<&ProtocolVersion>,
+) -> Result<ServerResult, McpError> {
+    // ISO `YYYY-MM-DD` versions compare lexically the same as chronologically.
+    let is_2026_07_28_or_later = protocol_version
+        .is_some_and(|version| version.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
+    let result = result.and_then(|mut result| {
+        if matches!(result, ServerResult::InputRequiredResult(_)) && !is_2026_07_28_or_later {
+            Err(McpError::invalid_request(
+                "InputRequiredResult requires negotiated protocol version 2026-07-28 or newer",
+                None,
+            ))
+        } else {
+            // 2026-07-28 requires caching hints on cacheable results; older
+            // peers keep the legacy shape without them, without
+            // `resultType: "complete"` and without non-object tool output
+            // (SEP-2106).
+            if is_2026_07_28_or_later {
+                result.fill_missing_cache_hints();
+            } else {
+                result.strip_result_type_for_legacy_peer();
+                result.strip_cache_hints_for_legacy_peer();
+                result.strip_non_object_output_for_legacy_peer();
+            }
+            Ok(result)
+        }
+    });
+
+    // Peers on 2026-07-28+ get the standard INVALID_PARAMS code for
+    // resource-not-found; older peers keep RESOURCE_NOT_FOUND.
+    result.map_err(|mut error| {
+        if is_2026_07_28_or_later && error.code == ErrorCode::RESOURCE_NOT_FOUND {
+            error.code = ErrorCode::INVALID_PARAMS;
+        }
+        error
+    })
+}
+
 impl<H: ServerHandler> Service<RoleServer> for H {
     async fn handle_request(
         &self,
@@ -86,10 +125,6 @@ impl<H: ServerHandler> Service<RoleServer> for H {
     ) -> Result<<RoleServer as ServiceRole>::Resp, McpError> {
         // `context` is moved into the dispatch below, so read the negotiated version first.
         let protocol_version = context.protocol_version();
-        // ISO `YYYY-MM-DD` versions compare lexically the same as chronologically.
-        let is_2026_07_28_or_later = protocol_version
-            .as_ref()
-            .is_some_and(|v| v.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
         let requested_version = context.meta.protocol_version();
         let uses_inline_negotiation = !matches!(&request, ClientRequest::InitializeRequest(_));
         if uses_inline_negotiation && let Some(requested_version) = requested_version.as_ref() {
@@ -305,36 +340,7 @@ impl<H: ServerHandler> Service<RoleServer> for H {
                     .map(ServerResult::ListResourcesResult)
             }
         };
-        let result = result.and_then(|mut result| {
-            if matches!(result, ServerResult::InputRequiredResult(_)) && !is_2026_07_28_or_later {
-                Err(McpError::invalid_request(
-                    "InputRequiredResult requires negotiated protocol version 2026-07-28 or newer",
-                    None,
-                ))
-            } else {
-                // 2026-07-28 requires caching hints on cacheable results; older
-                // peers keep the legacy shape without them, without
-                // `resultType: "complete"` and without non-object tool output
-                // (SEP-2106).
-                if is_2026_07_28_or_later {
-                    result.fill_missing_cache_hints();
-                } else {
-                    result.strip_result_type_for_legacy_peer();
-                    result.strip_cache_hints_for_legacy_peer();
-                    result.strip_non_object_output_for_legacy_peer();
-                }
-                Ok(result)
-            }
-        });
-
-        // Peers on 2026-07-28+ get the standard INVALID_PARAMS code for
-        // resource-not-found; older peers keep RESOURCE_NOT_FOUND.
-        result.map_err(|mut error| {
-            if is_2026_07_28_or_later && error.code == ErrorCode::RESOURCE_NOT_FOUND {
-                error.code = ErrorCode::INVALID_PARAMS;
-            }
-            error
-        })
+        shape_result_for_protocol_version(result, protocol_version.as_ref())
     }
 
     async fn handle_notification(
