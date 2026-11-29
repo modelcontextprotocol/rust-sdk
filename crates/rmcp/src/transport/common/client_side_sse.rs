@@ -484,7 +484,6 @@ where
                             // we MUST wait that long before reconnecting.
                             let interval = this
                                 .server_retry_interval
-                                .take()
                                 .or_else(|| this.retry_policy.retry(0));
                             if let Some(interval) = interval {
                                 tracing::debug!(
@@ -805,6 +804,55 @@ mod tests {
 
         assert!(stream.next().await.is_none());
         assert_eq!(attempts.load(Ordering::Relaxed), 0);
+    }
+
+    /// Reconnects with a stream that sends one notification with an ID but no
+    /// `retry` field, then closes, recording when each reconnect happens.
+    struct ClosingReconnect {
+        reconnects: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
+    }
+
+    impl SseStreamReconnect for ClosingReconnect {
+        type Error = TestReconnectError;
+        type Future = futures::future::Ready<Result<BoxedSseResponse, Self::Error>>;
+
+        fn retry_connection(&mut self, _last_event_id: Option<&str>) -> Self::Future {
+            let mut reconnects = self.reconnects.lock().unwrap();
+            reconnects.push(tokio::time::Instant::now());
+            let mut sse = Sse::default()
+                .data(r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#);
+            sse.id = Some(format!("{}", reconnects.len() + 1));
+            futures::future::ready(Ok(futures::stream::iter([Ok(sse)]).boxed()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn server_retry_interval_applies_to_every_graceful_reconnect() {
+        let mut first = Sse::default().data("");
+        first.id = Some("1".into());
+        first.retry = Some(5000);
+        let reconnects = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stream = SseAutoReconnectStream::new(
+            futures::stream::iter([Ok(first)]).boxed(),
+            ClosingReconnect {
+                reconnects: reconnects.clone(),
+            },
+            Arc::new(ExponentialBackoff::default()),
+        );
+        let mut stream = std::pin::pin!(stream);
+        let start = tokio::time::Instant::now();
+
+        for _ in 0..3 {
+            assert!(matches!(stream.next().await, Some(Ok(_))));
+        }
+
+        let reconnects = reconnects.lock().unwrap();
+        let offsets: Vec<_> = reconnects.iter().map(|at| *at - start).collect();
+        assert_eq!(
+            offsets,
+            [5, 10, 15].map(Duration::from_secs),
+            "the server's retry interval should be used for every reconnect, not just the first"
+        );
     }
 
     #[test]
