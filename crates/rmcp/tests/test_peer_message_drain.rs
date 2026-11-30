@@ -14,7 +14,7 @@ use rmcp::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf},
-    sync::Notify,
+    sync::{Notify, mpsc},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -187,6 +187,79 @@ async fn peer_messages_during_drain() -> anyhow::Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+struct ConcurrentReplyServer {
+    started: mpsc::Sender<()>,
+    resume: Arc<Notify>,
+}
+
+impl ServerHandler for ConcurrentReplyServer {
+    async fn ping(&self, _: RequestContext<RoleServer>) -> Result<(), ErrorData> {
+        self.started.send(()).await.unwrap();
+        self.resume.notified().await;
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn completed_replies_drain_after_eof() -> anyhow::Result<()> {
+    let (mut remote_write, server_read) = tokio::io::duplex(4096);
+    let (server_write, mut remote_read) = tokio::io::duplex(4096);
+    let (started_tx, mut started_rx) = mpsc::channel(2);
+    let eof = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let running = serve_directly_with_ct::<RoleServer, _, _, _, _>(
+        ConcurrentReplyServer {
+            started: started_tx,
+            resume: resume.clone(),
+        },
+        (
+            EofReader {
+                inner: server_read,
+                eof: eof.clone(),
+            },
+            server_write,
+        ),
+        None,
+        CancellationToken::new(),
+    );
+    remote_write
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\
+              {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n",
+        )
+        .await?;
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(1), started_rx.recv())
+            .await?
+            .expect("handler started");
+    }
+    drop(remote_write);
+    tokio::time::timeout(Duration::from_secs(1), eof.notified()).await?;
+    // Both handlers finish together, closing the response channel while it
+    // still contains replies. A closed channel must not disable receiving them.
+    resume.notify_waiters();
+    let mut output = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(6),
+        remote_read.read_to_string(&mut output),
+    )
+    .await??;
+    assert!(matches!(running.waiting().await?, QuitReason::Closed));
+    let mut replies = output
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    replies.sort_by_key(|reply| reply["id"].as_u64());
+    assert_eq!(
+        replies,
+        vec![
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "result": {}}),
+        ]
+    );
     Ok(())
 }
 
