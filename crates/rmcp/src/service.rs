@@ -1471,18 +1471,12 @@ where
             ToSink(TxJsonRpcMessage<R>),
             SendTaskResult(SendTaskResult),
             ResponseSendTaskResult(Result<(), tokio::task::JoinError>),
-            Quit(QuitReason),
+            Quit(QuitReason, Duration),
         }
 
         let mut sink_proxy_tx = Some(sink_proxy_tx);
         let mut draining: Option<(QuitReason, tokio::time::Instant)> = None;
         let quit_reason = loop {
-            if let Some((_, deadline)) = &draining
-                && tokio::time::Instant::now() >= *deadline
-            {
-                tracing::warn!("timed out draining in-flight responses");
-                break draining.take().expect("draining").0;
-            }
             if draining.is_some()
                 && sink_proxy_rx.is_closed()
                 && sink_proxy_rx.is_empty()
@@ -1508,7 +1502,7 @@ where
                         } else {
                             // input stream closed
                             tracing::info!("input stream terminated");
-                            Event::Quit(QuitReason::Closed)
+                            Event::Quit(QuitReason::Closed, Duration::from_secs(5))
                         }
                     }
                     m = peer_rx.recv(), if !peer_rx.is_closed() => {
@@ -1543,7 +1537,7 @@ where
                     }
                     _ = serve_loop_ct.cancelled(), if draining.is_none() => {
                         tracing::info!("task cancelled");
-                        Event::Quit(QuitReason::Cancelled)
+                        Event::Quit(QuitReason::Cancelled, Duration::from_secs(2))
                     }
                     _ = async {
                         let (_, deadline) = draining.as_ref().expect("draining");
@@ -1557,12 +1551,7 @@ where
 
             tracing::trace!(?evt, "new event");
             match evt {
-                Event::Quit(reason) => {
-                    let timeout = match &reason {
-                        QuitReason::Closed => Duration::from_secs(5),
-                        QuitReason::Cancelled => Duration::from_secs(2),
-                        _ => unreachable!("only EOF and cancellation enter the drain"),
-                    };
+                Event::Quit(reason, timeout) => {
                     draining = Some((reason, tokio::time::Instant::now() + timeout));
                     // Only handler clones keep the response channel open now.
                     sink_proxy_tx.take();
