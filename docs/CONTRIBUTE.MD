@@ -8,7 +8,7 @@ just fix
 ```
 
 # How Can I Rewrite My Commit Message?
-You can `git reset --soft upstream/main` and `git commit --forge`, this will merge your changes into one commit.
+To combine your branch’s commits into one, start with a clean working tree and run `git reset --soft $(git merge-base HEAD upstream/main)`. Then run `git commit` and enter the new commit message in your editor.
 
 Or you also can use git rebase. But we will still merge them into one commit when it is merged.
 
