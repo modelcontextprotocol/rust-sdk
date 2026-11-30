@@ -193,40 +193,62 @@ async fn peer_messages_during_drain() -> anyhow::Result<()> {
 struct ReplyServer;
 impl ServerHandler for ReplyServer {}
 
-async fn blocked_send_drain(server: impl ServerHandler) -> anyhow::Result<()> {
+async fn blocked_send_drain(server: impl ServerHandler, reason: &QuitReason) -> anyhow::Result<()> {
     let (mut remote_write, server_read) = tokio::io::duplex(4096);
     let (server_write, mut remote_read) = tokio::io::duplex(1);
+    let service_token = CancellationToken::new();
     let running = serve_directly_with_ct::<RoleServer, _, _, _, _>(
         server,
         (server_read, server_write),
         None,
-        CancellationToken::new(),
+        service_token.clone(),
     );
     remote_write
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
         .await?;
-    // Let a send acquire the writer, then keep it blocked across EOF and the
-    // drain deadline by retaining the read half without reading anything more.
+    // Let a send acquire the writer, then keep it blocked across shutdown and
+    // the drain deadline by retaining the read half without reading any more.
     tokio::time::timeout(Duration::from_secs(1), remote_read.read_u8()).await??;
-    drop(remote_write);
-    let result = tokio::time::timeout(Duration::from_secs(6), running.waiting()).await;
+    let started = tokio::time::Instant::now();
+    let budget = match reason {
+        QuitReason::Closed => {
+            drop(remote_write);
+            Duration::from_secs(5)
+        }
+        QuitReason::Cancelled => {
+            service_token.cancel();
+            Duration::from_secs(2)
+        }
+        _ => unreachable!("only EOF and cancellation enter the drain"),
+    };
+    let result = tokio::time::timeout(budget + Duration::from_secs(1), running.waiting()).await;
+    assert!(result.is_ok(), "blocked send outlived the drain deadline");
     assert!(
-        result.is_ok(),
-        "blocked send outlived the EOF drain deadline"
+        started.elapsed() >= budget,
+        "send aborted before the drain deadline"
     );
-    assert!(matches!(result.unwrap()?, QuitReason::Closed));
+    assert!(matches!(
+        (result.unwrap()?, reason),
+        (QuitReason::Closed, QuitReason::Closed) | (QuitReason::Cancelled, QuitReason::Cancelled)
+    ));
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
 async fn blocked_sends_respect_drain_deadline() -> anyhow::Result<()> {
-    blocked_send_drain(ReplyServer).await?;
-    let resume = Arc::new(Notify::new());
-    resume.notify_one();
-    blocked_send_drain(MessagingServer {
-        started: Arc::new(Notify::new()),
-        resume,
-        message: PeerMessage::Notification,
-    })
-    .await
+    for reason in [QuitReason::Closed, QuitReason::Cancelled] {
+        blocked_send_drain(ReplyServer, &reason).await?;
+        let resume = Arc::new(Notify::new());
+        resume.notify_one();
+        blocked_send_drain(
+            MessagingServer {
+                started: Arc::new(Notify::new()),
+                resume,
+                message: PeerMessage::Notification,
+            },
+            &reason,
+        )
+        .await?;
+    }
+    Ok(())
 }
