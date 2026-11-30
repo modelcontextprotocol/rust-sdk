@@ -36,6 +36,8 @@ pub enum WorkerQuitReason<E> {
     /// The cell contains the original error if it was not consumed by the
     /// live sender. It can be filled after publication if an unread ack is
     /// abandoned. The rendered detail is available regardless of ownership.
+    /// On duplicate registration, `detail` describes the call that quit the
+    /// worker, but the cell still belongs to the first registered ack.
     #[error("Startup failed {detail}, when {context}")]
     StartupFailed {
         error: Arc<OnceLock<E>>,

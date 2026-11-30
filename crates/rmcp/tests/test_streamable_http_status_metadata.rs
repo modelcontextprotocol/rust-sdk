@@ -77,8 +77,11 @@ async fn mock_response(
                 } else {
                     Body::from(text)
                 };
-                Response::builder()
-                    .status(status)
+                let mut response = Response::builder().status(status);
+                if status == 401 {
+                    response = response.header("www-authenticate", "Bearer realm=\"mcp\"");
+                }
+                response
                     .header("retry-after", "17")
                     .header("content-type", content_type)
                     .header("x-private-response", "private-response-header")
@@ -246,14 +249,13 @@ async fn rate_limited_auto_discovery_preserves_metadata_without_legacy_fallback(
     assert_eq!(*server.methods.lock().unwrap(), ["server/discover"]);
 }
 
-#[rstest::rstest]
-#[case::cancel_before_reply(true)]
-#[case::cancel_after_reply(false)]
-#[tokio::test]
-async fn abandoned_startup_send_retains_status_metadata(#[case] cancel_before_reply: bool) {
+async fn abandoned_startup_error(
+    status: u16,
+    cancel_before_reply: bool,
+) -> rmcp::transport::DynamicTransportError {
     use rmcp::transport::Transport;
 
-    let server = mock_server(429, false).await;
+    let server = mock_server(status, false).await;
     let mut transport = StreamableHttpClientTransport::with_client(
         reqwest::Client::new(),
         StreamableHttpClientTransportConfig::with_uri(server.uri.clone()),
@@ -274,7 +276,25 @@ async fn abandoned_startup_send_retains_status_metadata(#[case] cancel_before_re
             .is_none()
     );
     drop(send);
-    let reason = transport.quit_status().expect("startup failure");
+    transport.quit_status().expect("startup failure")
+}
+
+#[tokio::test]
+async fn unread_startup_challenge_still_requires_authorization() {
+    let error = ClientInitializeError::TransportError {
+        error: abandoned_startup_error(401, false).await,
+        context: "startup".into(),
+    };
+    assert!(error.is_authorization_required());
+    assert_eq!(error.auth_challenge(), Some("Bearer realm=\"mcp\""));
+}
+
+#[rstest::rstest]
+#[case::cancel_before_reply(true)]
+#[case::cancel_after_reply(false)]
+#[tokio::test]
+async fn abandoned_startup_send_retains_status_metadata(#[case] cancel_before_reply: bool) {
+    let reason = abandoned_startup_error(429, cancel_before_reply).await;
     let Some(StreamableHttpError::HttpStatus(metadata)) =
         reason.downcast_ref::<StreamableHttpClientTransport<reqwest::Client>, RoleClient>()
     else {
