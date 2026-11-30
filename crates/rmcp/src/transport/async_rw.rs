@@ -112,7 +112,8 @@ where
     ///
     /// Defaults to [`DEFAULT_MAX_LINE_LENGTH`]. Lines longer than this are
     /// dropped and logged rather than buffered, and the connection stays open.
-    /// `usize::MAX` restores the previous unbounded behaviour.
+    /// `usize::MAX` restores the previous unbounded behaviour. Must be greater
+    /// than zero: with `0` every line is dropped.
     pub fn with_max_line_length(mut self, max_line_length: usize) -> Self {
         self.max_line_length = max_line_length;
         self

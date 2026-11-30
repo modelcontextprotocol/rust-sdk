@@ -179,7 +179,8 @@ impl TokioChildProcessBuilder {
     ///
     /// Defaults to [`DEFAULT_MAX_LINE_LENGTH`]. Longer lines are dropped and
     /// logged, and the connection stays open; raise the limit when the server
-    /// sends larger messages. See [`AsyncRwTransport::with_max_line_length`].
+    /// sends larger messages. Must be greater than zero: with `0` every line
+    /// is dropped. See [`AsyncRwTransport::with_max_line_length`].
     pub fn max_line_length(mut self, max_line_length: usize) -> Self {
         self.max_line_length = max_line_length;
         self
