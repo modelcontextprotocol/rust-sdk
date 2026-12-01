@@ -146,9 +146,10 @@ where
                     ..Default::default()
                 }))
             }
+            // Router::get_info always enables tools capability, so reject
+            // malformed tools/call requests here rather than delegating them.
             ClientRequest::CustomRequest(request)
-                if request.method == CallToolRequestMethod::VALUE
-                    && self.get_info().capabilities.tools.is_some() =>
+                if request.method == CallToolRequestMethod::VALUE =>
             {
                 Err(crate::ErrorData::invalid_params(
                     "invalid parameters for tools/call",

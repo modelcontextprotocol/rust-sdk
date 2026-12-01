@@ -719,8 +719,9 @@ async fn test_async_tool_with_buffered_stream() {
     assert!(router.has_route("owned"));
 }
 
-#[tokio::test]
-async fn test_tools_call_rejects_explicit_null_arguments_with_invalid_params() -> anyhow::Result<()>
+async fn assert_null_arguments_rejected<S>(service: S) -> anyhow::Result<()>
+where
+    S: rmcp::Service<rmcp::RoleServer> + Send + 'static,
 {
     use rmcp::{
         model::{ClientJsonRpcMessage, ErrorCode, ServerJsonRpcMessage},
@@ -729,7 +730,7 @@ async fn test_tools_call_rejects_explicit_null_arguments_with_invalid_params() -
 
     let (server_transport, client_transport) = tokio::io::duplex(4096);
     let server_handle = tokio::spawn(async move {
-        let server = ElidedToolHandlerServer.serve(server_transport).await?;
+        let server = service.serve(server_transport).await?;
         server.waiting().await?;
         anyhow::Ok(())
     });
@@ -780,4 +781,30 @@ async fn test_tools_call_rejects_explicit_null_arguments_with_invalid_params() -
     drop(client);
     server_handle.await??;
     Ok(())
+}
+
+#[tokio::test]
+async fn test_tools_call_rejects_explicit_null_arguments_with_invalid_params() -> anyhow::Result<()>
+{
+    assert_null_arguments_rejected(ElidedToolHandlerServer).await
+}
+
+#[tokio::test]
+async fn test_router_tools_call_rejects_explicit_null_arguments_with_invalid_params()
+-> anyhow::Result<()> {
+    use std::sync::Arc;
+
+    use rmcp::{
+        handler::server::{router::Router, tool::ToolRoute},
+        model::{CallToolResult, Tool},
+    };
+
+    struct PlainHandler;
+    impl ServerHandler for PlainHandler {}
+
+    let router = Router::new(PlainHandler).with_tool(ToolRoute::new_dyn(
+        Tool::new("hi", "say hi", Arc::new(Default::default())),
+        |_ctx| Box::pin(async { Ok(CallToolResult::default().into()) }),
+    ));
+    assert_null_arguments_rejected(router).await
 }
