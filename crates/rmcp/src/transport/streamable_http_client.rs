@@ -2434,9 +2434,11 @@ mod tests {
     use super::*;
     use crate::{
         model::{
-            GetExtensions, ListToolsResult, NumberOrString, ServerRequest, ServerResult, Tool,
+            CallToolRequest, CallToolRequestParams, GetExtensions, ListToolsResult, NumberOrString,
+            ServerRequest, ServerResult, Tool,
         },
         service::InboundStreamOrigin,
+        transport::worker::WorkerContext,
     };
 
     #[test]
@@ -2792,6 +2794,51 @@ mod tests {
             name,
             Arc::new(schema.as_object().expect("object schema").clone()),
         )
+    }
+
+    #[tokio::test]
+    async fn drained_tools_list_supplies_param_header() {
+        let (sse_tx, mut sse_rx) = tokio::sync::mpsc::channel(1);
+        let (handler_tx, mut handler_rx) = tokio::sync::mpsc::channel(1);
+        let mut context = WorkerContext::for_test(handler_tx);
+        let id = RequestId::Number(1);
+        let mut pending = HashSet::from([id.clone()]);
+        let mut cache = HashMap::new();
+        let version = ProtocolVersion::V_2026_07_28;
+        let annotated = tool(
+            "annotated",
+            json!({"type": "string", "x-mcp-header": "Value"}),
+        );
+        sse_tx
+            .try_send(ServerJsonRpcMessage::response(
+                ServerResult::ListToolsResult(ListToolsResult::with_all_items(vec![annotated])),
+                id,
+            ))
+            .expect("queue the tools/list reply");
+
+        StreamableHttpClientWorker::<StatelessReconnectClient>::drain_queued_stream_messages(
+            &mut sse_rx,
+            &mut context,
+            &mut pending,
+            &mut cache,
+            &version,
+        )
+        .await
+        .expect("drain the queued reply");
+        handler_rx.try_recv().expect("forward the tools/list reply");
+
+        let arguments = JsonObject::from_iter([("value".to_owned(), json!("north"))]);
+        let call = ClientJsonRpcMessage::request(
+            ClientRequest::CallToolRequest(CallToolRequest::new(
+                CallToolRequestParams::new("annotated").with_arguments(arguments),
+            )),
+            RequestId::Number(2),
+        );
+        let headers = build_request_headers(&HashMap::new(), &call, &cache, &version);
+        assert_eq!(
+            headers.get(&HeaderName::from_static("mcp-param-value")),
+            Some(&HeaderValue::from_static("north")),
+        );
     }
 
     #[test]
