@@ -483,8 +483,9 @@ where
                             // reconnectable.  If the server sent a `retry` field
                             // we MUST wait that long before reconnecting.
                             let interval = this
-                                .server_retry_interval
-                                .or_else(|| this.retry_policy.retry(0));
+                                .retry_policy
+                                .retry(0)
+                                .map(|interval| this.server_retry_interval.unwrap_or(interval));
                             if let Some(interval) = interval {
                                 tracing::debug!(
                                     ?interval,
@@ -853,6 +854,25 @@ mod tests {
             [5, 10, 15].map(Duration::from_secs),
             "the server's retry interval should be used for every reconnect, not just the first"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn never_retry_does_not_reconnect_after_graceful_close_with_server_retry() {
+        let mut first = Sse::default().data("");
+        first.id = Some("1".into());
+        first.retry = Some(5000);
+        let reconnects = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stream = SseAutoReconnectStream::new(
+            futures::stream::iter([Ok(first)]).boxed(),
+            ClosingReconnect {
+                reconnects: reconnects.clone(),
+            },
+            Arc::new(NeverRetry),
+        );
+        let mut stream = std::pin::pin!(stream);
+
+        assert!(stream.next().await.is_none());
+        assert!(reconnects.lock().unwrap().is_empty());
     }
 
     #[test]
