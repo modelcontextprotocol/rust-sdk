@@ -1076,5 +1076,24 @@ mod test {
                 rejects::<NumberSchema>(&format!(r#"{{"type":"number","{key}":{n}}}"#));
             }
         }
+
+        #[test]
+        fn call_tool_params_rejects_explicit_null_fields() {
+            let omitted: crate::model::CallToolRequestParams =
+                decode(r#"{"name":"optional_tool"}"#);
+            assert_eq!(omitted.arguments, None);
+            assert_eq!(omitted.input_responses, None);
+            assert_eq!(omitted.request_state, None);
+
+            rejects::<crate::model::CallToolRequestParams>(
+                r#"{"name":"optional_tool","arguments":null}"#,
+            );
+            rejects::<crate::model::CallToolRequestParams>(
+                r#"{"name":"optional_tool","inputResponses":null}"#,
+            );
+            rejects::<crate::model::CallToolRequestParams>(
+                r#"{"name":"optional_tool","requestState":null}"#,
+            );
+        }
     }
 }

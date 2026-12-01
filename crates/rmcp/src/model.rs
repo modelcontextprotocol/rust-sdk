@@ -4172,6 +4172,16 @@ where
     Value::deserialize(deserializer).map(Some)
 }
 
+/// Deserialize an optional field while rejecting an explicit JSON `null`.
+/// Combined with `#[serde(default)]`, an omitted field still stays `None`.
+fn deserialize_non_null_option<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 /// The result of a tool call operation.
 ///
 /// Contains the content returned by the tool execution and an optional
@@ -4469,15 +4479,27 @@ pub struct CallToolRequestParams {
     /// The name of the tool to call
     pub name: Cow<'static, str>,
     /// Arguments to pass to the tool (must match the tool's input schema)
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_option"
+    )]
     pub arguments: Option<JsonObject>,
     /// Client responses to server-initiated input requests from a previous
     /// [`InputRequiredResult`]. Present only when retrying after an incomplete result.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_option"
+    )]
     pub input_responses: Option<InputResponses>,
     /// Opaque request state echoed back from a previous [`InputRequiredResult`].
     /// Clients MUST return this value exactly as received.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_option"
+    )]
     pub request_state: Option<String>,
 }
 

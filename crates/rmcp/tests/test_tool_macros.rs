@@ -718,3 +718,66 @@ async fn test_async_tool_with_buffered_stream() {
     assert!(router.has_route("borrowed"));
     assert!(router.has_route("owned"));
 }
+
+#[tokio::test]
+async fn test_tools_call_rejects_explicit_null_arguments_with_invalid_params() -> anyhow::Result<()>
+{
+    use rmcp::{
+        model::{ClientJsonRpcMessage, ErrorCode, ServerJsonRpcMessage},
+        transport::{IntoTransport, Transport},
+    };
+
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server_handle = tokio::spawn(async move {
+        let server = ElidedToolHandlerServer.serve(server_transport).await?;
+        server.waiting().await?;
+        anyhow::Ok(())
+    });
+
+    let mut client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+    let init: ClientJsonRpcMessage = serde_json::from_str(
+        r#"{
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "0.0.1" }
+            }
+        }"#,
+    )?;
+    client.send(init).await?;
+    let _ = client.receive().await.expect("init response");
+    let initialized: ClientJsonRpcMessage =
+        serde_json::from_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)?;
+    client.send(initialized).await?;
+
+    // Explicit `"arguments": null` violates the schema and must yield -32602 Invalid params.
+    let call_null_args: ClientJsonRpcMessage = serde_json::from_str(
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hi","arguments":null}}"#,
+    )?;
+    client.send(call_null_args).await?;
+    let resp = client.receive().await.expect("error response");
+    match resp {
+        ServerJsonRpcMessage::Error(err) => {
+            assert_eq!(err.error.code, ErrorCode::INVALID_PARAMS);
+        }
+        other => panic!("expected JSON-RPC INVALID_PARAMS (-32602), got {other:?}"),
+    }
+
+    // Omitting `"arguments"` entirely still succeeds.
+    let call_omitted: ClientJsonRpcMessage = serde_json::from_str(
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hi"}}"#,
+    )?;
+    client.send(call_omitted).await?;
+    let ok_resp = client.receive().await.expect("ok response");
+    assert!(
+        matches!(ok_resp, ServerJsonRpcMessage::Response(_)),
+        "expected tool response when arguments are omitted, got {ok_resp:?}"
+    );
+
+    drop(client);
+    server_handle.await??;
+    Ok(())
+}

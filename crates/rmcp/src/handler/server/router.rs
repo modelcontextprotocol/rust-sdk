@@ -7,8 +7,8 @@ use super::ServerHandler;
 use crate::{
     RoleServer, Service,
     model::{
-        ClientNotification, ClientRequest, ListPromptsResult, ListToolsResult, ProtocolVersion,
-        ServerResult,
+        CallToolRequestMethod, ClientNotification, ClientRequest, ConstString as _,
+        ListPromptsResult, ListToolsResult, ProtocolVersion, ServerResult,
     },
     service::NotificationContext,
 };
@@ -145,6 +145,15 @@ where
                     prompts,
                     ..Default::default()
                 }))
+            }
+            ClientRequest::CustomRequest(request)
+                if request.method == CallToolRequestMethod::VALUE
+                    && self.get_info().capabilities.tools.is_some() =>
+            {
+                Err(crate::ErrorData::invalid_params(
+                    "invalid parameters for tools/call",
+                    None,
+                ))
             }
             rest => self.service.handle_request(rest, context).await,
         }
