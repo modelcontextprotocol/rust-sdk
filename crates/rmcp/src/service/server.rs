@@ -52,14 +52,20 @@ impl ServiceRole for RoleServer {
     }
 
     fn validate_peer_request(peer_request: &Self::PeerReq) -> Result<(), ErrorData> {
-        use crate::model::{CallToolRequestMethod, ConstString as _};
+        use crate::model::{CallToolRequestMethod, CallToolRequestParams, ConstString as _};
 
         if let ClientRequest::CustomRequest(request) = peer_request
             && request.method == CallToolRequestMethod::VALUE
         {
+            let detail = match &request.params {
+                Some(params) => serde_json::from_value::<CallToolRequestParams>(params.clone())
+                    .err()
+                    .map(|err| err.to_string()),
+                None => Some("missing params object for tools/call".to_string()),
+            };
             return Err(ErrorData::invalid_params(
                 "invalid parameters for tools/call",
-                None,
+                detail.map(|message| serde_json::json!({ "detail": message })),
             ));
         }
         Ok(())
