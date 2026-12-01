@@ -858,12 +858,15 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         sse_worker_rx: &mut tokio::sync::mpsc::Receiver<ServerJsonRpcMessage>,
         context: &mut super::worker::WorkerContext<Self>,
         pending_stream_response_ids: &mut HashSet<RequestId>,
+        tool_header_cache: &mut HashMap<String, Arc<JsonObject>>,
+        negotiated_version: &ProtocolVersion,
     ) -> Result<(), WorkerQuitReason<StreamableHttpError<C::Error>>> {
         loop {
             match sse_worker_rx.try_recv() {
-                Ok(message) => {
+                Ok(mut message) => {
                     let _ =
                         Self::clear_stream_response_pending(pending_stream_response_ids, &message);
+                    cache_tools_from_response(tool_header_cache, &mut message, negotiated_version);
                     context.send_to_handler(message).await?;
                 }
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return Ok(()),
@@ -1436,6 +1439,8 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                             &mut sse_worker_rx,
                             &mut context,
                             &mut pending_stream_response_ids,
+                            &mut tool_header_cache,
+                            &negotiated_version,
                         )
                         .await?;
                         Self::fail_pending_responses_except_retries(
@@ -1934,6 +1939,8 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                             &mut sse_worker_rx,
                             &mut context,
                             &mut pending_stream_response_ids,
+                            &mut tool_header_cache,
+                            &negotiated_version,
                         )
                         .await?;
                         let cancelled = request_stream_cancellations
