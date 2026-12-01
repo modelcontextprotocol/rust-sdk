@@ -2,20 +2,73 @@
 applyTo: '**'
 ---
 
-Fetch the official Markdown specification for the revision you are working on.
-Use the stable date named in the [SDK README](../../README.md) for current
-behavior, or the peer's negotiated date for compatibility questions.
+In the URLs below, replace `2025-06-18` with the protocol revision you are checking: the negotiated revision for compatibility questions, or the stable revision in the SDK README for current behavior. If a topic has moved, follow the links from that revision's overview.
 
-Substitute that date for `{revision}` in the URL for the topic you need:
+# Overall
+#fetch https://modelcontextprotocol.io/specification/2025-06-18.md
 
-- Specification overview: `https://modelcontextprotocol.io/specification/{revision}.md`
-- Changes since the previous revision: `https://modelcontextprotocol.io/specification/{revision}/changelog.md`
-- Tool behavior: `https://modelcontextprotocol.io/specification/{revision}/server/tools.md`
-- Protocol types: `https://modelcontextprotocol.io/specification/{revision}/schema.md`
+## Key Changes
+#fetch https://modelcontextprotocol.io/specification/2025-06-18/changelog.md
 
-For example, to see what changed in the July 2026 revision:
+## Architecture
+#fetch https://modelcontextprotocol.io/specification/2025-06-18/architecture.md
 
-#fetch https://modelcontextprotocol.io/specification/2026-07-28/changelog.md
+# BaseProtocol
+## Overview
+#fetch https://modelcontextprotocol.io/specification/2025-06-18/basic.md
 
-For other topics, follow the links in that revision's overview. Section paths
-can change between revisions.
+## Lifecycle
+#fetch https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle.md
+
+## Transports
+#fetch https://modelcontextprotocol.io/specification/2025-06-18/basic/transports.md
+
+## Authorization
+#fetch https://modelcontextprotocol.io/specification/2025-06-18/basic/authorization.md
+
+## Security Best Practices
+#fetch https://modelcontextprotocol.io/specification/2025-06-18/basic/security_best_practices.md
+
+## Utilities
+### Cancellation
+#fetch https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/cancellation.md
+
+### Ping
+#fetch https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/ping.md
+
+### Progress
+#fetch https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/progress.md
+
+# Client Features
+## Roots
+#fetch https://modelcontextprotocol.io/specification/2025-06-18/client/roots.md
+
+## Sampling
+#fetch https://modelcontextprotocol.io/specification/2025-06-18/client/sampling.md
+
+## Elicitation
+#fetch https://modelcontextprotocol.io/specification/2025-06-18/client/elicitation.md
+
+# Server Features
+## Overview
+#fetch https://modelcontextprotocol.io/specification/2025-06-18/server.md
+
+## Prompts
+#fetch https://modelcontextprotocol.io/specification/2025-06-18/server/prompts.md
+
+## Resources
+#fetch https://modelcontextprotocol.io/specification/2025-06-18/server/resources.md
+
+## Tools
+#fetch https://modelcontextprotocol.io/specification/2025-06-18/server/tools.md
+
+## Utilities
+### Completion
+#fetch https://modelcontextprotocol.io/specification/2025-06-18/server/utilities/completion.md
+### Logging
+#fetch https://modelcontextprotocol.io/specification/2025-06-18/server/utilities/logging.md
+### Pagination
+#fetch https://modelcontextprotocol.io/specification/2025-06-18/server/utilities/pagination.md
+
+# Schema Reference
+#fetch https://modelcontextprotocol.io/specification/2025-06-18/schema.md
