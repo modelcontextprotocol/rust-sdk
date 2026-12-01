@@ -51,6 +51,20 @@ impl ServiceRole for RoleServer {
         }
     }
 
+    fn validate_peer_request(peer_request: &Self::PeerReq) -> Result<(), ErrorData> {
+        use crate::model::{CallToolRequestMethod, ConstString as _};
+
+        if let ClientRequest::CustomRequest(request) = peer_request
+            && request.method == CallToolRequestMethod::VALUE
+        {
+            return Err(ErrorData::invalid_params(
+                "invalid parameters for tools/call",
+                None,
+            ));
+        }
+        Ok(())
+    }
+
     fn enforce_outbound_request(peer: &Peer<Self>) -> Result<(), ServiceError> {
         // Same order as `RequestContext::protocol_version`: the version the
         // current request names wins. Outside a handler, fall back to the version

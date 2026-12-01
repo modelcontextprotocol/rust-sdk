@@ -251,19 +251,10 @@ impl<H: ServerHandler> Service<RoleServer> for H {
                 .list_tools(request.params, context)
                 .await
                 .map(ServerResult::ListToolsResult),
-            ClientRequest::CustomRequest(request) => {
-                if request.method == CallToolRequestMethod::VALUE
-                    && self.get_info().capabilities.tools.is_some()
-                {
-                    return Err(McpError::invalid_params(
-                        "invalid parameters for tools/call",
-                        None,
-                    ));
-                }
-                self.on_custom_request(request, context)
-                    .await
-                    .map(ServerResult::CustomResult)
-            }
+            ClientRequest::CustomRequest(request) => self
+                .on_custom_request(request, context)
+                .await
+                .map(ServerResult::CustomResult),
             ClientRequest::GetTaskRequest(request) => {
                 validate_tasks_capability::<GetTaskMethod, _>(self, &context)?;
                 self.get_task(request.params, context)

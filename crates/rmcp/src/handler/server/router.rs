@@ -7,8 +7,8 @@ use super::ServerHandler;
 use crate::{
     RoleServer, Service,
     model::{
-        CallToolRequestMethod, ClientNotification, ClientRequest, ConstString as _,
-        ListPromptsResult, ListToolsResult, ProtocolVersion, ServerResult,
+        ClientNotification, ClientRequest, ListPromptsResult, ListToolsResult, ProtocolVersion,
+        ServerResult,
     },
     service::NotificationContext,
 };
@@ -145,16 +145,6 @@ where
                     prompts,
                     ..Default::default()
                 }))
-            }
-            // Router::get_info always enables tools capability, so reject
-            // malformed tools/call requests here rather than delegating them.
-            ClientRequest::CustomRequest(request)
-                if request.method == CallToolRequestMethod::VALUE =>
-            {
-                Err(crate::ErrorData::invalid_params(
-                    "invalid parameters for tools/call",
-                    None,
-                ))
             }
             rest => self.service.handle_request(rest, context).await,
         }

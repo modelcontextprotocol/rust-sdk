@@ -808,3 +808,55 @@ async fn test_router_tools_call_rejects_explicit_null_arguments_with_invalid_par
     ));
     assert_null_arguments_rejected(router).await
 }
+
+#[tokio::test]
+async fn test_direct_service_tools_call_rejects_explicit_null_arguments_with_invalid_params()
+-> anyhow::Result<()> {
+    use rmcp::{
+        ErrorData as McpError, RoleServer, Service,
+        model::{
+            CallToolResult, ClientNotification, ClientRequest, InitializeResult, ServerConfig,
+            ServerResult,
+        },
+        service::{NotificationContext, RequestContext},
+    };
+
+    #[derive(Clone, Default)]
+    struct DirectService;
+
+    impl Service<RoleServer> for DirectService {
+        async fn handle_request(
+            &self,
+            request: ClientRequest,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ServerResult, McpError> {
+            match request {
+                ClientRequest::InitializeRequest(_) => {
+                    Ok(ServerResult::InitializeResult(InitializeResult::default()))
+                }
+                ClientRequest::CallToolRequest(_) => Ok(CallToolResult::default().into()),
+                ClientRequest::CustomRequest(req) => {
+                    panic!("malformed tools/call reached CustomRequest handler: {req:?}");
+                }
+                other => Err(McpError::internal_error(
+                    format!("unexpected request: {other:?}"),
+                    None,
+                )),
+            }
+        }
+
+        async fn handle_notification(
+            &self,
+            _notification: ClientNotification,
+            _context: NotificationContext<RoleServer>,
+        ) -> Result<(), McpError> {
+            Ok(())
+        }
+
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::default()
+        }
+    }
+
+    assert_null_arguments_rejected(DirectService).await
+}
