@@ -3,12 +3,12 @@ use std::{borrow::Cow, sync::Arc};
 use prompt::{IntoPromptRoute, PromptRoute};
 use tool::{IntoToolRoute, ToolRoute};
 
-use super::ServerHandler;
+use super::{ServerHandler, shape_result_for_protocol_version};
 use crate::{
     RoleServer, Service,
     model::{
         ClientNotification, ClientRequest, ListPromptsResult, ListToolsResult, ProtocolVersion,
-        ServerResult,
+        ServerCapabilities, ServerResult,
     },
     service::NotificationContext,
 };
@@ -69,6 +69,25 @@ where
         }
         self
     }
+
+    /// Forces `tools.listChanged = Some(true)` for initialize: the deferred notifier installed
+    /// by `Router::new` sends `notifications/tools/list_changed` when tool routes are disabled or
+    /// enabled after initialization; `get_info` already declares it, while server/discover preserves the wrapped handler's value.
+    fn add_router_capabilities(&self, capabilities: &mut ServerCapabilities) {
+        self.add_router_discover_capabilities(capabilities);
+        capabilities
+            .tools
+            .get_or_insert_with(Default::default)
+            .list_changed = Some(true);
+    }
+
+    fn add_router_discover_capabilities(&self, capabilities: &mut ServerCapabilities) {
+        // Discovery preserves the wrapped handler's listChanged subscription contract.
+        capabilities.tools.get_or_insert_with(Default::default);
+        if !self.prompt_router.map.is_empty() {
+            capabilities.prompts.get_or_insert_with(Default::default);
+        }
+    }
 }
 
 impl<S> Service<RoleServer> for Router<S>
@@ -95,7 +114,28 @@ where
         request: <RoleServer as crate::service::ServiceRole>::PeerReq,
         context: crate::service::RequestContext<RoleServer>,
     ) -> Result<<RoleServer as crate::service::ServiceRole>::Resp, crate::ErrorData> {
+        let protocol_version = context.protocol_version();
         match request {
+            ClientRequest::InitializeRequest(request) => self
+                .service
+                .handle_request(ClientRequest::InitializeRequest(request), context)
+                .await
+                .map(|mut result| {
+                    if let ServerResult::InitializeResult(result) = &mut result {
+                        self.add_router_capabilities(&mut result.capabilities);
+                    }
+                    result
+                }),
+            ClientRequest::DiscoverRequest(request) => self
+                .service
+                .handle_request(ClientRequest::DiscoverRequest(request), context)
+                .await
+                .map(|mut result| {
+                    if let ServerResult::DiscoverResult(result) = &mut result {
+                        self.add_router_discover_capabilities(&mut result.capabilities);
+                    }
+                    result
+                }),
             ClientRequest::CallToolRequest(request) => {
                 if self
                     .tool_router
@@ -108,8 +148,12 @@ where
                         request.params,
                         context,
                     );
-                    let result = self.tool_router.call(tool_call_context).await?;
-                    Ok(ServerResult::from(result))
+                    let result = self
+                        .tool_router
+                        .call(tool_call_context)
+                        .await
+                        .map(ServerResult::from);
+                    shape_result_for_protocol_version(result, protocol_version.as_ref())
                 } else {
                     self.service
                         .handle_request(ClientRequest::CallToolRequest(request), context)
@@ -118,10 +162,13 @@ where
             }
             ClientRequest::ListToolsRequest(_) => {
                 let tools = self.tool_router.list_all();
-                Ok(ServerResult::ListToolsResult(ListToolsResult {
-                    tools,
-                    ..Default::default()
-                }))
+                shape_result_for_protocol_version(
+                    Ok(ServerResult::ListToolsResult(ListToolsResult {
+                        tools,
+                        ..Default::default()
+                    })),
+                    protocol_version.as_ref(),
+                )
             }
             ClientRequest::GetPromptRequest(request) => {
                 if self.prompt_router.has_route(request.params.name.as_ref()) {
@@ -131,8 +178,12 @@ where
                         request.params.arguments,
                         context,
                     );
-                    let result = self.prompt_router.get_prompt(prompt_context).await?;
-                    Ok(ServerResult::from(result))
+                    let result = self
+                        .prompt_router
+                        .get_prompt(prompt_context)
+                        .await
+                        .map(ServerResult::from);
+                    shape_result_for_protocol_version(result, protocol_version.as_ref())
                 } else {
                     self.service
                         .handle_request(ClientRequest::GetPromptRequest(request), context)
@@ -141,10 +192,13 @@ where
             }
             ClientRequest::ListPromptsRequest(_) => {
                 let prompts = self.prompt_router.list_all();
-                Ok(ServerResult::ListPromptsResult(ListPromptsResult {
-                    prompts,
-                    ..Default::default()
-                }))
+                shape_result_for_protocol_version(
+                    Ok(ServerResult::ListPromptsResult(ListPromptsResult {
+                        prompts,
+                        ..Default::default()
+                    })),
+                    protocol_version.as_ref(),
+                )
             }
             rest => self.service.handle_request(rest, context).await,
         }
@@ -152,10 +206,7 @@ where
 
     fn get_info(&self) -> <RoleServer as crate::service::ServiceRole>::Info {
         let mut info = ServerHandler::get_info(&self.service);
-        info.capabilities
-            .tools
-            .get_or_insert_with(Default::default)
-            .list_changed = Some(true);
+        self.add_router_capabilities(&mut info.capabilities);
         info
     }
 
