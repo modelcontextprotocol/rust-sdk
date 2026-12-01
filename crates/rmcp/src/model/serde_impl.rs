@@ -112,6 +112,8 @@ struct Proxy<'a, M, P> {
 #[derive(Serialize, Deserialize)]
 struct ProxyOptionalParam<'a, M, P> {
     method: M,
+    // JSON-RPC 2.0 allows `params` to be omitted, but not to be `null`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     params: Option<WithMeta<'a, P>>,
 }
 
@@ -502,8 +504,9 @@ mod test {
     use serde_json::json;
 
     use crate::model::{
-        CallToolRequest, CallToolRequestParams, CustomRequest, Extensions, InitializedNotification,
-        ListToolsRequest, NotificationMetaObject, PingRequest, RequestMetaObject,
+        CallToolRequest, CallToolRequestParams, CustomNotification, CustomRequest, Extensions,
+        InitializedNotification, ListToolsRequest, NotificationMetaObject, PingRequest,
+        RequestMetaObject,
     };
 
     #[test]
@@ -764,6 +767,36 @@ mod test {
         assert!(
             value.get("params").is_none(),
             "meta-less no-param requests must keep the historical wire shape: {value}"
+        );
+    }
+
+    #[test]
+    fn test_custom_request_and_notification_without_params_omit_params_key() {
+        // JSON-RPC 2.0 lets `params` be omitted but not be `null`, and the
+        // MCP schema types it as an object; peers such as the TypeScript SDK
+        // reject `"params": null`.
+        let req = CustomRequest::new("custom/no-params", None);
+        let value = serde_json::to_value(&req).unwrap();
+        assert!(value.get("params").is_none(), "unexpected params: {value}");
+
+        let notification = CustomNotification::new("notifications/custom", None);
+        let value = serde_json::to_value(&notification).unwrap();
+        assert!(value.get("params").is_none(), "unexpected params: {value}");
+
+        // A message received without params is sent on the same way.
+        let req: CustomRequest =
+            serde_json::from_value(json!({ "method": "custom/no-params" })).unwrap();
+        assert_eq!(req.params, None);
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            json!({ "method": "custom/no-params" })
+        );
+
+        // Explicit params, including an empty object, are still sent.
+        let req = CustomRequest::new("custom/empty", Some(json!({})));
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            json!({ "method": "custom/empty", "params": {} })
         );
     }
 
