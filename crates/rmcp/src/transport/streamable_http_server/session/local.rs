@@ -495,6 +495,11 @@ impl LocalSessionWorker {
             self.unregister_resource(&resource);
         }
     }
+    fn has_request_in_flight(&self) -> bool {
+        self.resource_router
+            .keys()
+            .any(|key| matches!(key, ResourceKey::McpRequestId(_)))
+    }
     fn evict_expired_channels(&mut self) {
         let ttl = self.session_config.completed_cache_ttl;
         self.tx_router
@@ -1128,6 +1133,7 @@ impl Worker for LocalSessionWorker {
         loop {
             self.evict_expired_channels();
             let next_eviction = self.next_completed_eviction_deadline();
+            let idle_timeout_at = idle_deadline.filter(|_| !self.has_request_in_flight());
             let event = tokio::select! {
                 event = self.event_rx.recv() => {
                     if let Some(event) = event {
@@ -1143,7 +1149,7 @@ impl Worker for LocalSessionWorker {
                     return Err(WorkerQuitReason::Cancelled)
                 }
                 _ = async {
-                    match idle_deadline {
+                    match idle_timeout_at {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
                         None => std::future::pending().await,
                     }
@@ -1261,6 +1267,7 @@ pub struct SessionConfig {
     /// the capacity of the channel for the session. Default is 16.
     pub channel_capacity: usize,
     /// The session will be closed after this duration of inactivity.
+    /// A session with a request still awaiting its response is not idle.
     ///
     /// This serves as a safety net for cleaning up sessions whose HTTP
     /// connections have silently dropped (e.g., due to an HTTP/2
@@ -1666,6 +1673,82 @@ mod completed_channel_resume_tests {
             .unwrap();
         init_handle.await.unwrap().unwrap();
         (handle, transport)
+    }
+
+    async fn start_ping_request(
+        handle: &LocalSessionHandle,
+        transport: &mut WorkerTransport<LocalSessionWorker>,
+        request_id: RequestId,
+    ) -> StreamableHttpMessageReceiver {
+        use crate::{model::PingRequest, transport::Transport};
+
+        let receiver = handle.establish_request_wise_channel().await.unwrap();
+        handle
+            .push_message(
+                ClientJsonRpcMessage::request(
+                    ClientRequest::PingRequest(PingRequest::default()),
+                    request_id,
+                ),
+                receiver.http_request_id,
+            )
+            .await
+            .unwrap();
+        assert!(transport.receive().await.is_some());
+        receiver
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_should_not_close_session_when_request_in_flight() {
+        use crate::transport::Transport;
+
+        let config = SessionConfig {
+            keep_alive: Some(Duration::from_secs(1)),
+            sse_retry: None,
+            ..SessionConfig::default()
+        };
+        let (handle, mut transport) = spawn_initialized_session(config).await;
+        let req_id = RequestId::Number(2);
+        let receiver = start_ping_request(&handle, &mut transport, req_id.clone()).await;
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+        transport
+            .send(ServerJsonRpcMessage::response(
+                ServerResult::EmptyResult(EmptyResult {}),
+                req_id,
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(drain_receiver(receiver).await.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_should_close_session_after_in_flight_request_completes() {
+        use crate::transport::Transport;
+
+        let config = SessionConfig {
+            keep_alive: Some(Duration::from_secs(1)),
+            ..SessionConfig::default()
+        };
+        let (handle, mut transport) = spawn_initialized_session(config).await;
+        let req_id = RequestId::Number(2);
+        let receiver = start_ping_request(&handle, &mut transport, req_id.clone()).await;
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+        transport
+            .send(ServerJsonRpcMessage::response(
+                ServerResult::EmptyResult(EmptyResult {}),
+                req_id,
+            ))
+            .await
+            .unwrap();
+        drain_receiver(receiver).await;
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(transport.receive().await.is_none());
+        drop(handle);
     }
 
     #[tokio::test(start_paused = true)]
