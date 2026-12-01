@@ -820,8 +820,7 @@ impl<R: ServiceRole> RequestHandle<R> {
                 Err(_) => {
                     let error = Err(ServiceError::Timeout { timeout });
                     // cancel this request
-                    self.send_timeout_cancel_notification(Self::REQUEST_TIMEOUT_REASON)
-                        .await;
+                    self.send_timeout_cancel_notification(Self::REQUEST_TIMEOUT_REASON);
                     error
                 }
             },
@@ -848,18 +847,11 @@ impl<R: ServiceRole> RequestHandle<R> {
         result
     }
 
-    async fn send_timeout_cancel_notification(&self, reason: &str) {
+    fn send_timeout_cancel_notification(&self, reason: &str) {
         self.peer.unregister_subscription(&self.id);
-        let notification = CancelledNotification {
-            params: CancelledNotificationParam {
-                request_id: Some(self.id.clone()),
-                reason: Some(reason.to_owned()),
-                meta: None,
-            },
-            method: crate::model::CancelledNotificationMethod,
-            extensions: Default::default(),
-        };
-        let _ = self.peer.send_notification(notification.into()).await;
+        // Cancellation is best-effort: a stalled transport must not delay the timeout.
+        self.peer
+            .try_cancel_request(self.id.clone(), Some(reason.to_owned()));
     }
 
     async fn await_response_with_progress_timeout(
@@ -886,7 +878,7 @@ impl<R: ServiceRole> RequestHandle<R> {
                     }
                 }, if idle_sleep.is_some() => {
                     if let Some((timeout, _)) = idle_sleep.as_ref() {
-                        self.send_timeout_cancel_notification(Self::REQUEST_TIMEOUT_REASON).await;
+                        self.send_timeout_cancel_notification(Self::REQUEST_TIMEOUT_REASON);
                         return Err(ServiceError::Timeout { timeout: *timeout });
                     }
                 }
@@ -896,7 +888,7 @@ impl<R: ServiceRole> RequestHandle<R> {
                     }
                 }, if max_total_sleep.is_some() => {
                     if let Some((timeout, _)) = max_total_sleep.as_ref() {
-                        self.send_timeout_cancel_notification(Self::REQUEST_MAX_TOTAL_TIMEOUT_REASON).await;
+                        self.send_timeout_cancel_notification(Self::REQUEST_MAX_TOTAL_TIMEOUT_REASON);
                         return Err(ServiceError::Timeout { timeout: *timeout });
                     }
                 }
