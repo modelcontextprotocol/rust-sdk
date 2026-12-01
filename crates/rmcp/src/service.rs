@@ -505,10 +505,14 @@ impl<R: ServiceRole, S: Service<R>> DynService<R> for S {
     }
 }
 
+#[cfg(not(target_has_atomic = "64"))]
+pub(crate) use std::sync::atomic::AtomicU32 as AtomicCounter;
+#[cfg(target_has_atomic = "64")]
+pub(crate) use std::sync::atomic::AtomicU64 as AtomicCounter;
 use std::{
     collections::{HashMap, VecDeque},
     ops::Deref,
-    sync::{Arc, atomic::AtomicU32},
+    sync::Arc,
     time::Duration,
 };
 
@@ -538,7 +542,7 @@ pub(crate) fn remove_pending_request<T>(
 
 #[derive(Debug, Default)]
 pub struct AtomicU32Provider {
-    id: AtomicU32,
+    id: AtomicCounter,
 }
 
 impl RequestIdProvider for AtomicU32Provider {
