@@ -2400,3 +2400,41 @@ mod sep2260_marker_tests {
         );
     }
 }
+
+#[cfg(all(test, feature = "server"))]
+mod request_timeout_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn timeout_does_not_wait_for_outbound_capacity() {
+        let (peer, mut outbound) =
+            Peer::<RoleServer>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        let handle = peer
+            .send_request_with_option(
+                crate::model::ServerRequest::PingRequest(Default::default()),
+                PeerRequestOptions::with_timeout(Duration::from_millis(5))
+                    .reset_timeout_on_progress(),
+            )
+            .await
+            .unwrap();
+        let token = handle.progress_token.clone();
+        // Keep the request pending and reserve all capacity, as concurrent senders can.
+        let _request = outbound.recv().await.unwrap();
+        let _permits = peer
+            .tx
+            .reserve_many(Peer::<RoleServer>::CLIENT_CHANNEL_BUFFER_SIZE)
+            .await
+            .unwrap();
+
+        let result =
+            tokio::time::timeout(Duration::from_millis(200), handle.await_response()).await;
+        assert!(matches!(result, Ok(Err(ServiceError::Timeout { .. }))));
+        assert!(
+            !peer
+                .progress_timeout_watchers
+                .read()
+                .await
+                .contains_key(&token)
+        );
+    }
+}

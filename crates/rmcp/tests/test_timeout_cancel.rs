@@ -1,0 +1,161 @@
+#![cfg(all(feature = "server", not(feature = "local")))]
+
+use std::{convert::Infallible, sync::Arc, time::Duration};
+
+use rmcp::{
+    ServerHandler, ServiceError,
+    model::{JsonRpcMessage, ServerRequest},
+    service::{PeerRequestOptions, RoleServer, RxJsonRpcMessage, TxJsonRpcMessage, serve_directly},
+    transport::Transport,
+};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    sync::Notify,
+};
+
+const REQUEST_TIMEOUT: Duration = Duration::from_millis(50);
+const DEADLINE: Duration = Duration::from_millis(200);
+
+fn timeout_options() -> [PeerRequestOptions; 4] {
+    [
+        PeerRequestOptions::with_timeout(REQUEST_TIMEOUT),
+        PeerRequestOptions::with_timeout(REQUEST_TIMEOUT).reset_timeout_on_progress(),
+        PeerRequestOptions::no_options().with_max_total_timeout(REQUEST_TIMEOUT),
+        PeerRequestOptions::with_timeout(Duration::from_secs(1))
+            .reset_timeout_on_progress()
+            .with_max_total_timeout(REQUEST_TIMEOUT),
+    ]
+}
+
+struct TestServer;
+impl ServerHandler for TestServer {}
+
+struct StalledCancellation(Arc<Notify>);
+
+impl Transport<RoleServer> for StalledCancellation {
+    type Error = Infallible;
+
+    fn send(
+        &mut self,
+        message: TxJsonRpcMessage<RoleServer>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        let started = self.0.clone();
+        async move {
+            if matches!(message, JsonRpcMessage::Notification(_)) {
+                started.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+    }
+
+    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
+        std::future::pending().await
+    }
+
+    async fn close(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn timeout_returns_when_cancellation_send_stalls() {
+    for options in timeout_options() {
+        let started = Arc::new(Notify::new());
+        let service = serve_directly::<RoleServer, _, _, _, _>(
+            TestServer,
+            StalledCancellation(started.clone()),
+            None,
+        );
+        let handle = service
+            .send_request_with_option(ServerRequest::PingRequest(Default::default()), options)
+            .await
+            .unwrap();
+
+        let result = tokio::time::timeout(DEADLINE, handle.await_response()).await;
+        assert!(
+            matches!(result, Ok(Err(ServiceError::Timeout { timeout })) if timeout == REQUEST_TIMEOUT),
+            "request did not return its configured timeout while cancellation was stalled: {result:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(1), started.notified())
+            .await
+            .expect("cancellation send never started");
+    }
+}
+
+#[tokio::test]
+async fn timeout_returns_when_async_rw_cancellation_is_backpressured() {
+    for options in timeout_options() {
+        let (transport, remote) = tokio::io::duplex(1);
+        let service = serve_directly::<RoleServer, _, _, _, _>(TestServer, transport, None);
+        let handle = service
+            .send_request_with_option(ServerRequest::PingRequest(Default::default()), options)
+            .await
+            .unwrap();
+
+        // Drain the request, but keep the remote end open without reading the
+        // cancellation. Its frame cannot fit in the one-byte write buffer.
+        let mut remote = BufReader::new(remote);
+        let mut request = String::new();
+        tokio::time::timeout(Duration::from_secs(1), remote.read_line(&mut request))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(request.contains("\"method\":\"ping\""));
+
+        let result = tokio::time::timeout(DEADLINE, handle.await_response()).await;
+        assert!(
+            matches!(result, Ok(Err(ServiceError::Timeout { timeout })) if timeout == REQUEST_TIMEOUT),
+            "request did not return its configured timeout while cancellation was backpressured: {result:?}"
+        );
+        // Unblock the writer and verify the cancellation was not aborted midway.
+        let mut cancellation = String::new();
+        tokio::time::timeout(Duration::from_secs(1), remote.read_line(&mut cancellation))
+            .await
+            .unwrap()
+            .unwrap();
+        let notification: serde_json::Value = serde_json::from_str(&cancellation).unwrap();
+        assert_eq!(notification["method"], "notifications/cancelled");
+    }
+}
+
+#[tokio::test]
+async fn timeout_cancellation_reaches_a_writable_peer() {
+    for options in timeout_options() {
+        let expected_reason = if options.timeout == Some(REQUEST_TIMEOUT) {
+            "request timeout"
+        } else {
+            "maximum total timeout exceeded"
+        };
+        let (transport, remote) = tokio::io::duplex(4096);
+        let service = serve_directly::<RoleServer, _, _, _, _>(TestServer, transport, None);
+        let handle = service
+            .send_request_with_option(ServerRequest::PingRequest(Default::default()), options)
+            .await
+            .unwrap();
+        let id = handle.id.clone();
+        let result = tokio::time::timeout(DEADLINE, handle.await_response()).await;
+        assert!(
+            matches!(result, Ok(Err(ServiceError::Timeout { timeout })) if timeout == REQUEST_TIMEOUT)
+        );
+
+        let mut remote = BufReader::new(remote);
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(1), remote.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(1), remote.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        let notification: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(notification["method"], "notifications/cancelled");
+        assert_eq!(
+            notification["params"]["requestId"],
+            serde_json::to_value(id).unwrap()
+        );
+        assert_eq!(notification["params"]["reason"], expected_reason);
+    }
+}
