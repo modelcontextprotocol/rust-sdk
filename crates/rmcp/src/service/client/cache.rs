@@ -414,6 +414,20 @@ impl<R: ServiceRole> Peer<R> {
             .await;
     }
 
+    /// Removes the exact cached entry (across private and public partitions)
+    /// for `logical_key` without affecting sibling keys or unrelated in-flight
+    /// cache writes.
+    pub(crate) async fn invalidate_cached_response(&self, logical_key: &str) {
+        let mut cache = self.response_cache.write().await;
+        let private_key = Self::cache_key(
+            logical_key,
+            CachePartition::Private(Self::private_partition(&cache.config)),
+        );
+        let public_key = Self::cache_key(logical_key, CachePartition::Public);
+        cache.entries.remove(&private_key);
+        cache.entries.remove(&public_key);
+    }
+
     pub(crate) async fn invalidate_cached_responses(&self, prefix: &str) {
         let mut cache = self.response_cache.write().await;
         cache.generation = cache.generation.wrapping_add(1);

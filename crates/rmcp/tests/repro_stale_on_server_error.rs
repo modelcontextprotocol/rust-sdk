@@ -50,33 +50,41 @@ impl ClientHandler for Client {
 }
 
 #[tokio::test]
-async fn authoritative_server_error_is_masked_by_stale_cache() {
+async fn mcp_error_is_not_masked_by_stale_cache() {
     let (s, c) = tokio::io::duplex(4096);
     let server = Server::default();
     let calls = server.calls.clone();
     let mut server_info = InitializeResult::default();
     server_info.protocol_version = ProtocolVersion::V_2026_07_28;
-    let _server = serve_directly::<RoleServer, _, _, _, _>(server, s, Some(Client.get_info()));
+    let server_handle =
+        serve_directly::<RoleServer, _, _, _, _>(server, s, Some(Client.get_info()));
     let client = serve_directly::<RoleClient, _, _, _, _>(Client, c, Some(server_info.into()));
 
     let first = client
         .read_resource(ReadResourceRequestParams::new("file:///doc"))
         .await
         .unwrap();
-    println!("first:  {:?}", first.contents);
+    assert_eq!(first.contents.len(), 1);
 
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     let second = client
         .read_resource(ReadResourceRequestParams::new("file:///doc"))
         .await;
-    println!("server calls = {}", calls.load(Ordering::SeqCst));
-    println!(
-        "second: {:?}",
-        second.as_ref().map(|r| (&r.contents, r.ttl_ms))
-    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert!(
         second.is_err(),
         "server answered resource_not_found but the client returned stale content"
+    );
+
+    // After the authoritative rejection drops the cached entry, a subsequent
+    // transport outage must not resurrect the deleted resource from stale cache.
+    drop(server_handle);
+    let third = client
+        .read_resource(ReadResourceRequestParams::new("file:///doc"))
+        .await;
+    assert!(
+        third.is_err(),
+        "stale cache entry should have been dropped after authoritative McpError"
     );
 }
