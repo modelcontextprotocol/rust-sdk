@@ -1,6 +1,13 @@
 #![cfg(all(feature = "server", not(feature = "local")))]
 
-use std::{convert::Infallible, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use rmcp::{
     ServerHandler, ServiceError,
@@ -30,7 +37,11 @@ fn timeout_options() -> [PeerRequestOptions; 4] {
 struct TestServer;
 impl ServerHandler for TestServer {}
 
-struct StalledCancellation(Arc<Notify>);
+struct StalledCancellation {
+    started: Arc<Notify>,
+    sends: Arc<AtomicUsize>,
+    requests: Arc<Notify>,
+}
 
 impl Transport<RoleServer> for StalledCancellation {
     type Error = Infallible;
@@ -39,7 +50,12 @@ impl Transport<RoleServer> for StalledCancellation {
         &mut self,
         message: TxJsonRpcMessage<RoleServer>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        let started = self.0.clone();
+        let started = self.started.clone();
+        if matches!(&message, JsonRpcMessage::Notification(_)) {
+            self.sends.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.requests.notify_one();
+        }
         async move {
             if matches!(message, JsonRpcMessage::Notification(_)) {
                 started.notify_one();
@@ -64,7 +80,11 @@ async fn timeout_returns_when_cancellation_send_stalls() {
         let started = Arc::new(Notify::new());
         let service = serve_directly::<RoleServer, _, _, _, _>(
             TestServer,
-            StalledCancellation(started.clone()),
+            StalledCancellation {
+                started: started.clone(),
+                sends: Default::default(),
+                requests: Default::default(),
+            },
             None,
         );
         let handle = service
@@ -158,4 +178,53 @@ async fn timeout_cancellation_reaches_a_writable_peer() {
         );
         assert_eq!(notification["params"]["reason"], expected_reason);
     }
+}
+
+#[tokio::test]
+async fn repeated_timeouts_bound_stalled_cancellation_writes() {
+    let started = Arc::new(Notify::new());
+    let sends = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(Notify::new());
+    let service = serve_directly::<RoleServer, _, _, _, _>(
+        TestServer,
+        StalledCancellation {
+            started: started.clone(),
+            sends: sends.clone(),
+            requests: requests.clone(),
+        },
+        None,
+    );
+    for i in 0..30 {
+        let options = PeerRequestOptions::with_timeout(Duration::from_millis(20));
+        let handle = service
+            .send_request_with_option(ServerRequest::PingRequest(Default::default()), options)
+            .await
+            .unwrap();
+        tokio::time::timeout(DEADLINE, requests.notified())
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(DEADLINE, handle.await_response()).await;
+        assert!(matches!(result, Ok(Err(ServiceError::Timeout { .. }))));
+        if i == 0 {
+            tokio::time::timeout(DEADLINE, started.notified())
+                .await
+                .unwrap();
+        }
+    }
+    // The next request is a FIFO barrier for the final queued cancellation.
+    let _handle = service
+        .send_request_with_option(
+            ServerRequest::PingRequest(Default::default()),
+            PeerRequestOptions::no_options(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(DEADLINE, requests.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        sends.load(Ordering::SeqCst),
+        1,
+        "stalled cancellation writes exceeded the per-peer bound"
+    );
 }
