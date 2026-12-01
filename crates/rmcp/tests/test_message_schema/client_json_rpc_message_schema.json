@@ -142,18 +142,12 @@
         },
         "arguments": {
           "description": "Arguments to pass to the tool (must match the tool's input schema)",
-          "type": [
-            "object",
-            "null"
-          ],
+          "type": "object",
           "additionalProperties": true
         },
         "inputResponses": {
           "description": "Client responses to server-initiated input requests from a previous\n[`InputRequiredResult`]. Present only when retrying after an incomplete result.",
-          "type": [
-            "object",
-            "null"
-          ],
+          "type": "object",
           "additionalProperties": true
         },
         "name": {
@@ -162,10 +156,7 @@
         },
         "requestState": {
           "description": "Opaque request state echoed back from a previous [`InputRequiredResult`].\nClients MUST return this value exactly as received.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         }
       },
       "required": [

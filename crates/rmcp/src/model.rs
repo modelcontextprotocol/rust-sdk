@@ -4484,6 +4484,7 @@ pub struct CallToolRequestParams {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_non_null_option"
     )]
+    #[cfg_attr(feature = "schemars", schemars(with = "JsonObject"))]
     pub arguments: Option<JsonObject>,
     /// Client responses to server-initiated input requests from a previous
     /// [`InputRequiredResult`]. Present only when retrying after an incomplete result.
@@ -4492,6 +4493,7 @@ pub struct CallToolRequestParams {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_non_null_option"
     )]
+    #[cfg_attr(feature = "schemars", schemars(with = "InputResponses"))]
     pub input_responses: Option<InputResponses>,
     /// Opaque request state echoed back from a previous [`InputRequiredResult`].
     /// Clients MUST return this value exactly as received.
@@ -4500,6 +4502,7 @@ pub struct CallToolRequestParams {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_non_null_option"
     )]
+    #[cfg_attr(feature = "schemars", schemars(with = "String"))]
     pub request_state: Option<String>,
 }
 
