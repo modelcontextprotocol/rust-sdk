@@ -544,7 +544,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 pub trait RequestIdProvider: Send + Sync + 'static {
     fn next_request_id(&self) -> RequestId;
@@ -819,6 +819,11 @@ impl<R: ServiceRole> RequestHandle<R> {
     pub const REQUEST_TIMEOUT_REASON: &str = "request timeout";
     pub const REQUEST_MAX_TOTAL_TIMEOUT_REASON: &str = "maximum total timeout exceeded";
 
+    /// Wait for the response, subject to the configured timeouts.
+    ///
+    /// Timeout cancellation is best-effort and may be dropped; at most one
+    /// best-effort cancellation is queued or in flight per peer. A stalled write
+    /// can keep `has_pending_outbound_request` true and delay graceful quit.
     pub async fn await_response(mut self) -> Result<R::PeerResp, ServiceError> {
         let timeout = self.options.timeout;
         let max_total_timeout = self.options.max_total_timeout;
@@ -830,7 +835,7 @@ impl<R: ServiceRole> RequestHandle<R> {
         let result = match (timeout, max_total_timeout, reset_timeout_on_progress) {
             (Some(timeout), None, false) => match tokio::time::timeout(timeout, &mut self.rx).await
             {
-                Ok(response) => response.map_err(|_e| ServiceError::TransportClosed)?,
+                Ok(response) => response.unwrap_or(Err(ServiceError::TransportClosed)),
                 Err(_) => {
                     let error = Err(ServiceError::Timeout { timeout });
                     // cancel this request
@@ -840,7 +845,7 @@ impl<R: ServiceRole> RequestHandle<R> {
             },
             (None, None, _) => (&mut self.rx)
                 .await
-                .map_err(|_e| ServiceError::TransportClosed)?,
+                .unwrap_or(Err(ServiceError::TransportClosed)),
             _ => {
                 self.await_response_with_progress_timeout(
                     timeout,
@@ -862,7 +867,6 @@ impl<R: ServiceRole> RequestHandle<R> {
     }
 
     fn send_timeout_cancel_notification(&self, reason: &str) {
-        self.peer.unregister_subscription(&self.id);
         // Cancellation is best-effort: a stalled transport must not delay the timeout.
         self.peer
             .try_cancel_request(self.id.clone(), Some(reason.to_owned()));
@@ -969,6 +973,7 @@ pub(crate) enum PeerSinkMessage<R: ServiceRole> {
         /// The peer request whose handler sent it, if any.
         origin: Option<RequestId>,
         responder: Responder<Result<(), ServiceError>>,
+        cancellation_permit: Option<OwnedSemaphorePermit>,
     },
 }
 
@@ -993,6 +998,7 @@ pub struct Peer<R: ServiceRole> {
     client_request_metadata: Arc<OnceLock<ClientRequestMetadata>>,
     inline_protocol_version: Arc<OnceLock<ProtocolVersion>>,
     subscription_channels: Arc<std::sync::RwLock<SubscriptionChannelMap<R::PeerNot>>>,
+    cancellation_semaphore: Arc<Semaphore>,
     #[cfg(feature = "client")]
     response_cache: client::cache::PeerResponseCache<R>,
 }
@@ -1011,6 +1017,7 @@ where
             client_request_metadata: self.client_request_metadata.clone(),
             inline_protocol_version: self.inline_protocol_version.clone(),
             subscription_channels: self.subscription_channels.clone(),
+            cancellation_semaphore: self.cancellation_semaphore.clone(),
             #[cfg(feature = "client")]
             response_cache: self.response_cache.clone(),
         }
@@ -1087,6 +1094,8 @@ impl<R: ServiceRole> Peer<R> {
                 client_request_metadata: Default::default(),
                 inline_protocol_version: Default::default(),
                 subscription_channels: Default::default(),
+                // Include queued and in-flight best-effort cancellations in the bound.
+                cancellation_semaphore: Arc::new(Semaphore::new(1)),
                 #[cfg(feature = "client")]
                 response_cache: Default::default(),
             },
@@ -1114,6 +1123,7 @@ impl<R: ServiceRole> Peer<R> {
                 notification,
                 origin,
                 responder,
+                cancellation_permit: None,
             })
             .await
             .map_err(|_m| ServiceError::TransportClosed)?;
@@ -1258,6 +1268,9 @@ impl<R: ServiceRole> Peer<R> {
     }
 
     pub(crate) fn try_cancel_request(&self, id: RequestId, reason: Option<String>) {
+        let Ok(permit) = self.cancellation_semaphore.clone().try_acquire_owned() else {
+            return;
+        };
         let notification = CancelledNotification {
             params: CancelledNotificationParam {
                 request_id: Some(id),
@@ -1272,6 +1285,7 @@ impl<R: ServiceRole> Peer<R> {
             notification: notification.into(),
             origin: None,
             responder,
+            cancellation_permit: Some(permit),
         });
     }
 
@@ -1684,6 +1698,7 @@ where
             Notification {
                 responder: Responder<Result<(), ServiceError>>,
                 cancellation_param: Option<CancelledNotificationParam>,
+                cancellation_permit: Option<OwnedSemaphorePermit>,
                 result: Result<(), DynamicTransportError>,
             },
             /// A progress notification for a request the peer cancelled; it
@@ -1807,6 +1822,7 @@ where
                     responder,
                     result,
                     cancellation_param,
+                    cancellation_permit: _cancellation_permit,
                 }) => {
                     let response = if let Err(e) = result {
                         Err(ServiceError::TransportSend(e))
@@ -1881,6 +1897,7 @@ where
                     notification,
                     origin,
                     responder,
+                    cancellation_permit,
                 }) => {
                     // Progress for a request of the peer: nothing not yet handed to
                     // the transport is written once the peer has cancelled it.
@@ -1941,6 +1958,7 @@ where
                     send_task_set.spawn(send.map(move |result| SendTaskResult::Notification {
                         responder,
                         cancellation_param,
+                        cancellation_permit,
                         result: result.map_err(DynamicTransportError::new::<T, R>),
                     }).instrument(current_span));
                 }
@@ -2448,6 +2466,7 @@ mod request_timeout_tests {
                 .contains_key(&token)
         );
     }
+
     #[cfg(feature = "client")]
     #[tokio::test]
     async fn closed_response_cleans_up_subscription() {
