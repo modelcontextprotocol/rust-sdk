@@ -262,40 +262,58 @@ impl<R: ServiceRole> Peer<R> {
     where
         R::PeerResp: RemainingTtl,
     {
+        let cache = self.response_cache.read().await;
         let now = Instant::now();
+        let (response, keys_to_remove) = Self::lookup_cached_response(&cache, logical_key, now);
+        if keys_to_remove.iter().all(Option::is_none) {
+            return response.map(|entry| entry.fresh_value(now));
+        }
+        drop(cache);
+
+        // Recheck after acquiring the write lock. A concurrent request may
+        // have replaced an expired entry or changed the active partition.
         let mut cache = self.response_cache.write().await;
+        let now = Instant::now();
+        let (response, keys_to_remove) = Self::lookup_cached_response(&cache, logical_key, now);
+        let response = response.map(|entry| entry.fresh_value(now));
+        for key in keys_to_remove.into_iter().flatten() {
+            cache.entries.remove(&key);
+        }
+        response
+    }
+
+    fn lookup_cached_response<'a>(
+        cache: &'a PeerResponseCacheState<R>,
+        logical_key: &str,
+        now: Instant,
+    ) -> (
+        Option<&'a CachedPeerResponse<R::PeerResp>>,
+        [Option<CacheKey>; 2],
+    ) {
+        let mut keys_to_remove = [None, None];
         if !cache.config.enabled {
-            return None;
-        }
-        let keep_stale = cache.config.serve_stale_on_error;
-
-        let private_key = Self::cache_key(
-            logical_key,
-            CachePartition::Private(Self::private_partition(&cache.config)),
-        );
-        let private_fresh = cache.entries.get(&private_key).and_then(|entry| {
-            (entry.expires_at > now && entry.scope == CacheScope::Private)
-                .then(|| entry.fresh_value(now))
-        });
-        if let Some(value) = private_fresh {
-            return Some(value);
-        }
-        if !keep_stale {
-            cache.entries.remove(&private_key);
+            return (None, keys_to_remove);
         }
 
-        let public_key = Self::cache_key(logical_key, CachePartition::Public);
-        let public_fresh = cache.entries.get(&public_key).and_then(|entry| {
-            (entry.expires_at > now && entry.scope == CacheScope::Public)
-                .then(|| entry.fresh_value(now))
-        });
-        if let Some(value) = public_fresh {
-            return Some(value);
+        let partitions = [
+            (
+                CachePartition::Private(Self::private_partition(&cache.config)),
+                CacheScope::Private,
+            ),
+            (CachePartition::Public, CacheScope::Public),
+        ];
+        for ((partition, scope), key_to_remove) in partitions.into_iter().zip(&mut keys_to_remove) {
+            let key = Self::cache_key(logical_key, partition);
+            if let Some(entry) = cache.entries.get(&key) {
+                if entry.expires_at > now && entry.scope == scope {
+                    return (Some(entry), keys_to_remove);
+                }
+                if !cache.config.serve_stale_on_error {
+                    *key_to_remove = Some(key);
+                }
+            }
         }
-        if !keep_stale {
-            cache.entries.remove(&public_key);
-        }
-        None
+        (None, keys_to_remove)
     }
 
     /// Returns a cached response ignoring its TTL, for use as a fallback when a
