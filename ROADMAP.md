@@ -109,4 +109,4 @@ the milestone:
 ## Nice-to-have (scorecard hygiene, not required for Tier 1)
 
 - [ ] Add a top-level `CHANGELOG.md` (release notes are currently managed by release-plz).
-- [ ] Add a top-level `CONTRIBUTING.md` (contributor docs currently live at `docs/CONTRIBUTE.MD`).
+- [ ] Add a top-level `CONTRIBUTING.md` (contributor docs currently live at `docs/CONTRIBUTING.md`).
