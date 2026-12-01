@@ -2448,4 +2448,42 @@ mod request_timeout_tests {
                 .contains_key(&token)
         );
     }
+    #[cfg(feature = "client")]
+    #[tokio::test]
+    async fn closed_response_cleans_up_subscription() {
+        use crate::model::{SubscriptionsListenRequest, SubscriptionsListenRequestParams};
+
+        for options in [
+            PeerRequestOptions::no_options(),
+            PeerRequestOptions::with_timeout(Duration::from_secs(1)),
+            PeerRequestOptions::with_timeout(Duration::from_secs(1)).reset_timeout_on_progress(),
+            PeerRequestOptions::no_options().with_max_total_timeout(Duration::from_secs(1)),
+        ] {
+            let (peer, mut outbound) =
+                Peer::<RoleClient>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+            let request = SubscriptionsListenRequest::new(SubscriptionsListenRequestParams::new(
+                Default::default(),
+            ));
+            let (handle, _notifications) = peer
+                .send_subscription_request(request.into(), options, 1)
+                .await
+                .unwrap();
+            let id = handle.id.clone();
+            let token = handle.progress_token.clone();
+            drop(outbound.recv().await.unwrap());
+
+            assert!(matches!(
+                handle.await_response().await,
+                Err(ServiceError::TransportClosed)
+            ));
+            assert!(peer.subscription_sender(&id).is_none());
+            assert!(
+                !peer
+                    .progress_timeout_watchers
+                    .read()
+                    .await
+                    .contains_key(&token)
+            );
+        }
+    }
 }
