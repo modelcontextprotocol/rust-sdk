@@ -1924,6 +1924,7 @@ where
                                 Some(Ok(result)) => SendTaskResult::Notification {
                                     responder,
                                     cancellation_param: None,
+                                    cancellation_permit,
                                     result: result.map_err(DynamicTransportError::new::<T, R>),
                                 },
                                 Some(Err(_panic)) => {
