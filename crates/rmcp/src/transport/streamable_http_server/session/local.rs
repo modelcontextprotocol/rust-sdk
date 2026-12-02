@@ -495,10 +495,20 @@ impl LocalSessionWorker {
             self.unregister_resource(&resource);
         }
     }
-    fn has_request_in_flight(&self) -> bool {
-        self.resource_router
-            .keys()
-            .any(|key| matches!(key, ResourceKey::McpRequestId(_)))
+    /// Whether a client is still connected to the stream of an unanswered request.
+    fn has_awaited_request(&self) -> bool {
+        self.resource_router.iter().any(|(resource, id)| {
+            matches!(resource, ResourceKey::McpRequestId(_))
+                && self
+                    .tx_router
+                    .get(id)
+                    .is_some_and(|channel| !channel.tx.tx.is_closed())
+        })
+    }
+    fn next_idle_deadline(&self) -> Option<Instant> {
+        self.session_config
+            .keep_alive
+            .and_then(|keep_alive| Instant::now().checked_add(keep_alive))
     }
     fn evict_expired_channels(&mut self) {
         let ttl = self.session_config.completed_cache_ttl;
@@ -1126,14 +1136,10 @@ impl Worker for LocalSessionWorker {
             .send(Ok(()))
             .map_err(|_| WorkerQuitReason::HandlerTerminated)?;
         let ct = context.cancellation_token.clone();
-        let mut idle_deadline = self
-            .session_config
-            .keep_alive
-            .and_then(|d| Instant::now().checked_add(d));
+        let mut idle_deadline = self.next_idle_deadline();
         loop {
             self.evict_expired_channels();
             let next_eviction = self.next_completed_eviction_deadline();
-            let idle_timeout_at = idle_deadline.filter(|_| !self.has_request_in_flight());
             let event = tokio::select! {
                 event = self.event_rx.recv() => {
                     if let Some(event) = event {
@@ -1149,14 +1155,18 @@ impl Worker for LocalSessionWorker {
                     return Err(WorkerQuitReason::Cancelled)
                 }
                 _ = async {
-                    match idle_timeout_at {
+                    match idle_deadline {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
                         None => std::future::pending().await,
                     }
                 } => {
-                    return Err(WorkerQuitReason::IdleTimeout(
-                        self.session_config.keep_alive.unwrap_or(Duration::MAX),
-                    ))
+                    if !self.has_awaited_request() {
+                        return Err(WorkerQuitReason::IdleTimeout(
+                            self.session_config.keep_alive.unwrap_or(Duration::MAX),
+                        ))
+                    }
+                    idle_deadline = self.next_idle_deadline();
+                    continue;
                 }
                 _ = async {
                     match next_eviction {
@@ -1167,10 +1177,7 @@ impl Worker for LocalSessionWorker {
                     continue;
                 }
             };
-            idle_deadline = self
-                .session_config
-                .keep_alive
-                .and_then(|d| Instant::now().checked_add(d));
+            idle_deadline = self.next_idle_deadline();
             match event {
                 InnerEvent::FromHandler(WorkerSendRequest {
                     message, responder, ..
@@ -1267,7 +1274,10 @@ pub struct SessionConfig {
     /// the capacity of the channel for the session. Default is 16.
     pub channel_capacity: usize,
     /// The session will be closed after this duration of inactivity.
-    /// A session with a request still awaiting its response is not idle.
+    /// An unanswered request extends the session for as long as the client
+    /// stays connected to that request's stream. Once the client disconnects,
+    /// the session closes within this duration even if the request never
+    /// completes.
     ///
     /// This serves as a safety net for cleaning up sessions whose HTTP
     /// connections have silently dropped (e.g., due to an HTTP/2
@@ -1697,21 +1707,30 @@ mod completed_channel_resume_tests {
         receiver
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn keep_alive_should_not_close_session_when_request_in_flight() {
-        use crate::transport::Transport;
+    async fn advance(duration: Duration) {
+        tokio::time::advance(duration).await;
+        tokio::task::yield_now().await;
+    }
 
-        let config = SessionConfig {
-            keep_alive: Some(Duration::from_secs(1)),
+    const KEEP_ALIVE: Duration = Duration::from_secs(10);
+
+    fn keep_alive_config() -> SessionConfig {
+        SessionConfig {
+            keep_alive: Some(KEEP_ALIVE),
             sse_retry: None,
             ..SessionConfig::default()
-        };
-        let (handle, mut transport) = spawn_initialized_session(config).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_should_not_close_session_when_client_awaits_request() {
+        use crate::transport::Transport;
+
+        let (handle, mut transport) = spawn_initialized_session(keep_alive_config()).await;
         let req_id = RequestId::Number(2);
         let receiver = start_ping_request(&handle, &mut transport, req_id.clone()).await;
 
-        tokio::time::advance(Duration::from_secs(5)).await;
-        tokio::task::yield_now().await;
+        advance(KEEP_ALIVE * 3).await;
         transport
             .send(ServerJsonRpcMessage::response(
                 ServerResult::EmptyResult(EmptyResult {}),
@@ -1724,19 +1743,24 @@ mod completed_channel_resume_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn keep_alive_should_close_session_after_in_flight_request_completes() {
+    async fn keep_alive_should_close_session_when_client_abandons_request() {
+        let (handle, mut transport) = spawn_initialized_session(keep_alive_config()).await;
+        let receiver = start_ping_request(&handle, &mut transport, RequestId::Number(2)).await;
+
+        drop(receiver);
+        advance(KEEP_ALIVE).await;
+
+        assert!(handle.event_tx.is_closed());
+    }
+
+    async fn spawn_session_idle_since_response()
+    -> (LocalSessionHandle, WorkerTransport<LocalSessionWorker>) {
         use crate::transport::Transport;
 
-        let config = SessionConfig {
-            keep_alive: Some(Duration::from_secs(1)),
-            ..SessionConfig::default()
-        };
-        let (handle, mut transport) = spawn_initialized_session(config).await;
+        let (handle, mut transport) = spawn_initialized_session(keep_alive_config()).await;
         let req_id = RequestId::Number(2);
         let receiver = start_ping_request(&handle, &mut transport, req_id.clone()).await;
-
-        tokio::time::advance(Duration::from_secs(5)).await;
-        tokio::task::yield_now().await;
+        advance(KEEP_ALIVE * 3 / 2).await;
         transport
             .send(ServerJsonRpcMessage::response(
                 ServerResult::EmptyResult(EmptyResult {}),
@@ -1745,10 +1769,25 @@ mod completed_channel_resume_tests {
             .await
             .unwrap();
         drain_receiver(receiver).await;
+        (handle, transport)
+    }
 
-        tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(transport.receive().await.is_none());
-        drop(handle);
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_should_restart_when_awaited_request_completes() {
+        let (handle, _transport) = spawn_session_idle_since_response().await;
+
+        advance(KEEP_ALIVE - Duration::from_millis(1)).await;
+
+        assert!(!handle.event_tx.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_should_close_session_after_awaited_request_completes() {
+        let (handle, _transport) = spawn_session_idle_since_response().await;
+
+        advance(KEEP_ALIVE).await;
+
+        assert!(handle.event_tx.is_closed());
     }
 
     #[tokio::test(start_paused = true)]
