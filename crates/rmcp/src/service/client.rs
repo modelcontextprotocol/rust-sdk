@@ -366,6 +366,18 @@ impl ServiceRole for RoleClient {
         }
     }
 
+    fn outbound_progress_token(notification: &Self::Not) -> Option<crate::model::ProgressToken> {
+        match notification {
+            ClientNotification::ProgressNotification(notification) => {
+                Some(notification.params.progress_token.clone())
+            }
+            ClientNotification::CustomNotification(notification) => {
+                super::custom_progress_token(notification)
+            }
+            _ => None,
+        }
+    }
+
     fn peer_cancels_subscriptions(peer: &Peer<Self>) -> bool {
         // Discovery keeps modern lifecycle semantics even with an older application version.
         !super::uses_legacy_lifecycle(

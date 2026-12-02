@@ -51,6 +51,18 @@ impl ServiceRole for RoleServer {
         }
     }
 
+    fn outbound_progress_token(notification: &Self::Not) -> Option<crate::model::ProgressToken> {
+        match notification {
+            ServerNotification::ProgressNotification(notification) => {
+                Some(notification.params.progress_token.clone())
+            }
+            ServerNotification::CustomNotification(notification) => {
+                super::custom_progress_token(notification)
+            }
+            _ => None,
+        }
+    }
+
     fn enforce_outbound_request(peer: &Peer<Self>) -> Result<(), ServiceError> {
         // Same order as `RequestContext::protocol_version`: the version the
         // current request names wins. Outside a handler, fall back to the version
