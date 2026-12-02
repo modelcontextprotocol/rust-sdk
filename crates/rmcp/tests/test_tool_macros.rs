@@ -718,3 +718,199 @@ async fn test_async_tool_with_buffered_stream() {
     assert!(router.has_route("borrowed"));
     assert!(router.has_route("owned"));
 }
+
+async fn assert_null_arguments_rejected<S>(service: S) -> anyhow::Result<()>
+where
+    S: rmcp::Service<rmcp::RoleServer> + Send + 'static,
+{
+    use rmcp::{
+        model::{ClientJsonRpcMessage, ErrorCode, ServerJsonRpcMessage},
+        transport::{IntoTransport, Transport},
+    };
+
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server_handle = tokio::spawn(async move {
+        let server = service.serve(server_transport).await?;
+        server.waiting().await?;
+        anyhow::Ok(())
+    });
+
+    let mut client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+    let init: ClientJsonRpcMessage = serde_json::from_str(
+        r#"{
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "0.0.1" }
+            }
+        }"#,
+    )?;
+    client.send(init).await?;
+    let _ = client.receive().await.expect("init response");
+    let initialized: ClientJsonRpcMessage =
+        serde_json::from_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)?;
+    client.send(initialized).await?;
+
+    // Explicit null on optional CallToolRequestParams fields violates the schema and must yield -32602 Invalid params naming the offending field.
+    for (id, field, payload) in [
+        (
+            2,
+            "arguments",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hi","arguments":null}}"#,
+        ),
+        (
+            3,
+            "inputResponses",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hi","inputResponses":null}}"#,
+        ),
+        (
+            4,
+            "requestState",
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"hi","requestState":null}}"#,
+        ),
+    ] {
+        let call_null: ClientJsonRpcMessage = serde_json::from_str(payload)?;
+        client.send(call_null).await?;
+        let resp = client.receive().await.expect("error response");
+        match resp {
+            ServerJsonRpcMessage::Error(err) => {
+                assert_eq!(
+                    err.error.code,
+                    ErrorCode::INVALID_PARAMS,
+                    "unexpected code for request {id}"
+                );
+                assert!(
+                    err.error
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("detail"))
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s.contains(field)),
+                    "expected error detail naming `{field}` in data for request {id}, got {:?}",
+                    err.error.data
+                );
+            }
+            other => {
+                panic!("expected JSON-RPC INVALID_PARAMS (-32602) for request {id}, got {other:?}")
+            }
+        }
+    }
+
+    // Other malformed params still fall back to deserialization errors with detail.
+    let call_bad_type: ClientJsonRpcMessage = serde_json::from_str(
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"hi","arguments":5}}"#,
+    )?;
+    client.send(call_bad_type).await?;
+    match client.receive().await.expect("error response") {
+        ServerJsonRpcMessage::Error(err) => {
+            assert_eq!(err.error.code, ErrorCode::INVALID_PARAMS);
+            assert!(
+                err.error
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("detail"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty()),
+                "expected fallback error detail, got {:?}",
+                err.error.data
+            );
+        }
+        other => panic!("expected JSON-RPC INVALID_PARAMS (-32602), got {other:?}"),
+    }
+
+    // Omitting `"arguments"` entirely still succeeds.
+    let call_omitted: ClientJsonRpcMessage = serde_json::from_str(
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"hi"}}"#,
+    )?;
+    client.send(call_omitted).await?;
+    let ok_resp = client.receive().await.expect("ok response");
+    assert!(
+        matches!(ok_resp, ServerJsonRpcMessage::Response(_)),
+        "expected tool response when arguments are omitted, got {ok_resp:?}"
+    );
+
+    drop(client);
+    server_handle.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_tools_call_rejects_explicit_null_arguments_with_invalid_params() -> anyhow::Result<()>
+{
+    assert_null_arguments_rejected(ElidedToolHandlerServer).await
+}
+
+#[tokio::test]
+async fn test_router_tools_call_rejects_explicit_null_arguments_with_invalid_params()
+-> anyhow::Result<()> {
+    use std::sync::Arc;
+
+    use rmcp::{
+        handler::server::{router::Router, tool::ToolRoute},
+        model::{CallToolResult, Tool},
+    };
+
+    struct PlainHandler;
+    impl ServerHandler for PlainHandler {}
+
+    let router = Router::new(PlainHandler).with_tool(ToolRoute::new_dyn(
+        Tool::new("hi", "say hi", Arc::new(Default::default())),
+        |_ctx| Box::pin(async { Ok(CallToolResult::default().into()) }),
+    ));
+    assert_null_arguments_rejected(router).await
+}
+
+#[tokio::test]
+async fn test_direct_service_tools_call_rejects_explicit_null_arguments_with_invalid_params()
+-> anyhow::Result<()> {
+    use rmcp::{
+        ErrorData as McpError, RoleServer, Service,
+        model::{
+            CallToolResult, ClientNotification, ClientRequest, InitializeResult, ServerConfig,
+            ServerResult,
+        },
+        service::{NotificationContext, RequestContext},
+    };
+
+    #[derive(Clone, Default)]
+    struct DirectService;
+
+    impl Service<RoleServer> for DirectService {
+        async fn handle_request(
+            &self,
+            request: ClientRequest,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ServerResult, McpError> {
+            match request {
+                ClientRequest::InitializeRequest(_) => {
+                    Ok(ServerResult::InitializeResult(InitializeResult::default()))
+                }
+                ClientRequest::CallToolRequest(_) => Ok(CallToolResult::default().into()),
+                ClientRequest::CustomRequest(req) => {
+                    panic!("malformed tools/call reached CustomRequest handler: {req:?}");
+                }
+                other => Err(McpError::internal_error(
+                    format!("unexpected request: {other:?}"),
+                    None,
+                )),
+            }
+        }
+
+        async fn handle_notification(
+            &self,
+            _notification: ClientNotification,
+            _context: NotificationContext<RoleServer>,
+        ) -> Result<(), McpError> {
+            Ok(())
+        }
+
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::default()
+        }
+    }
+
+    assert_null_arguments_rejected(DirectService).await
+}
