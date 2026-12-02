@@ -77,8 +77,11 @@ async fn mock_response(
                 } else {
                     Body::from(text)
                 };
-                Response::builder()
-                    .status(status)
+                let mut response = Response::builder().status(status);
+                if status == 401 {
+                    response = response.header("www-authenticate", "Bearer realm=\"mcp\"");
+                }
+                response
                     .header("retry-after", "17")
                     .header("content-type", content_type)
                     .header("x-private-response", "private-response-header")
@@ -109,6 +112,10 @@ fn assert_status_error(error: StreamableHttpError<reqwest::Error>, status: u16) 
     assert!(
         !rendered.contains("private-"),
         "retained private response/request state: {rendered}"
+    );
+    assert!(
+        rendered.contains(format!("HTTP {status}").as_str()),
+        "underlying status missing from Display: {rendered}"
     );
     match error {
         StreamableHttpError::HttpStatus(metadata) => {
@@ -240,6 +247,61 @@ async fn rate_limited_auto_discovery_preserves_metadata_without_legacy_fallback(
         other => panic!("expected HTTP transport error, got {other:?}"),
     }
     assert_eq!(*server.methods.lock().unwrap(), ["server/discover"]);
+}
+
+async fn abandoned_startup_error(
+    status: u16,
+    cancel_before_reply: bool,
+) -> rmcp::transport::DynamicTransportError {
+    use rmcp::transport::Transport;
+
+    let server = mock_server(status, false).await;
+    let mut transport = StreamableHttpClientTransport::with_client(
+        reqwest::Client::new(),
+        StreamableHttpClientTransportConfig::with_uri(server.uri.clone()),
+    );
+    // On this current-thread runtime the first poll enqueues the request,
+    // but the worker cannot run until we yield. Never poll the ack again.
+    let mut send = Some(Box::pin(transport.send(ping())));
+    assert!(futures::poll!(send.as_mut().unwrap().as_mut()).is_pending());
+    if cancel_before_reply {
+        drop(send.take());
+    }
+    // EOF orders this point after the worker has acknowledged the request
+    // and published its status. No close(), timer race or join is needed.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), transport.receive())
+            .await
+            .expect("worker must terminate without waiting for the ack reader")
+            .is_none()
+    );
+    drop(send);
+    transport.quit_status().expect("startup failure")
+}
+
+#[tokio::test]
+async fn unread_startup_challenge_still_requires_authorization() {
+    let error = ClientInitializeError::TransportError {
+        error: abandoned_startup_error(401, false).await,
+        context: "startup".into(),
+    };
+    assert!(error.is_authorization_required());
+    assert_eq!(error.auth_challenge(), Some("Bearer realm=\"mcp\""));
+}
+
+#[rstest::rstest]
+#[case::cancel_before_reply(true)]
+#[case::cancel_after_reply(false)]
+#[tokio::test]
+async fn abandoned_startup_send_retains_status_metadata(#[case] cancel_before_reply: bool) {
+    let reason = abandoned_startup_error(429, cancel_before_reply).await;
+    let Some(StreamableHttpError::HttpStatus(metadata)) =
+        reason.downcast_ref::<StreamableHttpClientTransport<reqwest::Client>, RoleClient>()
+    else {
+        panic!("missing typed HTTP status: {reason}")
+    };
+    assert_eq!(metadata.status, 429);
+    assert_eq!(metadata.retry_after.as_deref(), Some("17"));
 }
 
 #[test]
