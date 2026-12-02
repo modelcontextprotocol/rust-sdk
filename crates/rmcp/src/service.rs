@@ -227,6 +227,13 @@ pub trait ServiceRole: std::fmt::Debug + Send + Sync + 'static + Copy + Clone {
     ) -> Result<(), McpError> {
         Ok(())
     }
+
+    /// Rejects malformed inbound peer requests (for example, `tools/call` with
+    /// explicit `null` arguments) before dispatching to [`Service::handle_request`].
+    #[doc(hidden)]
+    fn validate_peer_request(_peer_request: &Self::PeerReq) -> Result<(), McpError> {
+        Ok(())
+    }
 }
 
 /// How an inbound peer request relates to this side's in-flight outbound
@@ -1941,7 +1948,9 @@ where
                         &request,
                         peer.peer_info().as_deref(),
                         peer_request_association(&request, &local_responder_pool),
-                    ) {
+                    )
+                    .and_then(|()| R::validate_peer_request(&request))
+                    {
                         tracing::warn!(%id, message = %error.message, "rejected peer request");
                         // send directly: the sink proxy path would drop the
                         // error since the request was never registered in

@@ -4163,13 +4163,16 @@ pub type ElicitRequest = Request<ElicitationCreateRequestMethod, ElicitRequestPa
 // TOOL EXECUTION RESULTS
 // =============================================================================
 
-/// Deserialize a field that is present on the wire as `Some`, even when its
-/// value is `null`. Combined with `#[serde(default)]`, an absent field stays `None`.
-fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+/// Deserialize an optional field that is present on the wire as `Some(T)`.
+/// Combined with `#[serde(default)]`, an omitted field stays `None`, while an
+/// explicit JSON `null` succeeds only if `T` itself accepts `null` (for
+/// example `Value` produces `Some(Value::Null)`, whereas typed structs/maps reject it).
+fn deserialize_present_option<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
 where
+    T: Deserialize<'de>,
     D: serde::Deserializer<'de>,
 {
-    Value::deserialize(deserializer).map(Some)
+    T::deserialize(deserializer).map(Some)
 }
 
 /// The result of a tool call operation.
@@ -4229,7 +4232,7 @@ impl<'de> Deserialize<'de> for CallToolResult {
             #[serde(default)]
             result_type: Option<ResultType>,
             content: Option<Vec<ContentBlock>>,
-            #[serde(default, deserialize_with = "deserialize_present_value")]
+            #[serde(default, deserialize_with = "deserialize_present_option")]
             structured_content: Option<Value>,
             is_error: Option<bool>,
             #[serde(rename = "_meta")]
@@ -4469,15 +4472,30 @@ pub struct CallToolRequestParams {
     /// The name of the tool to call
     pub name: Cow<'static, str>,
     /// Arguments to pass to the tool (must match the tool's input schema)
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
+    #[cfg_attr(feature = "schemars", schemars(with = "JsonObject"))]
     pub arguments: Option<JsonObject>,
     /// Client responses to server-initiated input requests from a previous
     /// [`InputRequiredResult`]. Present only when retrying after an incomplete result.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
+    #[cfg_attr(feature = "schemars", schemars(with = "InputResponses"))]
     pub input_responses: Option<InputResponses>,
     /// Opaque request state echoed back from a previous [`InputRequiredResult`].
     /// Clients MUST return this value exactly as received.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
+    #[cfg_attr(feature = "schemars", schemars(with = "String"))]
     pub request_state: Option<String>,
 }
 

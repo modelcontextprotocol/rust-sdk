@@ -678,3 +678,67 @@ async fn server_init_buffers_multiple_requests_before_initialized() {
     );
     result.unwrap().cancel().await.unwrap();
 }
+
+#[tokio::test]
+async fn pre_init_cancelled_notification_is_ignored_and_server_continues() {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server_handle =
+        tokio::spawn(async move { TestServer::new().serve(server_transport).await });
+    let mut client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+
+    // 1) Cancellation before any request (unknown request id) must be ignored.
+    client
+        .send(msg(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":99}}"#,
+        ))
+        .await
+        .unwrap();
+
+    // 2) server/discover followed by cancellation of that discover request must also be ignored.
+    client
+        .send(discover_request(1, "2026-07-28", true))
+        .await
+        .unwrap();
+    let discover_resp = client.receive().await.unwrap();
+    assert!(
+        matches!(discover_resp, ServerJsonRpcMessage::Response(_)),
+        "expected discover response, got: {discover_resp:?}"
+    );
+    client
+        .send(msg(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
+        ))
+        .await
+        .unwrap();
+
+    // Subsequent standard initialize must still succeed cleanly.
+    client
+        .send(msg(r#"{
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "0.0.1" }
+            }
+        }"#))
+        .await
+        .unwrap();
+    let init_resp = client.receive().await.unwrap();
+    assert!(
+        matches!(
+            init_resp,
+            ServerJsonRpcMessage::Response(ref r)
+                if matches!(r.result, ServerResult::InitializeResult(_))
+        ),
+        "expected InitializeResult after pre-init cancellations, got: {init_resp:?}"
+    );
+    client.send(initialized_notification()).await.unwrap();
+
+    let service = server_handle
+        .await
+        .unwrap()
+        .expect("server should remain running and complete initialization");
+    service.cancel().await.unwrap();
+}
