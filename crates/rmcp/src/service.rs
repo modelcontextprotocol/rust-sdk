@@ -601,7 +601,7 @@ type ProgressTimeoutWatchers = Arc<tokio::sync::RwLock<HashMap<ProgressToken, mp
 type SubscriptionChannel<N> = (mpsc::Sender<N>, usize);
 type SubscriptionChannelMap<N> = HashMap<RequestId, SubscriptionChannel<N>>;
 
-/// How many progress tokens of cancelled requests the serve loop remembers
+/// How many cancelled requests the serve loop remembers the progress gates of
 /// after their handlers finished. Older ones are forgotten first.
 const CANCELLED_PROGRESS_TOKENS: usize = 1024;
 
@@ -626,30 +626,38 @@ impl ProgressGate {
     }
 }
 
-struct TokenGate {
+/// A peer request that named a progress token.
+struct RequestGate {
+    token: ProgressToken,
     gate: ProgressGate,
-    /// The peer requests naming this token that are still being handled.
-    live: Vec<RequestId>,
+    /// Whether its handler is still running.
+    live: bool,
 }
 
 /// The progress tokens named by the peer's requests, so that the serve loop can
 /// tell which request an outbound progress notification reports on.
 ///
-/// A token has one gate, closed when the peer cancels a request naming it.
-/// Progress writes for the token are polled by the serve loop itself under the
-/// gate, so none that has not reached the transport is written once the loop
-/// has read the cancellation. The gate of a cancelled request is kept after its
-/// handler finished (up to [`CANCELLED_PROGRESS_TOKENS`] of them), because a
-/// progress notification for it can still be queued or be sent through a
-/// retained [`Peer`]; it is replaced when a new request names the token.
-/// Requests that share a token (which the protocol forbids) share its gate.
+/// Each request has its own gate, closed when the peer cancels that request. A
+/// progress notification sent from a request's handler carries that request's
+/// id (the handler runs inside [`ORIGINATING_REQUEST`]) and is held by its gate.
+/// One sent from elsewhere (a spawned task, or a retained [`Peer`]) is held by
+/// the gate of the newest request still remembered that named its token. Such
+/// progress cannot be traced to its request: while a cancelled request whose
+/// handler keeps running shares its token with a newer request, progress it
+/// sends from a spawned task passes the newer request's open gate. Progress writes are
+/// polled by the serve loop itself under the gate, so none that has not reached
+/// the transport is written once the loop has read the cancellation. The gate
+/// of a cancelled request is kept after its handler finished (up to
+/// [`CANCELLED_PROGRESS_TOKENS`] of them), because a progress notification for
+/// it can still be queued or be sent through a retained [`Peer`]; it is
+/// forgotten when a new request names the token.
 struct InboundProgress {
-    by_token: HashMap<ProgressToken, TokenGate>,
-    by_request: HashMap<RequestId, ProgressToken>,
-    /// The tokens kept only for a cancelled request, oldest first; each at most
-    /// once.
-    cancelled: VecDeque<ProgressToken>,
-    /// How many tokens `cancelled` keeps.
+    by_request: HashMap<RequestId, RequestGate>,
+    /// For each token, the requests in `by_request` that named it, oldest first.
+    by_token: HashMap<ProgressToken, Vec<RequestId>>,
+    /// The cancelled requests kept after their handlers finished, oldest first.
+    cancelled: VecDeque<RequestId>,
+    /// How many requests `cancelled` keeps.
     capacity: usize,
 }
 
@@ -662,75 +670,95 @@ impl Default for InboundProgress {
 impl InboundProgress {
     fn with_capacity(capacity: usize) -> Self {
         Self {
-            by_token: HashMap::new(),
             by_request: HashMap::new(),
+            by_token: HashMap::new(),
             cancelled: VecDeque::new(),
             capacity,
         }
     }
 
     fn insert(&mut self, id: RequestId, token: ProgressToken) {
-        self.finish(&id);
-        let entry = self
+        self.remove(&id);
+        // Requests that named this token and have finished (cancelled ones are
+        // kept) are no longer the newest one for it: forget them.
+        let finished: Vec<RequestId> = self
             .by_token
-            .entry(token.clone())
-            .or_insert_with(|| TokenGate {
-                gate: ProgressGate::default(),
-                live: Vec::new(),
-            });
-        if entry.live.is_empty() {
-            // Every earlier request naming this token has finished. If the token
-            // was kept for a cancelled one, forget that entry, so that it cannot
-            // later evict the new gate.
-            if entry.gate.closed.is_cancelled() {
-                self.cancelled.retain(|kept| kept != &token);
-            }
-            entry.gate = ProgressGate::default();
+            .get(&token)
+            .into_iter()
+            .flatten()
+            .filter(|earlier| self.by_request.get(*earlier).is_some_and(|e| !e.live))
+            .cloned()
+            .collect();
+        for earlier in &finished {
+            self.remove(earlier);
         }
-        entry.live.push(id.clone());
-        self.by_request.insert(id, token);
+        self.by_token
+            .entry(token.clone())
+            .or_default()
+            .push(id.clone());
+        self.by_request.insert(
+            id,
+            RequestGate {
+                token,
+                gate: ProgressGate::default(),
+                live: true,
+            },
+        );
     }
 
-    /// The gate of `token`, if a peer request named it.
-    fn gate(&self, token: &ProgressToken) -> Option<&ProgressGate> {
-        self.by_token.get(token).map(|entry| &entry.gate)
-    }
-
-    /// The peer cancelled the request: no more progress for its token is
-    /// written.
-    fn cancel(&mut self, id: &RequestId, reason: Option<String>) {
-        if let Some(token) = self.by_request.get(id)
-            && let Some(entry) = self.by_token.get(token)
+    /// The gate of a progress notification naming `token`, sent from the
+    /// handler of `origin` if any: that request's gate if it named the token,
+    /// otherwise the gate of the newest request that named it.
+    fn gate(&self, origin: Option<&RequestId>, token: &ProgressToken) -> Option<&ProgressGate> {
+        if let Some(entry) = origin.and_then(|id| self.by_request.get(id))
+            && entry.token == *token
         {
+            return Some(&entry.gate);
+        }
+        let newest = self.by_token.get(token)?.last()?;
+        self.by_request.get(newest).map(|entry| &entry.gate)
+    }
+
+    /// The peer cancelled the request: no more of its progress is written.
+    fn cancel(&mut self, id: &RequestId, reason: Option<String>) {
+        if let Some(entry) = self.by_request.get(id) {
             entry.gate.close(reason);
         }
     }
 
     /// The handler of the request finished.
     fn finish(&mut self, id: &RequestId) {
-        let Some(token) = self.by_request.remove(id) else {
+        let Some(entry) = self.by_request.get_mut(id) else {
             return;
         };
-        let Some(entry) = self.by_token.get_mut(&token) else {
-            return;
-        };
-        entry.live.retain(|live| live != id);
-        if !entry.live.is_empty() {
+        if !entry.live {
             return;
         }
         if !entry.gate.closed.is_cancelled() {
-            self.by_token.remove(&token);
+            self.remove(id);
             return;
         }
-        self.cancelled.push_back(token);
+        entry.live = false;
+        self.cancelled.push_back(id.clone());
         while self.cancelled.len() > self.capacity {
-            if let Some(oldest) = self.cancelled.pop_front()
-                && self
-                    .by_token
-                    .get(&oldest)
-                    .is_some_and(|entry| entry.live.is_empty())
-            {
-                self.by_token.remove(&oldest);
+            if let Some(oldest) = self.cancelled.pop_front() {
+                self.remove(&oldest);
+            }
+        }
+    }
+
+    /// Forgets the request.
+    fn remove(&mut self, id: &RequestId) {
+        let Some(entry) = self.by_request.remove(id) else {
+            return;
+        };
+        if !entry.live {
+            self.cancelled.retain(|kept| kept != id);
+        }
+        if let Some(ids) = self.by_token.get_mut(&entry.token) {
+            ids.retain(|earlier| earlier != id);
+            if ids.is_empty() {
+                self.by_token.remove(&entry.token);
             }
         }
     }
@@ -922,6 +950,8 @@ pub(crate) enum PeerSinkMessage<R: ServiceRole> {
     },
     Notification {
         notification: R::Not,
+        /// The peer request whose handler sent it, if any.
+        origin: Option<RequestId>,
         responder: Responder<Result<(), ServiceError>>,
     },
 }
@@ -1055,11 +1085,18 @@ impl<R: ServiceRole> Peer<R> {
     /// this returns [`ServiceError::Cancelled`] with the peer's reason. Bytes the
     /// transport had already accepted (for stdio, the frame encoded into its
     /// write buffer) count as sent and may still reach the peer.
+    ///
+    /// Sent from a request handler, the notification is held to that request's
+    /// cancellation. Sent from elsewhere (a spawned task, or a `Peer` kept after
+    /// the handler returned), it is held to the newest peer request still
+    /// remembered that named its progress token.
     pub async fn send_notification(&self, notification: R::Not) -> Result<(), ServiceError> {
         let (responder, receiver) = tokio::sync::oneshot::channel();
+        let origin = ORIGINATING_REQUEST.try_with(|id| id.clone()).ok();
         self.tx
             .send(PeerSinkMessage::Notification {
                 notification,
+                origin,
                 responder,
             })
             .await
@@ -1217,6 +1254,7 @@ impl<R: ServiceRole> Peer<R> {
         let (responder, _receiver) = tokio::sync::oneshot::channel();
         let _ = self.tx.try_send(PeerSinkMessage::Notification {
             notification: notification.into(),
+            origin: None,
             responder,
         });
     }
@@ -1825,12 +1863,13 @@ where
                 }
                 Event::ProxyMessage(PeerSinkMessage::Notification {
                     notification,
+                    origin,
                     responder,
                 }) => {
                     // Progress for a request of the peer: nothing not yet handed to
                     // the transport is written once the peer has cancelled it.
                     if let Some(gate) = R::outbound_progress_token(&notification)
-                        .and_then(|token| inbound_progress.gate(&token).cloned())
+                        .and_then(|token| inbound_progress.gate(origin.as_ref(), &token).cloned())
                     {
                         if gate.closed.is_cancelled() {
                             tracing::debug!("dropping progress for cancelled request");
@@ -2147,20 +2186,29 @@ mod inbound_progress_tests {
         progress.finish(&id(n));
     }
 
-    fn closed(progress: &InboundProgress, name: &str) -> bool {
+    /// Whether progress for `name`, sent from the handler of `origin` (or from
+    /// outside any handler), is held back.
+    fn closed_for(progress: &InboundProgress, origin: Option<i64>, name: &str) -> bool {
         progress
-            .gate(&token(name))
+            .gate(origin.map(id).as_ref(), &token(name))
             .is_some_and(|gate| gate.closed.is_cancelled())
     }
 
+    fn closed(progress: &InboundProgress, name: &str) -> bool {
+        closed_for(progress, None, name)
+    }
+
     #[test]
-    fn cancelled_tokens_are_kept_up_to_the_capacity() {
+    fn cancelled_requests_are_kept_up_to_the_capacity() {
         let mut progress = InboundProgress::with_capacity(2);
         cancelled_request(&mut progress, 1, "a");
         cancelled_request(&mut progress, 2, "b");
         assert!(closed(&progress, "a") && closed(&progress, "b"));
         cancelled_request(&mut progress, 3, "c");
-        assert!(progress.gate(&token("a")).is_none(), "oldest is forgotten");
+        assert!(
+            progress.gate(None, &token("a")).is_none(),
+            "oldest is forgotten"
+        );
         assert!(closed(&progress, "b") && closed(&progress, "c"));
     }
 
@@ -2176,7 +2224,10 @@ mod inbound_progress_tests {
         assert!(closed(&progress, "b"));
         cancelled_request(&mut progress, 4, "c");
         assert!(closed(&progress, "a"), "the newest cancellation is kept");
-        assert!(progress.gate(&token("b")).is_none(), "oldest is forgotten");
+        assert!(
+            progress.gate(None, &token("b")).is_none(),
+            "oldest is forgotten"
+        );
         assert!(closed(&progress, "c"));
     }
 
@@ -2187,8 +2238,38 @@ mod inbound_progress_tests {
         progress.insert(id(2), token("a"));
         assert!(!closed(&progress, "a"));
         progress.finish(&id(2));
-        assert!(progress.gate(&token("a")).is_none());
+        assert!(progress.gate(None, &token("a")).is_none());
         assert!(progress.cancelled.is_empty());
+    }
+
+    /// Request 1 is cancelled but its handler keeps running; request 2 names
+    /// the same token. Each request's own progress has its own gate; progress
+    /// sent outside a handler goes with the newest request.
+    #[test]
+    fn token_reused_while_a_cancelled_request_runs() {
+        let mut progress = InboundProgress::with_capacity(2);
+        progress.insert(id(1), token("a"));
+        progress.cancel(&id(1), None);
+        progress.insert(id(2), token("a"));
+        assert!(closed_for(&progress, Some(1), "a"));
+        assert!(!closed_for(&progress, Some(2), "a"));
+        assert!(!closed(&progress, "a"), "the newest request is open");
+        progress.finish(&id(2));
+        assert!(closed(&progress, "a"), "only the cancelled one is left");
+        progress.finish(&id(1));
+        assert!(closed(&progress, "a"), "kept after its handler finished");
+    }
+
+    /// Progress for another request's token, sent from a handler, goes with
+    /// the request that named the token.
+    #[test]
+    fn progress_for_another_token_follows_that_token() {
+        let mut progress = InboundProgress::with_capacity(2);
+        progress.insert(id(1), token("a"));
+        progress.insert(id(2), token("b"));
+        progress.cancel(&id(2), None);
+        assert!(closed_for(&progress, Some(1), "b"));
+        assert!(!closed_for(&progress, Some(2), "a"));
     }
 }
 
