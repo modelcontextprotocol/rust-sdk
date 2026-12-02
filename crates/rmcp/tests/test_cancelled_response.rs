@@ -631,3 +631,805 @@ where
     }
     Ok(seen)
 }
+
+/// After a receiver reads `notifications/cancelled` for a request it is still
+/// handling, it MUST NOT send any further message for that request: no progress
+/// the tool emits after the cancellation, and no progress queued before it that
+/// the transport has not yet accepted. Most of these tests drive the service
+/// loop through a transport that records, in order, every message it reads and
+/// every message it writes, and that can hold writes back.
+#[cfg(not(feature = "local"))]
+mod progress_after_cancel {
+    use std::{
+        sync::{Arc, Condvar, Mutex},
+        time::Duration,
+    };
+
+    use rmcp::{
+        ErrorData as McpError, Peer, RoleServer, ServerHandler, ServiceError,
+        model::{
+            CallToolRequestParams, CallToolResponse, CallToolResult, CancelledNotificationParam,
+            ClientCapabilities, ClientJsonRpcMessage, ContentBlock, CustomNotification,
+            Implementation, InitializeRequestParams, ProgressNotificationParam, ProgressToken,
+            ProtocolVersion, ServerCapabilities, ServerConfig, ServerJsonRpcMessage,
+            ServerNotification,
+        },
+        service::{
+            NotificationContext, QuitReason, RequestContext, RunningService, serve_directly,
+        },
+        transport::{Transport, async_rw::AsyncRwTransport},
+    };
+    use serde_json::{Value, json};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream},
+        sync::{Notify, Semaphore, mpsc},
+    };
+
+    const WAIT: Duration = Duration::from_secs(10);
+    /// Enough permits to let every write of a test through.
+    const ALL_WRITES: usize = 1 << 20;
+    /// How long the transport keeps a read cancellation from the service loop
+    /// while it waits for a released write to happen. A write that happens ends
+    /// the wait at once; with the fix none does, so the wait always runs out.
+    const WINDOW: Duration = Duration::from_millis(500);
+
+    /// What the server read and wrote, in order.
+    #[derive(Debug, Clone)]
+    enum Wire {
+        Read(Value),
+        Wrote(Value),
+    }
+
+    #[derive(Default)]
+    struct Log {
+        wire: Mutex<Vec<Wire>>,
+        wrote: Condvar,
+    }
+
+    /// Records reads and writes. Each write takes a permit from `writes` before
+    /// it is recorded, so a test with no permits holds every write back.
+    struct RecordingTransport {
+        incoming: mpsc::UnboundedReceiver<ClientJsonRpcMessage>,
+        log: Arc<Log>,
+        writes: Arc<Semaphore>,
+        /// Every message the service loop hands to `send`, before it is written.
+        dispatched: mpsc::UnboundedSender<Value>,
+        /// When a cancellation has been read: release the held writes, and keep
+        /// the cancellation from the service loop until a write happens or
+        /// [`WINDOW`] runs out. The loop's task is blocked in `block_in_place`,
+        /// not yielded, so the loop cannot poll anything meanwhile (an `.await`
+        /// here would let it poll its own progress writes, the window this
+        /// models); spawned write tasks move to another worker and can run.
+        release_on_cancel: bool,
+    }
+
+    impl Transport<RoleServer> for RecordingTransport {
+        type Error = std::io::Error;
+
+        fn send(
+            &mut self,
+            item: ServerJsonRpcMessage,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+            let value = serde_json::to_value(&item).expect("serializable message");
+            let _ = self.dispatched.send(value.clone());
+            let log = self.log.clone();
+            let writes = self.writes.clone();
+            async move {
+                writes.acquire().await.expect("semaphore open").forget();
+                log.wire.lock().unwrap().push(Wire::Wrote(value));
+                log.wrote.notify_all();
+                Ok(())
+            }
+        }
+
+        async fn receive(&mut self) -> Option<ClientJsonRpcMessage> {
+            let message = self.incoming.recv().await?;
+            let value = serde_json::to_value(&message).expect("serializable message");
+            let is_cancel = value["method"] == "notifications/cancelled";
+            let mut wire = self.log.wire.lock().unwrap();
+            wire.push(Wire::Read(value));
+            if is_cancel && self.release_on_cancel {
+                let read_at = wire.len();
+                self.writes.add_permits(ALL_WRITES);
+                tokio::task::block_in_place(|| {
+                    let _ = self
+                        .log
+                        .wrote
+                        .wait_timeout_while(wire, WINDOW, |wire| wire.len() == read_at)
+                        .unwrap();
+                });
+            }
+            Some(message)
+        }
+
+        async fn close(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    enum ToolEvent {
+        Started(&'static str),
+        /// What `notify_progress` returned to the tool.
+        Notified(Result<(), ServiceError>),
+        /// The tool returned; its response is on its way to the service loop.
+        Returned,
+    }
+
+    /// The `Peer` and progress token a `retain_peer` tool kept.
+    type Retained = (Peer<RoleServer>, ProgressToken);
+
+    /// Tool names select the behavior:
+    /// - `progress_after_cancel`: waits for the cancellation, then emits progress;
+    /// - `custom_progress_after_cancel`: the same, as a `CustomNotification`;
+    /// - `retain_peer`: hands its `Peer` and token to the test, waits for the
+    ///   cancellation and returns;
+    /// - `progress_then_wait`: emits progress, then waits for the cancellation;
+    /// - `progress_then_complete`: emits progress, then completes;
+    /// - `ignore_cancel`: ignores the cancellation, waits for `go`, then emits
+    ///   progress and completes;
+    /// - `count`: waits for `go`, then emits progress 1, 2, 3 and completes;
+    /// - `big`: completes with a large result;
+    /// - anything else completes at once.
+    #[derive(Clone)]
+    struct ProgressServer {
+        events: mpsc::UnboundedSender<ToolEvent>,
+        cancelled: mpsc::UnboundedSender<CancelledNotificationParam>,
+        go: Arc<Notify>,
+        retained: Arc<Mutex<Option<Retained>>>,
+    }
+
+    /// Reports `Returned` when the tool's future ends.
+    struct OnReturn(mpsc::UnboundedSender<ToolEvent>);
+
+    impl Drop for OnReturn {
+        fn drop(&mut self) {
+            let _ = self.0.send(ToolEvent::Returned);
+        }
+    }
+
+    impl ServerHandler for ProgressServer {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        }
+
+        async fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            context: RequestContext<RoleServer>,
+        ) -> Result<CallToolResponse, McpError> {
+            let _returned = OnReturn(self.events.clone());
+            let token = context.meta.get_progress_token().expect("progress token");
+            let progress = |value: f64| {
+                context
+                    .peer
+                    .notify_progress(ProgressNotificationParam::new(token.clone(), value))
+            };
+            match request.name.as_ref() {
+                "progress_after_cancel" => {
+                    let _ = self
+                        .events
+                        .send(ToolEvent::Started("progress_after_cancel"));
+                    context.ct.cancelled().await;
+                    let _ = self.events.send(ToolEvent::Notified(progress(1.0).await));
+                }
+                "custom_progress_after_cancel" => {
+                    let _ = self.events.send(ToolEvent::Started("custom"));
+                    context.ct.cancelled().await;
+                    let custom = CustomNotification::new(
+                        "notifications/progress",
+                        Some(json!({ "progressToken": token, "progress": 1 })),
+                    );
+                    let result = context
+                        .peer
+                        .send_notification(ServerNotification::CustomNotification(custom))
+                        .await;
+                    let _ = self.events.send(ToolEvent::Notified(result));
+                }
+                "retain_peer" => {
+                    *self.retained.lock().unwrap() = Some((context.peer.clone(), token.clone()));
+                    let _ = self.events.send(ToolEvent::Started("retain_peer"));
+                    context.ct.cancelled().await;
+                }
+                "progress_then_wait" => {
+                    let _ = self.events.send(ToolEvent::Notified(progress(1.0).await));
+                    context.ct.cancelled().await;
+                }
+                "progress_then_complete" => {
+                    let _ = self.events.send(ToolEvent::Notified(progress(1.0).await));
+                }
+                "ignore_cancel" => {
+                    let _ = self.events.send(ToolEvent::Started("ignore_cancel"));
+                    self.go.notified().await;
+                    let _ = self.events.send(ToolEvent::Notified(progress(1.0).await));
+                }
+                "count" => {
+                    let _ = self.events.send(ToolEvent::Started("count"));
+                    self.go.notified().await;
+                    for value in [1.0, 2.0, 3.0] {
+                        let _ = self.events.send(ToolEvent::Notified(progress(value).await));
+                    }
+                }
+                "big" => {
+                    return Ok(CallToolResult::success(vec![ContentBlock::text(
+                        "x".repeat(256 * 1024),
+                    )])
+                    .into());
+                }
+                _ => {}
+            }
+            Ok(CallToolResult::success(vec![ContentBlock::text("done")]).into())
+        }
+
+        async fn on_cancelled(
+            &self,
+            notification: CancelledNotificationParam,
+            _context: NotificationContext<RoleServer>,
+        ) {
+            let _ = self.cancelled.send(notification);
+        }
+    }
+
+    fn peer_info() -> InitializeRequestParams {
+        InitializeRequestParams::new(
+            ClientCapabilities::default(),
+            Implementation::new("progress-cancel-test-client", "0.0.0"),
+        )
+        .with_protocol_version(ProtocolVersion::V_2025_11_25)
+    }
+
+    struct Tool {
+        server: ProgressServer,
+        events: mpsc::UnboundedReceiver<ToolEvent>,
+        /// Signalled after the service loop has handled a cancellation.
+        cancelled: mpsc::UnboundedReceiver<CancelledNotificationParam>,
+    }
+
+    fn tool() -> Tool {
+        let (events_tx, events) = mpsc::unbounded_channel();
+        let (cancelled_tx, cancelled) = mpsc::unbounded_channel();
+        Tool {
+            server: ProgressServer {
+                events: events_tx,
+                cancelled: cancelled_tx,
+                go: Arc::new(Notify::new()),
+                retained: Arc::new(Mutex::new(None)),
+            },
+            events,
+            cancelled,
+        }
+    }
+
+    impl Tool {
+        async fn event(&mut self) -> ToolEvent {
+            tokio::time::timeout(WAIT, self.events.recv())
+                .await
+                .expect("tool event in time")
+                .expect("tool event")
+        }
+
+        /// The next event other than `Returned`.
+        async fn step(&mut self) -> ToolEvent {
+            loop {
+                match self.event().await {
+                    ToolEvent::Returned => {}
+                    event => return event,
+                }
+            }
+        }
+
+        async fn notified(&mut self) -> Result<(), ServiceError> {
+            match self.step().await {
+                ToolEvent::Notified(result) => result,
+                event => panic!("expected the tool's progress result, got {event:?}"),
+            }
+        }
+
+        async fn returned(&mut self) {
+            while !matches!(self.event().await, ToolEvent::Returned) {}
+        }
+
+        async fn cancel_handled(&mut self) -> CancelledNotificationParam {
+            tokio::time::timeout(WAIT, self.cancelled.recv())
+                .await
+                .expect("cancellation handled in time")
+                .expect("cancellation handled")
+        }
+    }
+
+    struct Harness {
+        tool: Tool,
+        to_server: Option<mpsc::UnboundedSender<ClientJsonRpcMessage>>,
+        log: Arc<Log>,
+        writes: Arc<Semaphore>,
+        dispatched: mpsc::UnboundedReceiver<Value>,
+        server: RunningService<RoleServer, ProgressServer>,
+    }
+
+    /// `hold_writes`: every write waits until the test releases it.
+    fn start(hold_writes: bool, release_on_cancel: bool) -> Harness {
+        let tool = tool();
+        let (to_server, incoming) = mpsc::unbounded_channel();
+        let (dispatched_tx, dispatched) = mpsc::unbounded_channel();
+        let log = Arc::new(Log::default());
+        let writes = Arc::new(Semaphore::new(if hold_writes { 0 } else { ALL_WRITES }));
+        let server = serve_directly::<RoleServer, _, _, _, _>(
+            tool.server.clone(),
+            RecordingTransport {
+                incoming,
+                log: log.clone(),
+                writes: writes.clone(),
+                dispatched: dispatched_tx,
+                release_on_cancel,
+            },
+            Some(peer_info()),
+        );
+        Harness {
+            tool,
+            to_server: Some(to_server),
+            log,
+            writes,
+            dispatched,
+            server,
+        }
+    }
+
+    fn call(id: u64, tool: &str, token: &str) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": {}, "_meta": { "progressToken": token } }
+        })
+    }
+
+    fn cancel(id: Value) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": id, "reason": "user stopped it" }
+        })
+    }
+
+    fn ping(id: u64) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "method": "ping" })
+    }
+
+    impl Harness {
+        fn send(&self, message: Value) {
+            self.to_server
+                .as_ref()
+                .expect("input open")
+                .send(serde_json::from_value(message).expect("valid client message"))
+                .expect("server is running");
+        }
+
+        fn call(&self, id: u64, tool: &str, token: &str) {
+            self.send(call(id, tool, token));
+        }
+
+        fn cancel(&self, id: Value) {
+            self.send(cancel(id));
+        }
+
+        /// Waits until the service loop hands a message matching `matches` to
+        /// the transport.
+        async fn dispatched(&mut self, matches: impl Fn(&Value) -> bool) {
+            tokio::time::timeout(WAIT, async {
+                while let Some(value) = self.dispatched.recv().await {
+                    if matches(&value) {
+                        return;
+                    }
+                }
+                panic!("transport dropped");
+            })
+            .await
+            .expect("message dispatched in time");
+        }
+
+        async fn written(&self, matches: impl Fn(&Value) -> bool) {
+            tokio::time::timeout(WAIT, async {
+                while !self.writes().iter().any(&matches) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("message written in time");
+        }
+
+        /// Sends a ping and waits until its response is written.
+        async fn ping(&self, id: u64) {
+            self.send(ping(id));
+            self.written(|value| value["id"] == id).await;
+        }
+
+        fn writes(&self) -> Vec<Value> {
+            self.log
+                .wire
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|wire| match wire {
+                    Wire::Wrote(value) => Some(value.clone()),
+                    Wire::Read(_) => None,
+                })
+                .collect()
+        }
+
+        fn writes_for(&self, id: u64, token: &str) -> Vec<Value> {
+            self.writes()
+                .into_iter()
+                .filter(|value| for_request(value, id, token))
+                .collect()
+        }
+
+        /// The writes after the server read the cancellation of `id`.
+        fn writes_after_cancel(&self, id: &Value) -> Vec<Value> {
+            let wire = self.log.wire.lock().unwrap();
+            let read = wire
+                .iter()
+                .position(|wire| {
+                    matches!(wire, Wire::Read(value)
+                        if value["method"] == "notifications/cancelled"
+                            && value["params"]["requestId"] == *id)
+                })
+                .expect("cancellation was read");
+            wire[read..]
+                .iter()
+                .filter_map(|wire| match wire {
+                    Wire::Wrote(value) => Some(value.clone()),
+                    Wire::Read(_) => None,
+                })
+                .collect()
+        }
+    }
+
+    /// A message for the request with this id or progress token.
+    fn for_request(value: &Value, id: u64, token: &str) -> bool {
+        value["id"] == id || value["params"]["progressToken"] == token
+    }
+
+    fn is_progress(value: &Value, token: &str) -> bool {
+        value["method"] == "notifications/progress" && value["params"]["progressToken"] == token
+    }
+
+    fn assert_cancelled(result: Result<(), ServiceError>) {
+        assert!(
+            matches!(
+                &result,
+                Err(ServiceError::Cancelled { reason: Some(reason) }) if reason == "user stopped it"
+            ),
+            "dropped progress must report the peer's cancellation, got {result:?}"
+        );
+    }
+
+    /// In progress when the cancellation is read; the tool emits progress after
+    /// it: nothing is written for the request, and the tool is told why.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn progress_emitted_after_cancel_is_not_written() {
+        let mut h = start(false, false);
+        h.call(1, "progress_after_cancel", "t1");
+        assert!(matches!(h.tool.step().await, ToolEvent::Started(_)));
+        h.cancel(json!(1));
+        assert_cancelled(h.tool.notified().await);
+        h.ping(2).await;
+        let late: Vec<_> = h
+            .writes_after_cancel(&json!(1))
+            .into_iter()
+            .filter(|value| for_request(value, 1, "t1"))
+            .collect();
+        assert!(late.is_empty(), "written after the cancellation: {late:?}");
+    }
+
+    /// As above, with the progress built as a `CustomNotification` that is a
+    /// `notifications/progress` on the wire.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn custom_progress_emitted_after_cancel_is_not_written() {
+        let mut h = start(false, false);
+        h.call(1, "custom_progress_after_cancel", "t1");
+        assert!(matches!(h.tool.step().await, ToolEvent::Started(_)));
+        h.cancel(json!(1));
+        assert_cancelled(h.tool.notified().await);
+        h.ping(2).await;
+        let written = h.writes_for(1, "t1");
+        assert!(
+            written.is_empty(),
+            "written for the cancelled request: {written:?}"
+        );
+    }
+
+    /// In progress when the cancellation is read; after the tool returned and
+    /// its response was dropped, progress for the request is sent through a
+    /// `Peer` the tool kept: it is not written.
+    ///
+    /// Single-threaded, so that the order is fixed: the tool's task puts its
+    /// response into the service loop's queue before it yields, so before this
+    /// test sees `Returned`. The ping's response queues behind it, so once the
+    /// ping is answered the loop has dropped the tool's response.
+    #[tokio::test]
+    async fn progress_through_a_retained_peer_after_the_response_is_not_written() {
+        let mut h = start(false, false);
+        h.call(1, "retain_peer", "t1");
+        assert!(matches!(h.tool.step().await, ToolEvent::Started(_)));
+        h.cancel(json!(1));
+        h.tool.cancel_handled().await;
+        h.tool.returned().await;
+        h.ping(2).await;
+        let (peer, token) = h.tool.server.retained.lock().unwrap().take().expect("peer");
+        assert_cancelled(
+            peer.notify_progress(ProgressNotificationParam::new(token, 2.0))
+                .await,
+        );
+        h.ping(3).await;
+        let written = h.writes_for(1, "t1");
+        assert!(
+            written.is_empty(),
+            "written for the cancelled request: {written:?}"
+        );
+    }
+
+    /// In progress when the cancellation is read; a progress notification was
+    /// dispatched before it, and the held writes are released after the
+    /// cancellation is read but before the service loop handles it: it is not
+    /// written in that window or later. One worker is enough: the transport
+    /// blocks in `block_in_place`, which hands the worker's other tasks on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn progress_queued_before_cancel_is_not_written_while_cancel_is_handled() {
+        let mut h = start(true, true);
+        h.call(1, "progress_then_wait", "t1");
+        h.dispatched(|value| is_progress(value, "t1")).await;
+        h.cancel(json!(1));
+        h.tool.cancel_handled().await;
+        assert_cancelled(h.tool.notified().await);
+        h.ping(2).await;
+        let written = h.writes_for(1, "t1");
+        assert!(
+            written.is_empty(),
+            "written for the cancelled request: {written:?}"
+        );
+    }
+
+    /// The real stdio transport, `AsyncRwTransport`, with its output in a
+    /// 64-byte pipe the test reads. It reports when the first poll of a
+    /// progress write returns `Pending`: the write is then either waiting for
+    /// the writer, or accepted and partly flushed.
+    struct LatchedTransport {
+        inner: AsyncRwTransport<RoleServer, DuplexStream, DuplexStream>,
+        progress_pending: mpsc::UnboundedSender<()>,
+    }
+
+    impl Transport<RoleServer> for LatchedTransport {
+        type Error = std::io::Error;
+
+        fn send(
+            &mut self,
+            item: ServerJsonRpcMessage,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+            let value = serde_json::to_value(&item).expect("serializable message");
+            let mut latch = (value["method"] == "notifications/progress")
+                .then(|| self.progress_pending.clone());
+            let mut send = Box::pin(self.inner.send(item));
+            std::future::poll_fn(move |cx| {
+                let poll = send.as_mut().poll(cx);
+                if let Some(latch) = latch.take()
+                    && poll.is_pending()
+                {
+                    let _ = latch.send(());
+                }
+                poll
+            })
+        }
+
+        fn receive(&mut self) -> impl Future<Output = Option<ClientJsonRpcMessage>> + Send {
+            self.inner.receive()
+        }
+
+        fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+            self.inner.close()
+        }
+    }
+
+    struct Stdio {
+        tool: Tool,
+        client_in: DuplexStream,
+        client_out: BufReader<DuplexStream>,
+        progress_pending: mpsc::UnboundedReceiver<()>,
+        _server: RunningService<RoleServer, ProgressServer>,
+    }
+
+    fn stdio() -> Stdio {
+        let tool = tool();
+        let (client_in, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_out) = tokio::io::duplex(64);
+        let (latch, progress_pending) = mpsc::unbounded_channel();
+        let server = serve_directly::<RoleServer, _, _, _, _>(
+            tool.server.clone(),
+            LatchedTransport {
+                inner: AsyncRwTransport::new_server(server_in, server_out),
+                progress_pending: latch,
+            },
+            Some(peer_info()),
+        );
+        Stdio {
+            tool,
+            client_in,
+            client_out: BufReader::new(client_out),
+            progress_pending,
+            _server: server,
+        }
+    }
+
+    impl Stdio {
+        async fn send(&mut self, message: Value) {
+            let mut line = serde_json::to_vec(&message).unwrap();
+            line.push(b'\n');
+            self.client_in.write_all(&line).await.unwrap();
+        }
+
+        async fn progress_pending(&mut self) {
+            tokio::time::timeout(WAIT, self.progress_pending.recv())
+                .await
+                .expect("progress write pending in time")
+                .expect("transport alive");
+        }
+
+        /// Reads whole messages, the first starting with `prefix`, up to the
+        /// response with this id.
+        async fn read_until_id(&mut self, prefix: Vec<u8>, id: u64) -> Vec<Value> {
+            let mut lines = Vec::new();
+            let mut started = String::from_utf8(prefix).unwrap();
+            tokio::time::timeout(WAIT, async {
+                loop {
+                    let mut line = std::mem::take(&mut started);
+                    self.client_out.read_line(&mut line).await.unwrap();
+                    let value: Value = serde_json::from_str(&line).expect("a whole message");
+                    let done = value["id"] == id;
+                    lines.push(value);
+                    if done {
+                        return;
+                    }
+                }
+            })
+            .await
+            .expect("response read in time");
+            lines
+        }
+    }
+
+    /// Over the stdio transport: another request's response fills the output
+    /// and keeps the writer. The cancelled request's progress write has been
+    /// polled and is waiting for the writer when the cancellation is sent, so
+    /// the transport has not accepted it: it is never written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn progress_waiting_for_a_busy_writer_is_not_written() {
+        let mut io = stdio();
+        io.send(call(2, "big", "t2")).await;
+        // The response has started and fills the output: the writer is busy.
+        let mut first = Vec::new();
+        tokio::time::timeout(WAIT, io.client_out.read_until(b'"', &mut first))
+            .await
+            .expect("response started in time")
+            .unwrap();
+        io.send(call(1, "progress_then_wait", "t1")).await;
+        io.progress_pending().await;
+        io.send(cancel(json!(1))).await;
+        io.tool.cancel_handled().await;
+        io.send(ping(3)).await;
+        let lines = io.read_until_id(first, 3).await;
+        assert!(lines.iter().any(|value| value["id"] == 2), "{lines:?}");
+        assert!(
+            !lines.iter().any(|value| for_request(value, 1, "t1")),
+            "written for the cancelled request: {lines:?}"
+        );
+        assert_cancelled(io.tool.notified().await);
+    }
+
+    /// Two requests in progress, one cancelled: the other's progress and
+    /// response are written as before, in order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn other_request_progress_and_response_are_unchanged() {
+        let mut h = start(false, false);
+        h.call(1, "progress_after_cancel", "t1");
+        assert!(matches!(h.tool.step().await, ToolEvent::Started(_)));
+        h.call(2, "count", "t2");
+        assert!(matches!(h.tool.step().await, ToolEvent::Started("count")));
+        h.cancel(json!(1));
+        h.tool.cancel_handled().await;
+        assert_cancelled(h.tool.notified().await);
+        h.tool.server.go.notify_one();
+        for _ in 0..3 {
+            h.tool.notified().await.expect("progress of a live request");
+        }
+        h.written(|value| value["id"] == 2).await;
+        let second = h.writes_for(2, "t2");
+        let progress: Vec<_> = second
+            .iter()
+            .filter(|value| is_progress(value, "t2"))
+            .map(|value| value["params"]["progress"].as_f64().unwrap())
+            .collect();
+        assert_eq!(progress, vec![1.0, 2.0, 3.0], "{second:?}");
+        assert_eq!(second.len(), 4, "{second:?}");
+        assert!(second[3]["result"].is_object(), "response last: {second:?}");
+        let first = h.writes_for(1, "t1");
+        assert!(
+            first.is_empty(),
+            "written for the cancelled request: {first:?}"
+        );
+    }
+
+    /// A cancelled request whose handler ignores the cancellation keeps
+    /// running; the peer then sends a new request with the same progress token
+    /// (valid: tokens need only be unique among active requests). The new
+    /// request's progress and response are written; the old one's progress is
+    /// still not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn token_reused_after_a_cancel_keeps_the_new_request_progress() {
+        let mut h = start(false, false);
+        h.call(1, "ignore_cancel", "t");
+        assert!(matches!(
+            h.tool.step().await,
+            ToolEvent::Started("ignore_cancel")
+        ));
+        h.cancel(json!(1));
+        h.tool.cancel_handled().await;
+        h.call(2, "progress_then_complete", "t");
+        h.tool
+            .notified()
+            .await
+            .expect("progress of the new request");
+        h.written(|value| value["id"] == 2).await;
+        let second = h.writes_for(2, "t");
+        assert_eq!(second.len(), 2, "{second:?}");
+        assert!(is_progress(&second[0], "t"), "{second:?}");
+        assert!(second[1]["result"].is_object(), "response last: {second:?}");
+        h.tool.server.go.notify_one();
+        assert_cancelled(h.tool.notified().await);
+        h.ping(3).await;
+        let progress = h
+            .writes()
+            .into_iter()
+            .filter(|value| is_progress(value, "t"))
+            .count();
+        assert_eq!(progress, 1, "only the new request's progress");
+        let first: Vec<_> = h
+            .writes()
+            .into_iter()
+            .filter(|value| value["id"] == 1)
+            .collect();
+        assert!(
+            first.is_empty(),
+            "written for the cancelled request: {first:?}"
+        );
+    }
+
+    /// Input closes while progress of a request that was never cancelled is
+    /// held back: the shutdown drain still writes it, then the response.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shutdown_drain_writes_progress_of_a_live_request() {
+        let mut h = start(true, false);
+        h.call(1, "progress_then_complete", "t1");
+        h.dispatched(|value| is_progress(value, "t1")).await;
+        h.to_server = None;
+        h.writes.add_permits(ALL_WRITES);
+        h.tool.notified().await.expect("progress of a live request");
+        let quit = tokio::time::timeout(WAIT, h.server.waiting())
+            .await
+            .expect("server stops in time")
+            .expect("server stops");
+        assert!(matches!(quit, QuitReason::Closed), "{quit:?}");
+        let written: Vec<_> = h
+            .log
+            .wire
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|wire| match wire {
+                Wire::Wrote(value) => Some(value.clone()),
+                Wire::Read(_) => None,
+            })
+            .collect();
+        assert_eq!(written.len(), 2, "{written:?}");
+        assert!(is_progress(&written[0], "t1"), "{written:?}");
+        assert_eq!(written[1]["id"], 1, "{written:?}");
+    }
+}

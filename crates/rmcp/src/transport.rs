@@ -137,6 +137,13 @@ where
     /// Notice that the future returned by this function should be `Send` and `'static`.
     /// It's because the sending message could be executed concurrently.
     ///
+    /// The service loop may drop the returned future before it completes, also
+    /// while the session continues: when the peer cancels a request, a pending
+    /// write of that request's progress is abandoned. Dropping the future must not
+    /// leave a partial message on the wire, since the peer would then misread
+    /// every later message: either the whole message is still written, or none of
+    /// it. For example, hand the complete frame to the writer in one step, or
+    /// queue it, rather than writing its body and its delimiter separately.
     fn send(
         &mut self,
         item: TxJsonRpcMessage<R>,

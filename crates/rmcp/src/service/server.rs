@@ -51,6 +51,18 @@ impl ServiceRole for RoleServer {
         }
     }
 
+    fn outbound_progress_token(notification: &Self::Not) -> Option<crate::model::ProgressToken> {
+        match notification {
+            ServerNotification::ProgressNotification(notification) => {
+                Some(notification.params.progress_token.clone())
+            }
+            ServerNotification::CustomNotification(notification) => {
+                super::custom_progress_token(notification)
+            }
+            _ => None,
+        }
+    }
+
     fn validate_peer_request(peer_request: &Self::PeerReq) -> Result<(), ErrorData> {
         use serde::Deserialize as _;
 

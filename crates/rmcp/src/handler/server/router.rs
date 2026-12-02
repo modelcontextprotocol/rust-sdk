@@ -257,6 +257,7 @@ mod tests {
             PeerSinkMessage::Notification {
                 notification,
                 responder,
+                ..
             } => {
                 let _ = responder.send(Ok(()));
                 notification
