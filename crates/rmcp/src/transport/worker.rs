@@ -1,10 +1,7 @@
 use std::{
     borrow::Cow,
     collections::HashMap,
-    sync::{
-        Arc, Mutex, PoisonError, Weak,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, PoisonError, Weak, atomic::Ordering},
     time::Duration,
 };
 
@@ -14,7 +11,7 @@ use tracing::{Instrument, Level};
 use super::{IntoTransport, Transport};
 use crate::{
     model::{CancelledNotification, JsonRpcMessage, RequestId},
-    service::{RxJsonRpcMessage, ServiceRole, TxJsonRpcMessage},
+    service::{AtomicCounter, RxJsonRpcMessage, ServiceRole, TxJsonRpcMessage},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -171,7 +168,7 @@ pub struct WorkerTransport<W: Worker> {
     send_service: tokio::sync::mpsc::Sender<WorkerSendRequest<W>>,
     control_send_service: tokio::sync::mpsc::Sender<WorkerSendRequest<W>>,
     request_cancellations: RequestCancellations,
-    control_generation: Arc<AtomicU64>,
+    control_generation: Arc<AtomicCounter>,
     join_handle: Option<tokio::task::JoinHandle<Result<(), WorkerQuitReason<W::Error>>>>,
     _drop_guard: tokio_util::sync::DropGuard,
     ct: CancellationToken,
@@ -217,7 +214,7 @@ impl<W: Worker> WorkerTransport<W> {
         let (to_handler_tx, from_transport_rx) =
             tokio::sync::mpsc::channel::<RxJsonRpcMessage<W::Role>>(config.channel_buffer_capacity);
         let request_cancellations = RequestCancellations::default();
-        let control_generation = Arc::new(AtomicU64::new(0));
+        let control_generation = Arc::new(AtomicCounter::new(0));
         let context = WorkerContext {
             to_handler_tx,
             from_handler_rx,
@@ -297,7 +294,7 @@ pub struct WorkerContext<W: Worker> {
     /// Messages selected by [`Worker::is_control_message`].
     pub control_from_handler_rx: tokio::sync::mpsc::Receiver<WorkerSendRequest<W>>,
     pub cancellation_token: CancellationToken,
-    control_generation: Arc<AtomicU64>,
+    control_generation: Arc<AtomicCounter>,
 }
 
 impl<W: Worker> WorkerContext<W> {
@@ -306,10 +303,13 @@ impl<W: Worker> WorkerContext<W> {
     /// Workers may use this value to check messages from an earlier connection
     /// or session. The generic transport does not check it automatically.
     pub fn control_generation(&self) -> u64 {
-        self.control_generation.load(Ordering::SeqCst)
+        self.control_generation.load(Ordering::SeqCst) as _
     }
 
-    /// Advance the local generation, wrapping at [`u64::MAX`], and return its new value.
+    /// Advance the local generation and return its new value.
+    ///
+    /// The generation wraps at [`u64::MAX`] on targets with 64-bit atomics and
+    /// at [`u32::MAX`] on other targets.
     ///
     /// Only subsequent calls to [`Transport::send`] capture the new value.
     /// Advancing does not drain queues, cancel work, or reject older messages;
@@ -317,7 +317,7 @@ impl<W: Worker> WorkerContext<W> {
     pub fn advance_control_generation(&self) -> u64 {
         self.control_generation
             .fetch_add(1, Ordering::SeqCst)
-            .wrapping_add(1)
+            .wrapping_add(1) as _
     }
 
     pub async fn send_to_handler(
@@ -347,7 +347,7 @@ impl<W: Worker> Transport<W::Role> for WorkerTransport<W> {
         &mut self,
         item: TxJsonRpcMessage<W::Role>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        let control_generation = self.control_generation.load(Ordering::SeqCst);
+        let control_generation = self.control_generation.load(Ordering::SeqCst) as _;
         let mut cancellation_target = None;
         let registration = if W::supports_request_cancellation() {
             match &item {
