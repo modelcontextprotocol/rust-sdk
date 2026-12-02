@@ -1264,6 +1264,41 @@ impl<'de> Deserialize<'de> for ElicitationSchema {
     }
 }
 
+#[cfg(feature = "schemars")]
+fn strip_nullable_properties(schema: &mut crate::model::JsonObject) {
+    use serde_json::Value;
+
+    let Some(Value::Object(properties)) = schema.get_mut("properties") else {
+        return;
+    };
+
+    for property in properties.values_mut().filter_map(Value::as_object_mut) {
+        // Schemars can include JSON null as a choice for Option<Enum>.
+        // MCP form enums have string choices and use required to express optionality.
+        if let Some(Value::Array(choices)) = property.get_mut("enum")
+            && !choices.is_empty()
+        {
+            choices.retain(|choice| !choice.is_null());
+            if choices.is_empty() {
+                property.remove("enum");
+            }
+        }
+
+        if let Some(kind) = property.get_mut("type")
+            && let Value::Array(types) = kind
+        {
+            let mut non_null = types.iter().filter(|value| value.as_str() != Some("null"));
+            if let (Some(single), None) = (non_null.next(), non_null.next())
+                && single.is_string()
+            {
+                *kind = single.clone();
+            }
+        }
+
+        property.remove("nullable");
+    }
+}
+
 impl ElicitationSchema {
     /// Create a new elicitation schema with the given properties
     pub fn new(properties: BTreeMap<String, PrimitiveSchemaDefinition>) -> Self {
@@ -1304,7 +1339,7 @@ impl ElicitationSchema {
     /// Generate an ElicitationSchema from a Rust type that implements JsonSchema
     ///
     /// This is a convenience method that combines schema generation and conversion.
-    /// It uses the same schema generation settings as the rest of the MCP SDK.
+    /// Generated nullable properties are adapted to the MCP form schema.
     ///
     /// # Example
     ///
@@ -1339,7 +1374,10 @@ impl ElicitationSchema {
         let schema = generator.into_root_schema_for::<T>();
         let object = serde_json::to_value(schema).expect("failed to serialize schema");
         match object {
-            serde_json::Value::Object(object) => Self::from_json_schema(object),
+            serde_json::Value::Object(mut object) => {
+                strip_nullable_properties(&mut object);
+                Self::from_json_schema(object)
+            }
             _ => panic!(
                 "Schema serialization produced non-object value: expected JSON object but got {:?}",
                 object
@@ -2418,6 +2456,7 @@ mod tests {
         use serde::{Deserialize, Serialize};
         use serde_json::json;
 
+        use super::super::strip_nullable_properties;
         use crate::model::ElicitationSchema;
 
         #[derive(Debug, Serialize, Deserialize, JsonSchema, Default)]
@@ -2437,6 +2476,54 @@ mod tests {
             First,
             Second,
             Third,
+        }
+
+        #[test]
+        fn optional_enum_inference_preserves_choices() -> Result<()> {
+            #[derive(JsonSchema)]
+            #[allow(dead_code)]
+            struct Form {
+                optional_choice: Option<UntitledEnum>,
+                required_choice: UntitledEnum,
+                note: Option<String>,
+                score: Option<f64>,
+            }
+
+            let schema = serde_json::to_value(ElicitationSchema::from_type::<Form>()?)?;
+            let choice = json!({"type": "string", "enum": ["First", "Second", "Third"]});
+
+            assert_eq!(schema["properties"]["optional_choice"], choice);
+            assert_eq!(schema["properties"]["required_choice"], choice);
+            assert_eq!(schema["properties"]["note"], json!({"type": "string"}));
+            assert_eq!(schema["properties"]["score"], json!({"type": "number"}));
+            assert_eq!(schema["required"], json!(["required_choice"]));
+            Ok(())
+        }
+
+        #[test]
+        fn generated_property_normalization_handles_nullable_types() {
+            let mut schema = json!({
+                "properties": {
+                    "choice": {"type": ["null", "string"], "enum": [null, "null", "First"]},
+                    "note": {"type": ["string", "null"], "enum": [null], "nullable": true},
+                    "union": {"type": ["string", "number", "null"]},
+                }
+            });
+            strip_nullable_properties(schema.as_object_mut().unwrap());
+
+            assert_eq!(
+                schema["properties"]["choice"],
+                json!({
+                    "type": "string", "enum": ["null", "First"]
+                })
+            );
+            assert_eq!(schema["properties"]["note"], json!({"type": "string"}));
+            assert_eq!(
+                schema["properties"]["union"],
+                json!({
+                    "type": ["string", "number", "null"]
+                })
+            );
         }
 
         fn default_untitled_multi_select() -> Vec<UntitledEnum> {
