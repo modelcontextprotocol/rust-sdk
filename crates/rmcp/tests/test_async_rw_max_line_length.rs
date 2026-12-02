@@ -293,13 +293,9 @@ async fn oversized_request_requires_a_complete_numeric_id_at_the_prefix_boundary
 }
 
 #[tokio::test]
-async fn oversized_notification_and_response_stay_silent() {
+async fn oversized_notification_stays_silent() {
     let notification = format!(
         r#"{{"jsonrpc":"2.0","method":"notifications/initialized","params":{{"pad":"{}"}}}}"#,
-        "x".repeat(MAX * 2)
-    );
-    let response = format!(
-        r#"{{"jsonrpc":"2.0","id":88,"result":{{"pad":"{}"}}}}"#,
         "x".repeat(MAX * 2)
     );
 
@@ -307,10 +303,159 @@ async fn oversized_notification_and_response_stay_silent() {
         replies_after_oversized_line(notification).await.is_empty(),
         "notifications have no request id to correlate"
     );
-    assert!(
-        replies_after_oversized_line(response).await.is_empty(),
-        "responses must not receive responses"
+}
+
+#[tokio::test]
+async fn oversized_response_surfaces_local_error_without_writing_to_peer() {
+    let response = format!(
+        r#"{{"jsonrpc":"2.0","id":88,"result":{{"pad":"{}"}}}}"#,
+        "x".repeat(MAX * 2)
     );
+    let error_response = format!(
+        r#"{{"jsonrpc":"2.0","id":"err-89","error":{{"code":-32000,"message":"{}"}}}}"#,
+        "x".repeat(MAX * 2)
+    );
+
+    let (peer, mut transport) = transport_with_replies(MAX);
+    let (mut peer_read, mut peer_write) = tokio::io::split(peer);
+
+    for line in [&response, &error_response, &small_request(999)] {
+        peer_write.write_all(line.as_bytes()).await.unwrap();
+        peer_write.write_all(b"\n").await.unwrap();
+    }
+    drop(peer_write);
+
+    let first = transport
+        .receive()
+        .await
+        .expect("oversized result response should surface a local error");
+    let first_json = serde_json::to_value(&first).unwrap();
+    assert_eq!(first_json["id"], serde_json::json!(88));
+    assert_eq!(first_json["error"]["code"], serde_json::json!(-32600));
+    assert!(
+        first_json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&MAX.to_string())
+    );
+
+    let second = transport
+        .receive()
+        .await
+        .expect("oversized error response should surface a local error");
+    let second_json = serde_json::to_value(&second).unwrap();
+    assert_eq!(second_json["id"], serde_json::json!("err-89"));
+    assert_eq!(second_json["error"]["code"], serde_json::json!(-32600));
+
+    let next = transport
+        .receive()
+        .await
+        .expect("the request after oversized responses is delivered");
+    assert_eq!(received_id(&next), serde_json::json!(999));
+
+    transport.close().await.unwrap();
+    drop(transport);
+    let mut output = String::new();
+    peer_read.read_to_string(&mut output).await.unwrap();
+    assert!(
+        output.is_empty(),
+        "responses must not trigger wire replies to the peer: {output}"
+    );
+}
+
+#[cfg(feature = "client")]
+#[tokio::test]
+async fn oversized_response_fails_pending_client_call_promptly_and_recovers() {
+    use rmcp::{RoleClient, ServiceError, ServiceExt, model::CallToolRequestParams};
+    use tokio::io::AsyncBufReadExt;
+
+    // LocalSet lets this test run with `--all-features`, where `rmcp`'s `local`
+    // feature uses `spawn_local`.
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (peer, ours) = tokio::io::duplex(64 * 1024);
+            let (ours_read, ours_write) = tokio::io::split(ours);
+            let transport = AsyncRwTransport::<RoleClient, _, _>::new(ours_read, ours_write)
+                .with_max_line_length(MAX);
+
+            let server = tokio::spawn(async move {
+                let (peer_read, mut peer_write) = tokio::io::split(peer);
+                let mut lines = tokio::io::BufReader::new(peer_read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let Some(method) = msg.get("method").and_then(|m| m.as_str()) else {
+                        continue;
+                    };
+                    let Some(id) = msg.get("id").cloned() else {
+                        continue;
+                    };
+                    let result = match method {
+                        "initialize" => serde_json::json!({
+                            "protocolVersion": msg["params"]["protocolVersion"],
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "test-server", "version": "1.0.0" }
+                        }),
+                        "tools/call" => {
+                            let name = msg["params"]["name"].as_str().unwrap();
+                            let text = if name == "big" {
+                                "x".repeat(MAX * 2)
+                            } else {
+                                "ok".to_owned()
+                            };
+                            serde_json::json!({
+                                "content": [{ "type": "text", "text": text }]
+                            })
+                        }
+                        _ => continue,
+                    };
+                    let reply = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": result,
+                    });
+                    peer_write
+                        .write_all(serde_json::to_string(&reply).unwrap().as_bytes())
+                        .await
+                        .unwrap();
+                    peer_write.write_all(b"\n").await.unwrap();
+                    peer_write.flush().await.unwrap();
+                }
+            });
+
+            let client = ().serve(transport).await.unwrap();
+
+            let err = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                client.call_tool(CallToolRequestParams::new("big")),
+            )
+            .await
+            .expect("oversized response must not hang until timeout")
+            .expect_err("oversized response must fail the tool call");
+
+            match err {
+                ServiceError::McpError(data) => {
+                    assert!(
+                        data.message.contains(&MAX.to_string()),
+                        "unexpected error message: {}",
+                        data.message
+                    );
+                }
+                other => panic!("expected ServiceError::McpError, got {other:?}"),
+            }
+
+            let ok = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                client.call_tool(CallToolRequestParams::new("small")),
+            )
+            .await
+            .expect("subsequent small call should not hang")
+            .expect("session should recover after an oversized response");
+            assert_eq!(ok.content.len(), 1);
+
+            client.cancel().await.unwrap();
+            server.await.unwrap();
+        })
+        .await;
 }
 
 #[tokio::test]

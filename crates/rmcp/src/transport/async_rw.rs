@@ -92,10 +92,20 @@ enum LineRead {
     /// A whole `\n`-terminated line is in `line_buf`.
     Line,
     /// The line exceeded `max_line_length`; it has been dropped.
-    Oversized(Option<RequestId>),
+    Oversized(Option<OversizedMessage>),
     /// The peer closed the stream.
     Eof,
     Io(std::io::Error),
+}
+
+/// Correlatable identity recovered from the retained prefix of an oversized line.
+#[derive(Debug, PartialEq, Eq)]
+enum OversizedMessage {
+    /// A request with a complete `id` and `method`; reply with `-32600 Invalid request`.
+    Request(RequestId),
+    /// A response (`result` or `error`) with a complete `id`; surface an error to
+    /// the local caller waiting on that `id` without writing back to the peer.
+    Response(RequestId),
 }
 
 impl<Role: ServiceRole, R, W> AsyncRwTransport<Role, R, W>
@@ -222,26 +232,27 @@ where
         }
     }
 
-    fn finish_oversized_line(&mut self) -> Option<RequestId> {
-        let request_id = request_id_from_oversized_prefix(&self.oversized_line_prefix);
+    fn finish_oversized_line(&mut self) -> Option<OversizedMessage> {
+        let message = oversized_message_from_prefix(&self.oversized_line_prefix);
         self.oversized_line_prefix.clear();
-        request_id
+        message
     }
 }
 
-/// Recover a correlatable request id from a truncated top-level JSON object.
+/// Recover a correlatable request or response id from a truncated top-level JSON object.
 ///
 /// Check all retained bytes before using an ID. An expected cutoff can follow
-/// complete, delimited `id` and string `method` fields. Definite syntax errors,
-/// duplicate request fields, and visible response fields keep the line unanswered.
-fn request_id_from_oversized_prefix(prefix: &[u8]) -> Option<RequestId> {
+/// complete, delimited `id` and `method` (for requests) or `result`/`error`
+/// (for responses) fields. Definite syntax errors, duplicate fields, and
+/// messages mixing request and response fields keep the line unanswered.
+fn oversized_message_from_prefix(prefix: &[u8]) -> Option<OversizedMessage> {
     let prefix = prefix.strip_prefix(UTF8_BOM.as_slice()).unwrap_or(prefix);
     // An incomplete final code point is consistent with a truncated prefix.
     if std::str::from_utf8(prefix).is_err_and(|error| error.error_len().is_some()) {
         return None;
     }
 
-    let mut fields = RequestPrefixFields::default();
+    let mut fields = OversizedPrefixFields::default();
     let mut deserializer = serde_json::Deserializer::from_slice(prefix);
     match deserializer
         .deserialize_map(&mut fields)
@@ -259,48 +270,74 @@ fn request_id_from_oversized_prefix(prefix: &[u8]) -> Option<RequestId> {
         Err(_) => return None,
     }
 
-    if fields.has_method { fields.id } else { None }
+    let id = fields.id?;
+    if fields.has_method && !fields.has_response_field {
+        Some(OversizedMessage::Request(id))
+    } else if fields.has_response_field && !fields.has_method {
+        Some(OversizedMessage::Response(id))
+    } else {
+        None
+    }
 }
 
 #[derive(Default)]
-struct RequestPrefixFields {
+struct OversizedPrefixFields {
     id: Option<RequestId>,
     has_method: bool,
-    pending: Option<RequestPrefixField>,
+    has_response_field: bool,
+    pending: Option<OversizedPrefixField>,
 }
 
-enum RequestPrefixField {
+enum OversizedPrefixField {
     Id(RequestId),
     Method,
 }
 
-impl RequestPrefixFields {
+impl OversizedPrefixFields {
     fn confirm_pending_field(&mut self) {
         match self.pending.take() {
-            Some(RequestPrefixField::Id(id)) => self.id = Some(id),
-            Some(RequestPrefixField::Method) => self.has_method = true,
+            Some(OversizedPrefixField::Id(id)) => self.id = Some(id),
+            Some(OversizedPrefixField::Method) => self.has_method = true,
             None => {}
         }
     }
 }
 
-impl<'de> Visitor<'de> for &mut RequestPrefixFields {
+impl<'de> Visitor<'de> for &mut OversizedPrefixFields {
     type Value = ();
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("a JSON-RPC request object")
+        formatter.write_str("a JSON-RPC message object")
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         while let Some(key) = map.next_key_seed(ConfirmFieldBeforeKey(self))? {
             match key.as_str() {
-                "result" | "error" => return Err(A::Error::custom("JSON-RPC response field")),
+                "result" | "error" => {
+                    if self.has_method {
+                        return Err(A::Error::custom(
+                            "JSON-RPC message cannot have both method and response fields",
+                        ));
+                    }
+                    if self.has_response_field {
+                        return Err(A::Error::custom(
+                            "JSON-RPC response cannot have multiple result/error fields",
+                        ));
+                    }
+                    self.has_response_field = true;
+                    let _: serde_json::Value = map.next_value()?;
+                }
                 "id" if self.id.is_some() => return Err(A::Error::duplicate_field("id")),
                 "method" if self.has_method => return Err(A::Error::duplicate_field("method")),
-                "id" => self.pending = Some(RequestPrefixField::Id(map.next_value()?)),
+                "method" if self.has_response_field => {
+                    return Err(A::Error::custom(
+                        "JSON-RPC message cannot have both method and response fields",
+                    ));
+                }
+                "id" => self.pending = Some(OversizedPrefixField::Id(map.next_value()?)),
                 "method" => {
                     let _: String = map.next_value()?;
-                    self.pending = Some(RequestPrefixField::Method);
+                    self.pending = Some(OversizedPrefixField::Method);
                 }
                 _ => {
                     // Validate string encoding and escapes even inside fields we do not use.
@@ -313,7 +350,7 @@ impl<'de> Visitor<'de> for &mut RequestPrefixFields {
     }
 }
 
-struct ConfirmFieldBeforeKey<'a>(&'a mut RequestPrefixFields);
+struct ConfirmFieldBeforeKey<'a>(&'a mut OversizedPrefixFields);
 
 impl<'de> DeserializeSeed<'de> for ConfirmFieldBeforeKey<'_> {
     type Value = String;
@@ -413,10 +450,21 @@ where
             // incoming requests under concurrent response load.
             match self.read_line().await {
                 LineRead::Line => {}
-                LineRead::Oversized(id) => {
-                    if id.is_some() {
-                        self.pending_error_response = Some(PendingErrorResponse::Queue(id));
-                    }
+                LineRead::Oversized(Some(OversizedMessage::Request(id))) => {
+                    self.pending_error_response = Some(PendingErrorResponse::Queue(Some(id)));
+                    continue;
+                }
+                LineRead::Oversized(Some(OversizedMessage::Response(id))) => {
+                    let error = ErrorData::invalid_request(
+                        format!(
+                            "Incoming response exceeded the maximum line length ({} bytes)",
+                            self.max_line_length
+                        ),
+                        None,
+                    );
+                    return Some(RxJsonRpcMessage::<Role>::error(error, Some(id)));
+                }
+                LineRead::Oversized(None) => {
                     continue;
                 }
                 // EOF. Any bytes still in `line_buf` are an incomplete trailing
@@ -760,13 +808,17 @@ mod test {
     #[case::malformed_value(br#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{"value":]}"#)]
     #[case::trailing_data(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}[]"#)]
     #[case::response_field(br#"{"jsonrpc":"2.0","id":1,"method":"ping","result":{}}"#)]
+    #[case::both_result_and_error(
+        br#"{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":-32603,"message":"x"}}"#
+    )]
     #[case::duplicate_id(br#"{"jsonrpc":"2.0","id":1,"method":"ping","id":2}"#)]
     #[case::response_key_at_cutoff(br#"{"id":1,"method":"ping","error""#)]
     #[case::duplicate_method_at_cutoff(br#"{"id":1,"method":"ping","method""#)]
     #[case::id_without_delimiter(br#"{"method":"ping","id":1 "#)]
     #[case::method_without_delimiter(br#"{"id":1,"method":"ping""#)]
+    #[case::response_id_without_delimiter(br#"{"result":{},"id":1 "#)]
     fn oversized_prefix_rejects_malformed_or_ambiguous_json(#[case] prefix: &[u8]) {
-        assert_eq!(request_id_from_oversized_prefix(prefix), None);
+        assert_eq!(oversized_message_from_prefix(prefix), None);
     }
 
     #[rstest::rstest]
@@ -774,10 +826,24 @@ mod test {
     #[case::method_before_partial_key(br#"{"id":1,"method":"ping","par"#)]
     #[case::comma_at_cutoff(br#"{"method":"ping","id":1,  "#)]
     #[case::closing_brace(br#"{"method":"ping","id":1}"#)]
-    fn oversized_prefix_recovers_fields_with_confirmed_delimiters(#[case] prefix: &[u8]) {
+    fn oversized_prefix_recovers_request_fields_with_confirmed_delimiters(#[case] prefix: &[u8]) {
         assert_eq!(
-            request_id_from_oversized_prefix(prefix),
-            Some(RequestId::Number(1))
+            oversized_message_from_prefix(prefix),
+            Some(OversizedMessage::Request(RequestId::Number(1)))
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::truncated_result_value(br#"{"jsonrpc":"2.0","id":1,"result":{"text":"xxxx"#)]
+    #[case::truncated_error_value(
+        br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"xxxx"#
+    )]
+    #[case::id_after_small_result(br#"{"jsonrpc":"2.0","result":{"ok":true},"id":1,"extra":"#)]
+    #[case::closing_brace(br#"{"jsonrpc":"2.0","id":1,"result":{}}"#)]
+    fn oversized_prefix_recovers_response_fields_with_confirmed_delimiters(#[case] prefix: &[u8]) {
+        assert_eq!(
+            oversized_message_from_prefix(prefix),
+            Some(OversizedMessage::Response(RequestId::Number(1)))
         );
     }
 
@@ -785,12 +851,12 @@ mod test {
     fn oversized_prefix_accepts_a_truncated_code_point_but_rejects_invalid_utf8() {
         let mut prefix = b"{\"id\":1,\"method\":\"ping\",\"params\":\"\xe2".to_vec();
         assert_eq!(
-            request_id_from_oversized_prefix(&prefix),
-            Some(RequestId::Number(1))
+            oversized_message_from_prefix(&prefix),
+            Some(OversizedMessage::Request(RequestId::Number(1)))
         );
 
         prefix.push(b'a');
-        assert_eq!(request_id_from_oversized_prefix(&prefix), None);
+        assert_eq!(oversized_message_from_prefix(&prefix), None);
     }
 
     fn from_async_read<T: DeserializeOwned, R: AsyncRead>(reader: R) -> impl Stream<Item = T> {
