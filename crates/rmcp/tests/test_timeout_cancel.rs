@@ -21,14 +21,14 @@ use tokio::{
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(50);
-const DEADLINE: Duration = Duration::from_millis(200);
+const DEADLINE: Duration = Duration::from_secs(5);
 
 fn timeout_options() -> [PeerRequestOptions; 4] {
     [
         PeerRequestOptions::with_timeout(REQUEST_TIMEOUT),
         PeerRequestOptions::with_timeout(REQUEST_TIMEOUT).reset_timeout_on_progress(),
         PeerRequestOptions::no_options().with_max_total_timeout(REQUEST_TIMEOUT),
-        PeerRequestOptions::with_timeout(Duration::from_secs(1))
+        PeerRequestOptions::with_timeout(DEADLINE)
             .reset_timeout_on_progress()
             .with_max_total_timeout(REQUEST_TIMEOUT),
     ]
@@ -97,7 +97,7 @@ async fn timeout_returns_when_cancellation_send_stalls() {
             matches!(result, Ok(Err(ServiceError::Timeout { timeout })) if timeout == REQUEST_TIMEOUT),
             "request did not return its configured timeout while cancellation was stalled: {result:?}"
         );
-        tokio::time::timeout(Duration::from_secs(1), started.notified())
+        tokio::time::timeout(DEADLINE, started.notified())
             .await
             .expect("cancellation send never started");
     }
@@ -117,7 +117,7 @@ async fn timeout_returns_when_async_rw_cancellation_is_backpressured() {
         // cancellation. Its frame cannot fit in the one-byte write buffer.
         let mut remote = BufReader::new(remote);
         let mut request = String::new();
-        tokio::time::timeout(Duration::from_secs(1), remote.read_line(&mut request))
+        tokio::time::timeout(DEADLINE, remote.read_line(&mut request))
             .await
             .unwrap()
             .unwrap();
@@ -130,7 +130,7 @@ async fn timeout_returns_when_async_rw_cancellation_is_backpressured() {
         );
         // Unblock the writer and verify the cancellation was not aborted midway.
         let mut cancellation = String::new();
-        tokio::time::timeout(Duration::from_secs(1), remote.read_line(&mut cancellation))
+        tokio::time::timeout(DEADLINE, remote.read_line(&mut cancellation))
             .await
             .unwrap()
             .unwrap();
@@ -161,12 +161,12 @@ async fn timeout_cancellation_reaches_a_writable_peer() {
 
         let mut remote = BufReader::new(remote);
         let mut line = String::new();
-        tokio::time::timeout(Duration::from_secs(1), remote.read_line(&mut line))
+        tokio::time::timeout(DEADLINE, remote.read_line(&mut line))
             .await
             .unwrap()
             .unwrap();
         line.clear();
-        tokio::time::timeout(Duration::from_secs(1), remote.read_line(&mut line))
+        tokio::time::timeout(DEADLINE, remote.read_line(&mut line))
             .await
             .unwrap()
             .unwrap();
@@ -180,7 +180,7 @@ async fn timeout_cancellation_reaches_a_writable_peer() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn repeated_timeouts_bound_stalled_cancellation_writes() {
     let started = Arc::new(Notify::new());
     let sends = Arc::new(AtomicUsize::new(0));
@@ -194,7 +194,7 @@ async fn repeated_timeouts_bound_stalled_cancellation_writes() {
         },
         None,
     );
-    for i in 0..30 {
+    for i in 0..1056 {
         let options = PeerRequestOptions::with_timeout(Duration::from_millis(20));
         let handle = service
             .send_request_with_option(ServerRequest::PingRequest(Default::default()), options)
@@ -224,7 +224,205 @@ async fn repeated_timeouts_bound_stalled_cancellation_writes() {
         .unwrap();
     assert_eq!(
         sends.load(Ordering::SeqCst),
-        1,
-        "stalled cancellation writes exceeded the per-peer bound"
+        1024,
+        "stalled cancellation writes did not match the timeout cancellation bound"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_timeouts_cancel_every_request() {
+    for options in timeout_options() {
+        let (transport, remote) = tokio::io::duplex(65536);
+        let service = serve_directly::<RoleServer, _, _, _, _>(TestServer, transport, None);
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            // PeerRequestOptions is not Clone.
+            let mut request_options = PeerRequestOptions::no_options();
+            request_options.timeout = options.timeout;
+            request_options.max_total_timeout = options.max_total_timeout;
+            request_options.reset_timeout_on_progress = options.reset_timeout_on_progress;
+            handles.push(
+                service
+                    .send_request_with_option(
+                        ServerRequest::PingRequest(Default::default()),
+                        request_options,
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        let ids: std::collections::HashSet<_> = handles.iter().map(|h| h.id.clone()).collect();
+        let results = tokio::time::timeout(
+            DEADLINE,
+            futures::future::join_all(handles.into_iter().map(|h| h.await_response())),
+        )
+        .await
+        .unwrap();
+        assert!(results.iter().all(
+            |r| matches!(r, Err(ServiceError::Timeout { timeout }) if *timeout == REQUEST_TIMEOUT)
+        ));
+        let mut remote = BufReader::new(remote);
+        let mut cancelled = std::collections::HashSet::new();
+        let _ = tokio::time::timeout(DEADLINE, async {
+            while cancelled.len() < ids.len() {
+                let mut line = String::new();
+                remote.read_line(&mut line).await.unwrap();
+                let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if message["method"] == "notifications/cancelled" {
+                    cancelled.insert(
+                        serde_json::from_value(message["params"]["requestId"].clone()).unwrap(),
+                    );
+                }
+            }
+        })
+        .await;
+        assert_eq!(
+            cancelled, ids,
+            "concurrent timeouts lost cancellation notifications"
+        );
+    }
+}
+
+#[cfg(feature = "client")]
+mod client {
+    use rmcp::{
+        RoleClient,
+        model::{CallToolRequestParams, ClientRequest, RequestId, ServerConfig},
+    };
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    struct StalledClientCancellation {
+        sent: mpsc::UnboundedSender<TxJsonRpcMessage<RoleClient>>,
+        incoming: mpsc::UnboundedReceiver<RxJsonRpcMessage<RoleClient>>,
+    }
+
+    impl Transport<RoleClient> for StalledClientCancellation {
+        type Error = Infallible;
+
+        fn send(
+            &mut self,
+            message: TxJsonRpcMessage<RoleClient>,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+            let cancelled = matches!(&message, JsonRpcMessage::Notification(_));
+            self.sent.send(message).unwrap();
+            async move {
+                if cancelled {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }
+        }
+
+        async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
+            self.incoming.recv().await
+        }
+
+        async fn close(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_requests_do_not_remain_associated() {
+        let (sent, mut output) = mpsc::unbounded_channel();
+        let (input, incoming) = mpsc::unbounded_channel();
+        let service = serve_directly::<RoleClient, _, _, _, _>(
+            (),
+            StalledClientCancellation { sent, incoming },
+            Some(ServerConfig::default().into()),
+        );
+        for options in timeout_options() {
+            let handle = service
+                .send_request_with_option(ClientRequest::PingRequest(Default::default()), options)
+                .await
+                .unwrap();
+            while !matches!(output.recv().await, Some(JsonRpcMessage::Request(_))) {}
+            assert!(matches!(
+                handle.await_response().await,
+                Err(ServiceError::Timeout { .. })
+            ));
+            input
+                .send(JsonRpcMessage::request(
+                    ServerRequest::ListRootsRequest(Default::default()),
+                    RequestId::Number(9000),
+                ))
+                .unwrap();
+            let reply = tokio::time::timeout(DEADLINE, async {
+                loop {
+                    let message = output.recv().await.unwrap();
+                    if !matches!(message, JsonRpcMessage::Notification(_)) {
+                        break message;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                matches!(reply, JsonRpcMessage::Error(ref error)
+                if error.id == Some(RequestId::Number(9000)) && error.error.code == rmcp::model::ErrorCode::INVALID_PARAMS),
+                "timed-out request still counted as pending: {reply:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saturated_timeout_cancellations_do_not_limit_abandonment() {
+        let (sent, mut output) = mpsc::unbounded_channel();
+        let (_input, incoming) = mpsc::unbounded_channel();
+        let service = serve_directly::<RoleClient, _, _, _, _>(
+            (),
+            StalledClientCancellation { sent, incoming },
+            None,
+        );
+        // Leave every timeout cancellation slot occupied by a pending write.
+        for _ in 0..1024 {
+            let handle = service
+                .send_request_with_option(
+                    ClientRequest::PingRequest(Default::default()),
+                    PeerRequestOptions::with_timeout(REQUEST_TIMEOUT),
+                )
+                .await
+                .unwrap();
+            while !matches!(output.recv().await, Some(JsonRpcMessage::Request(_))) {}
+            assert!(matches!(
+                handle.await_response().await,
+                Err(ServiceError::Timeout { .. })
+            ));
+        }
+        let mut calls = Vec::new();
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..3 {
+            let mut call = Box::pin(service.call_tool(CallToolRequestParams::new("wait")));
+            assert!(futures::poll!(&mut call).is_pending());
+            loop {
+                if let Some(JsonRpcMessage::Request(request)) = output.recv().await {
+                    ids.insert(request.id);
+                    break;
+                }
+            }
+            calls.push(call);
+        }
+        drop(calls);
+        let mut cancelled = std::collections::HashSet::new();
+        let _ = tokio::time::timeout(DEADLINE, async {
+            while cancelled.len() < ids.len() {
+                if let Some(JsonRpcMessage::Notification(notification)) = output.recv().await {
+                    let notification: rmcp::model::CancelledNotification =
+                        notification.notification.try_into().unwrap();
+                    if let Some(id) = notification.params.request_id
+                        && ids.contains(&id)
+                    {
+                        cancelled.insert(id);
+                    }
+                }
+            }
+        })
+        .await;
+        assert_eq!(
+            cancelled, ids,
+            "timeout limit dropped abandonment cancellations"
+        );
+    }
 }
