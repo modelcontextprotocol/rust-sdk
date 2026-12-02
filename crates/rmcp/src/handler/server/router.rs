@@ -3,7 +3,9 @@ use std::{borrow::Cow, sync::Arc};
 use prompt::{IntoPromptRoute, PromptRoute};
 use tool::{IntoToolRoute, ToolRoute};
 
-use super::{ServerHandler, shape_result_for_protocol_version};
+use super::{
+    ServerHandler, reject_undeclared_task, shape_result_for_protocol_version, validate_request_meta,
+};
 use crate::{
     RoleServer, Service,
     model::{
@@ -70,9 +72,10 @@ where
         self
     }
 
-    /// Forces `tools.listChanged = Some(true)` for initialize: the deferred notifier installed
-    /// by `Router::new` sends `notifications/tools/list_changed` when tool routes are disabled or
-    /// enabled after initialization; `get_info` already declares it, while server/discover preserves the wrapped handler's value.
+    /// Adds the capabilities the router serves to `initialize` and `get_info`.
+    ///
+    /// `tools.listChanged` is forced on because the notifier installed by
+    /// `Router::new` announces every tool route that is enabled or disabled.
     fn add_router_capabilities(&self, capabilities: &mut ServerCapabilities) {
         self.add_router_discover_capabilities(capabilities);
         capabilities
@@ -81,8 +84,13 @@ where
             .list_changed = Some(true);
     }
 
+    /// Adds the capabilities the router serves to `server/discover`, keeping
+    /// the wrapped handler's `listChanged` values.
+    ///
+    /// `tools` is declared even with no routes, matching what `get_info` has
+    /// always reported. `prompts` is declared only when a route exists, so a
+    /// handler without prompts does not start advertising them.
     fn add_router_discover_capabilities(&self, capabilities: &mut ServerCapabilities) {
-        // Discovery preserves the wrapped handler's listChanged subscription contract.
         capabilities.tools.get_or_insert_with(Default::default);
         if !self.prompt_router.map.is_empty() {
             capabilities.prompts.get_or_insert_with(Default::default);
@@ -143,16 +151,23 @@ where
                     .contains_key(request.params.name.as_ref())
                     || !self.tool_router.transparent_when_not_found
                 {
+                    validate_request_meta(self, &context, false)?;
+                    let client_declared_tasks = context
+                        .client_capabilities()
+                        .is_some_and(|caps| caps.supports_tasks());
                     let tool_call_context = crate::handler::server::tool::ToolCallContext::new(
                         self.service.as_ref(),
                         request.params,
                         context,
                     );
-                    let result = self
-                        .tool_router
-                        .call(tool_call_context)
-                        .await
-                        .map(ServerResult::from);
+                    let result =
+                        self.tool_router
+                            .call(tool_call_context)
+                            .await
+                            .and_then(|response| {
+                                reject_undeclared_task(&response, client_declared_tasks)?;
+                                Ok(ServerResult::from(response))
+                            });
                     shape_result_for_protocol_version(result, protocol_version.as_ref())
                 } else {
                     self.service
@@ -161,6 +176,7 @@ where
                 }
             }
             ClientRequest::ListToolsRequest(_) => {
+                validate_request_meta(self, &context, false)?;
                 let tools = self.tool_router.list_all();
                 shape_result_for_protocol_version(
                     Ok(ServerResult::ListToolsResult(ListToolsResult {
@@ -172,6 +188,7 @@ where
             }
             ClientRequest::GetPromptRequest(request) => {
                 if self.prompt_router.has_route(request.params.name.as_ref()) {
+                    validate_request_meta(self, &context, false)?;
                     let prompt_context = crate::handler::server::prompt::PromptContext::new(
                         self.service.as_ref(),
                         request.params.name,
@@ -191,6 +208,7 @@ where
                 }
             }
             ClientRequest::ListPromptsRequest(_) => {
+                validate_request_meta(self, &context, false)?;
                 let prompts = self.prompt_router.list_all();
                 shape_result_for_protocol_version(
                     Ok(ServerResult::ListPromptsResult(ListPromptsResult {

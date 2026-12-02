@@ -219,7 +219,7 @@ async fn router_lists_use_modern_cache_hints() {
 }
 
 #[tokio::test]
-async fn router_tools_list_keeps_legacy_wire_shape() {
+async fn router_lists_keep_legacy_wire_shape() {
     let (server_transport, client_transport) = tokio::io::duplex(4096);
     let server =
         tokio::spawn(async move { router(DefaultHandler, false).serve(server_transport).await });
@@ -242,15 +242,17 @@ async fn router_tools_list_keeps_legacy_wire_shape() {
         .unwrap();
     result_value(&mut client).await;
 
-    client
-        .send(message(
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
-        ))
-        .await
-        .unwrap();
-    let result = result_value(&mut client).await;
-    for field in ["resultType", "ttlMs", "cacheScope"] {
-        assert!(result.get(field).is_none(), "unexpected {field}: {result}");
+    for (id, method) in [(2, "tools/list"), (3, "prompts/list")] {
+        client
+            .send(message(&format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{{}}}}"#
+            )))
+            .await
+            .unwrap();
+        let result = result_value(&mut client).await;
+        for field in ["resultType", "ttlMs", "cacheScope"] {
+            assert!(result.get(field).is_none(), "unexpected {field}: {result}");
+        }
     }
 
     server.await.unwrap().unwrap().cancel().await.unwrap();

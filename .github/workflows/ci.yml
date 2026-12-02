@@ -80,6 +80,18 @@ jobs:
         run: |
           cargo hack clippy --package rmcp --lib --each-feature --exclude-features local -- -D warnings
 
+      # armv5te has no 64-bit atomics. Features that compile OpenSSL or aws-lc
+      # need a C cross toolchain, so they are skipped.
+      - name: Check target without 64-bit atomics
+        run: |
+          rustup target add armv5te-unknown-linux-gnueabi
+          FEATURES=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '[.packages[] | select(.name == "rmcp") | .features | keys[]
+                      | select(startswith("__") | not)
+                      | select(IN("local", "reqwest", "reqwest-native-tls", "auth-client-credentials-jwt") | not)]
+                     | join(",")')
+          cargo check --package rmcp --lib --target armv5te-unknown-linux-gnueabi --features "$FEATURES"
+
   semver:
     name: SemVer Check
     runs-on: ubuntu-latest

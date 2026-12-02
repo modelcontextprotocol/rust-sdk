@@ -512,10 +512,14 @@ impl<R: ServiceRole, S: Service<R>> DynService<R> for S {
     }
 }
 
+#[cfg(not(target_has_atomic = "64"))]
+pub(crate) use std::sync::atomic::AtomicU32 as AtomicCounter;
+#[cfg(target_has_atomic = "64")]
+pub(crate) use std::sync::atomic::AtomicU64 as AtomicCounter;
 use std::{
     collections::{HashMap, VecDeque},
     ops::Deref,
-    sync::{Arc, atomic::AtomicU64},
+    sync::Arc,
     time::Duration,
 };
 
@@ -545,21 +549,20 @@ pub(crate) fn remove_pending_request<T>(
 
 #[derive(Debug, Default)]
 pub struct AtomicU32Provider {
-    id: AtomicU64,
+    id: AtomicCounter,
 }
 
 impl RequestIdProvider for AtomicU32Provider {
     fn next_request_id(&self) -> RequestId {
         let id = self.id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // Safe conversion: we start at 0 and increment by 1, so we won't overflow i64::MAX in practice
-        RequestId::Number(id as i64)
+        RequestId::Number(id as _)
     }
 }
 
 impl ProgressTokenProvider for AtomicU32Provider {
     fn next_progress_token(&self) -> ProgressToken {
         let id = self.id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        ProgressToken(NumberOrString::Number(id as i64))
+        ProgressToken(NumberOrString::Number(id as _))
     }
 }
 
