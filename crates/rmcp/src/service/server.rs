@@ -52,15 +52,23 @@ impl ServiceRole for RoleServer {
     }
 
     fn validate_peer_request(peer_request: &Self::PeerReq) -> Result<(), ErrorData> {
+        use serde::Deserialize as _;
+
         use crate::model::{CallToolRequestMethod, CallToolRequestParams, ConstString as _};
 
         if let ClientRequest::CustomRequest(request) = peer_request
             && request.method == CallToolRequestMethod::VALUE
         {
             let detail = match &request.params {
-                Some(params) => serde_json::from_value::<CallToolRequestParams>(params.clone())
-                    .err()
-                    .map(|err| err.to_string()),
+                Some(params) => ["arguments", "inputResponses", "requestState"]
+                    .into_iter()
+                    .find(|&field| params.get(field) == Some(&serde_json::Value::Null))
+                    .map(|field| format!("null value not allowed for field `{field}`"))
+                    .or_else(|| {
+                        CallToolRequestParams::deserialize(params)
+                            .err()
+                            .map(|err| err.to_string())
+                    }),
                 None => Some("missing params object for tools/call".to_string()),
             };
             return Err(ErrorData::invalid_params(

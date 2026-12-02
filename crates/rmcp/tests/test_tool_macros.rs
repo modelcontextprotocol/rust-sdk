@@ -754,18 +754,21 @@ where
         serde_json::from_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)?;
     client.send(initialized).await?;
 
-    // Explicit null on optional CallToolRequestParams fields violates the schema and must yield -32602 Invalid params with detail.
-    for (id, payload) in [
+    // Explicit null on optional CallToolRequestParams fields violates the schema and must yield -32602 Invalid params naming the offending field.
+    for (id, field, payload) in [
         (
             2,
+            "arguments",
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hi","arguments":null}}"#,
         ),
         (
             3,
+            "inputResponses",
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hi","inputResponses":null}}"#,
         ),
         (
             4,
+            "requestState",
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"hi","requestState":null}}"#,
         ),
     ] {
@@ -785,8 +788,8 @@ where
                         .as_ref()
                         .and_then(|d| d.get("detail"))
                         .and_then(|v| v.as_str())
-                        .is_some_and(|s| !s.is_empty()),
-                    "expected error detail in data for request {id}, got {:?}",
+                        .is_some_and(|s| s.contains(field)),
+                    "expected error detail naming `{field}` in data for request {id}, got {:?}",
                     err.error.data
                 );
             }
@@ -796,9 +799,31 @@ where
         }
     }
 
+    // Other malformed params still fall back to deserialization errors with detail.
+    let call_bad_type: ClientJsonRpcMessage = serde_json::from_str(
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"hi","arguments":5}}"#,
+    )?;
+    client.send(call_bad_type).await?;
+    match client.receive().await.expect("error response") {
+        ServerJsonRpcMessage::Error(err) => {
+            assert_eq!(err.error.code, ErrorCode::INVALID_PARAMS);
+            assert!(
+                err.error
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("detail"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty()),
+                "expected fallback error detail, got {:?}",
+                err.error.data
+            );
+        }
+        other => panic!("expected JSON-RPC INVALID_PARAMS (-32602), got {other:?}"),
+    }
+
     // Omitting `"arguments"` entirely still succeeds.
     let call_omitted: ClientJsonRpcMessage = serde_json::from_str(
-        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"hi"}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"hi"}}"#,
     )?;
     client.send(call_omitted).await?;
     let ok_resp = client.receive().await.expect("ok response");
