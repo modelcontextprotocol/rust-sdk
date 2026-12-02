@@ -38,8 +38,20 @@ pub(crate) mod json_float {
     pub(crate) fn option_f32<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<f32>, D::Error> {
-        // serde_json also reads an `f32` field as `f64` and narrows it with `as`.
-        Ok(option_f64(deserializer)?.map(|value| value as f32))
+        // serde_json also reads an `f32` field as `f64` and narrows it with `as`,
+        // which turns a number beyond `f32` into an infinity.
+        option_f64(deserializer)?
+            .map(|value| {
+                let narrowed = value as f32;
+                if narrowed.is_finite() {
+                    Ok(narrowed)
+                } else {
+                    Err(D::Error::custom(format_args!(
+                        "number out of range: {value}"
+                    )))
+                }
+            })
+            .transpose()
     }
 }
 
@@ -1094,6 +1106,19 @@ mod test {
             rejects::<crate::model::CallToolRequestParams>(
                 r#"{"name":"optional_tool","requestState":null}"#,
             );
+        }
+
+        #[test]
+        fn f32_fields_reject_a_number_beyond_f32() {
+            for n in ["1e39", "-1e39"] {
+                rejects::<Annotations>(&format!(r#"{{"priority":{n}}}"#));
+                rejects::<CreateMessageRequestParams>(&format!(
+                    r#"{{"messages":[],"maxTokens":1,"temperature":{n}}}"#
+                ));
+                for key in ["costPriority", "speedPriority", "intelligencePriority"] {
+                    rejects::<ModelPreferences>(&format!(r#"{{"{key}":{n}}}"#));
+                }
+            }
         }
     }
 }
