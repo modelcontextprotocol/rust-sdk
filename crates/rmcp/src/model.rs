@@ -668,6 +668,8 @@ pub struct ErrorData {
 impl ErrorData {
     #[cfg(any(feature = "client", feature = "server"))]
     const TRANSPORT_CLOSED_MARKER: &str = "io.modelcontextprotocol/transportClosed";
+    #[cfg(any(feature = "client", feature = "server"))]
+    const OVERSIZED_MESSAGE_MARKER: &str = "io.modelcontextprotocol/oversizedMessage";
 
     pub fn new(
         code: ErrorCode,
@@ -759,6 +761,44 @@ impl ErrorData {
         *TOKEN.get_or_init(|| {
             let mut hasher = RandomState::new().build_hasher();
             hasher.write(b"rmcp transport-closed marker");
+            hasher.finish()
+        })
+    }
+
+    #[cfg(any(feature = "client", feature = "server"))]
+    pub(crate) fn oversized_message(max_line_length: usize) -> Self {
+        let mut data = JsonObject::new();
+        data.insert(
+            Self::OVERSIZED_MESSAGE_MARKER.to_owned(),
+            Value::from(Self::oversized_message_token()),
+        );
+        Self::invalid_request(
+            format!("Incoming response exceeded the maximum line length ({max_line_length} bytes)"),
+            Some(Value::Object(data)),
+        )
+    }
+
+    #[cfg(any(feature = "client", feature = "server"))]
+    pub(crate) fn is_oversized_message(&self) -> bool {
+        self.data
+            .as_ref()
+            .and_then(|data| data.get(Self::OVERSIZED_MESSAGE_MARKER))
+            .and_then(Value::as_u64)
+            == Some(Self::oversized_message_token())
+    }
+
+    #[cfg(any(feature = "client", feature = "server"))]
+    fn oversized_message_token() -> u64 {
+        use std::{
+            collections::hash_map::RandomState,
+            hash::{BuildHasher, Hasher},
+            sync::OnceLock,
+        };
+
+        static TOKEN: OnceLock<u64> = OnceLock::new();
+        *TOKEN.get_or_init(|| {
+            let mut hasher = RandomState::new().build_hasher();
+            hasher.write(b"rmcp oversized-message marker");
             hasher.finish()
         })
     }

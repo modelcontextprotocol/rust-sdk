@@ -459,6 +459,138 @@ async fn oversized_response_fails_pending_client_call_promptly_and_recovers() {
 }
 
 #[tokio::test]
+async fn oversized_response_with_late_id_after_payload_surfaces_local_error() {
+    let response = format!(
+        r#"{{"jsonrpc":"2.0","result":{{"pad":"{}"}},"id":123}}"#,
+        "x".repeat(MAX * 2)
+    );
+
+    let (peer, mut transport) = transport_with_replies(MAX);
+    let (mut peer_read, mut peer_write) = tokio::io::split(peer);
+
+    for line in [&response, &small_request(999)] {
+        peer_write.write_all(line.as_bytes()).await.unwrap();
+        peer_write.write_all(b"\n").await.unwrap();
+    }
+    drop(peer_write);
+
+    let first = transport
+        .receive()
+        .await
+        .expect("oversized response with late id should surface a local error");
+    let first_json = serde_json::to_value(&first).unwrap();
+    assert_eq!(first_json["id"], serde_json::json!(123));
+    assert_eq!(first_json["error"]["code"], serde_json::json!(-32600));
+    assert!(
+        first_json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&MAX.to_string())
+    );
+
+    let next = transport
+        .receive()
+        .await
+        .expect("the request after the oversized response is delivered");
+    assert_eq!(received_id(&next), serde_json::json!(999));
+
+    transport.close().await.unwrap();
+    drop(transport);
+    let mut output = String::new();
+    peer_read.read_to_string(&mut output).await.unwrap();
+    assert!(
+        output.is_empty(),
+        "responses must not trigger wire replies to the peer: {output}"
+    );
+}
+
+#[cfg(feature = "client")]
+#[tokio::test]
+async fn oversized_discover_response_surfaces_size_limit_without_legacy_fallback() {
+    use rmcp::{
+        ClientServiceExt, RoleClient,
+        model::ProtocolVersion,
+        service::{ClientInitializeError, ClientLifecycleMode},
+    };
+    use tokio::io::AsyncBufReadExt;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (peer, ours) = tokio::io::duplex(64 * 1024);
+            let (ours_read, ours_write) = tokio::io::split(ours);
+            let transport = AsyncRwTransport::<RoleClient, _, _>::new(ours_read, ours_write)
+                .with_max_line_length(MAX);
+
+            let server = tokio::spawn(async move {
+                let (peer_read, mut peer_write) = tokio::io::split(peer);
+                let mut lines = tokio::io::BufReader::new(peer_read).lines();
+                let mut saw_legacy_initialize = false;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let Some(method) = msg.get("method").and_then(|m| m.as_str()) else {
+                        continue;
+                    };
+                    if method == "initialize" {
+                        saw_legacy_initialize = true;
+                        break;
+                    }
+                    if method == "server/discover" {
+                        let reply = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {
+                                "protocolVersion": "2026-07-28",
+                                "capabilities": {},
+                                "serverInfo": {
+                                    "name": "test-server",
+                                    "version": "1.0.0",
+                                    "description": "x".repeat(MAX * 2)
+                                }
+                            }
+                        });
+                        peer_write
+                            .write_all(serde_json::to_string(&reply).unwrap().as_bytes())
+                            .await
+                            .unwrap();
+                        peer_write.write_all(b"\n").await.unwrap();
+                        peer_write.flush().await.unwrap();
+                        drop(peer_write);
+                        break;
+                    }
+                }
+                assert!(
+                    !saw_legacy_initialize,
+                    "auto client must not fall back to legacy initialize on local oversized response"
+                );
+            });
+
+            let err = ().serve_with_lifecycle(
+                transport,
+                ClientLifecycleMode::Auto {
+                    preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                    legacy_version: Some(ProtocolVersion::V_2025_11_25),
+                },
+            )
+            .await
+            .expect_err("oversized server/discover response must fail startup");
+
+            match err {
+                ClientInitializeError::JsonRpcError(data) => {
+                    assert!(
+                        data.message.contains(&MAX.to_string()),
+                        "expected size-limit message, got: {}",
+                        data.message
+                    );
+                }
+                other => panic!("expected ClientInitializeError::JsonRpcError, got {other:?}"),
+            }
+
+            server.await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn oversized_non_json_input_stays_silent() {
     let input = format!("not-json {}", "x".repeat(MAX * 2));
 

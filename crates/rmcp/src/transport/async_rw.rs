@@ -65,6 +65,10 @@ pub const DEFAULT_MAX_LINE_LENGTH: usize = 16 * 1024 * 1024;
 /// undermining the line-length bound.
 const OVERSIZED_LINE_PREFIX_LENGTH: usize = 8 * 1024;
 
+/// Maximum bytes buffered for a late top-level response `id` while draining an
+/// oversized line.
+const MAX_OVERSIZED_RESPONSE_ID_BYTES: usize = 256;
+
 pub struct AsyncRwTransport<Role: ServiceRole, R: AsyncRead, W: AsyncWrite> {
     read: BufReader<R>,
     line_buf: Vec<u8>,
@@ -77,6 +81,9 @@ pub struct AsyncRwTransport<Role: ServiceRole, R: AsyncRead, W: AsyncWrite> {
     /// also lives across cancelled `receive` calls so a correlatable request
     /// can still receive an Invalid Request response after the line is drained.
     oversized_line_prefix: Vec<u8>,
+    /// O(1)-memory scanner that tracks a top-level response `id` across the
+    /// discarded tail when `result`/`error` precedes `id`.
+    oversized_response_scanner: OversizedResponseScanner,
     write: Arc<Mutex<Option<TransportWriter<Role, W>>>>,
     pending_error_response: Option<PendingErrorResponse>,
     _role: PhantomData<fn() -> Role>,
@@ -125,6 +132,7 @@ where
             max_line_length: DEFAULT_MAX_LINE_LENGTH,
             discarding: false,
             oversized_line_prefix: Vec::new(),
+            oversized_response_scanner: OversizedResponseScanner::default(),
             write,
             pending_error_response: None,
             _role: PhantomData,
@@ -174,6 +182,7 @@ where
 
                 if self.discarding {
                     // Still dropping the tail of a line already rejected.
+                    self.oversized_response_scanner.feed(&available[..take]);
                     (
                         take,
                         newline.map(|_| Step::EndDiscard).unwrap_or(Step::More),
@@ -191,6 +200,9 @@ where
                     let remaining = prefix_length - self.oversized_line_prefix.len();
                     self.oversized_line_prefix
                         .extend_from_slice(&available[..take.min(remaining)]);
+                    self.oversized_response_scanner = OversizedResponseScanner::default();
+                    self.oversized_response_scanner.feed(&self.line_buf);
+                    self.oversized_response_scanner.feed(&available[..take]);
                     self.line_buf.clear();
                     (
                         take,
@@ -235,7 +247,8 @@ where
     fn finish_oversized_line(&mut self) -> Option<OversizedMessage> {
         let message = oversized_message_from_prefix(&self.oversized_line_prefix);
         self.oversized_line_prefix.clear();
-        message
+        let late_response_id = std::mem::take(&mut self.oversized_response_scanner).finish();
+        message.or_else(|| late_response_id.map(OversizedMessage::Response))
     }
 }
 
@@ -363,6 +376,255 @@ impl<'de> DeserializeSeed<'de> for ConfirmFieldBeforeKey<'_> {
     }
 }
 
+#[derive(Default)]
+struct OversizedResponseScanner {
+    phase: ScannerPhase,
+    depth: usize,
+    in_string: bool,
+    escape: bool,
+    bom_matched: usize,
+    key_buf: Vec<u8>,
+    key_overflow: bool,
+    id_buf: Vec<u8>,
+    seen_id: bool,
+    has_method: bool,
+    has_response_field: bool,
+    current_field: ScannerField,
+    invalid: bool,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum ScannerPhase {
+    #[default]
+    BeforeRoot,
+    ExpectKeyOrEnd,
+    Key,
+    ExpectColon,
+    Value,
+    Closed,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum ScannerField {
+    #[default]
+    Other,
+    Id,
+}
+
+impl OversizedResponseScanner {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.invalid {
+                return;
+            }
+            self.step(b);
+        }
+    }
+
+    fn finish(self) -> Option<RequestId> {
+        if self.invalid
+            || self.phase != ScannerPhase::Closed
+            || !self.has_response_field
+            || self.has_method
+            || self.id_buf.is_empty()
+        {
+            return None;
+        }
+        serde_json::from_slice::<RequestId>(self.id_buf.trim_ascii()).ok()
+    }
+
+    fn step(&mut self, b: u8) {
+        if self.phase == ScannerPhase::BeforeRoot {
+            if self.bom_matched < UTF8_BOM.len() && b == UTF8_BOM[self.bom_matched] {
+                self.bom_matched += 1;
+                return;
+            }
+            if self.bom_matched > 0 && self.bom_matched < UTF8_BOM.len() {
+                self.invalid = true;
+                return;
+            }
+            if b.is_ascii_whitespace() {
+                return;
+            }
+            if b == b'{' {
+                self.depth = 1;
+                self.phase = ScannerPhase::ExpectKeyOrEnd;
+            } else {
+                self.invalid = true;
+            }
+            return;
+        }
+
+        if self.phase == ScannerPhase::Closed {
+            if !b.is_ascii_whitespace() {
+                self.invalid = true;
+            }
+            return;
+        }
+
+        if self.in_string {
+            if self.phase == ScannerPhase::Value
+                && self.depth == 1
+                && self.current_field == ScannerField::Id
+            {
+                self.push_id_byte(b);
+            } else if self.phase == ScannerPhase::Key && self.depth == 1 {
+                if self.escape || b == b'\\' {
+                    self.key_overflow = true;
+                } else if b != b'"' {
+                    if self.key_buf.len() < 16 {
+                        self.key_buf.push(b);
+                    } else {
+                        self.key_overflow = true;
+                    }
+                }
+            }
+
+            if self.escape {
+                self.escape = false;
+            } else if b == b'\\' {
+                self.escape = true;
+            } else if b == b'"' {
+                self.in_string = false;
+                if self.phase == ScannerPhase::Key && self.depth == 1 {
+                    self.finish_key();
+                }
+            }
+            return;
+        }
+
+        match self.phase {
+            ScannerPhase::ExpectKeyOrEnd => {
+                if b.is_ascii_whitespace() {
+                    return;
+                }
+                match b {
+                    b'"' => {
+                        self.in_string = true;
+                        self.key_buf.clear();
+                        self.key_overflow = false;
+                        self.phase = ScannerPhase::Key;
+                    }
+                    b'}' => {
+                        self.depth = 0;
+                        self.phase = ScannerPhase::Closed;
+                    }
+                    _ => self.invalid = true,
+                }
+            }
+            ScannerPhase::ExpectColon => {
+                if b.is_ascii_whitespace() {
+                    return;
+                }
+                if b == b':' {
+                    self.phase = ScannerPhase::Value;
+                } else {
+                    self.invalid = true;
+                }
+            }
+            ScannerPhase::Value => {
+                if self.depth == 1 {
+                    match b {
+                        b'"' => {
+                            self.in_string = true;
+                            if self.current_field == ScannerField::Id {
+                                self.push_id_byte(b);
+                            }
+                        }
+                        b'{' | b'[' => {
+                            if self.current_field == ScannerField::Id {
+                                self.invalid = true;
+                            } else {
+                                self.depth += 1;
+                            }
+                        }
+                        b',' => {
+                            if self.current_field == ScannerField::Id
+                                && self.id_buf.trim_ascii().is_empty()
+                            {
+                                self.invalid = true;
+                            } else {
+                                self.current_field = ScannerField::Other;
+                                self.phase = ScannerPhase::ExpectKeyOrEnd;
+                            }
+                        }
+                        b'}' => {
+                            if self.current_field == ScannerField::Id
+                                && self.id_buf.trim_ascii().is_empty()
+                            {
+                                self.invalid = true;
+                            } else {
+                                self.depth = 0;
+                                self.current_field = ScannerField::Other;
+                                self.phase = ScannerPhase::Closed;
+                            }
+                        }
+                        _ => {
+                            if self.current_field == ScannerField::Id {
+                                self.push_id_byte(b);
+                            }
+                        }
+                    }
+                } else {
+                    match b {
+                        b'"' => self.in_string = true,
+                        b'{' | b'[' => self.depth += 1,
+                        b'}' | b']' => self.depth -= 1,
+                        _ => {}
+                    }
+                }
+            }
+            ScannerPhase::BeforeRoot | ScannerPhase::Key | ScannerPhase::Closed => {}
+        }
+    }
+
+    fn finish_key(&mut self) {
+        if self.key_overflow {
+            self.current_field = ScannerField::Other;
+            self.phase = ScannerPhase::ExpectColon;
+            return;
+        }
+        match self.key_buf.as_slice() {
+            b"id" => {
+                if self.seen_id {
+                    self.invalid = true;
+                    return;
+                }
+                self.seen_id = true;
+                self.current_field = ScannerField::Id;
+            }
+            b"method" => {
+                if self.has_response_field {
+                    self.invalid = true;
+                    return;
+                }
+                self.has_method = true;
+                self.current_field = ScannerField::Other;
+            }
+            b"result" | b"error" => {
+                if self.has_method || self.has_response_field {
+                    self.invalid = true;
+                    return;
+                }
+                self.has_response_field = true;
+                self.current_field = ScannerField::Other;
+            }
+            _ => {
+                self.current_field = ScannerField::Other;
+            }
+        }
+        self.phase = ScannerPhase::ExpectColon;
+    }
+
+    fn push_id_byte(&mut self, b: u8) {
+        if self.id_buf.len() < MAX_OVERSIZED_RESPONSE_ID_BYTES {
+            self.id_buf.push(b);
+        } else {
+            self.invalid = true;
+        }
+    }
+}
+
 /// What to do once the `fill_buf` borrow has been released.
 enum Step {
     Line,
@@ -455,14 +717,10 @@ where
                     continue;
                 }
                 LineRead::Oversized(Some(OversizedMessage::Response(id))) => {
-                    let error = ErrorData::invalid_request(
-                        format!(
-                            "Incoming response exceeded the maximum line length ({} bytes)",
-                            self.max_line_length
-                        ),
-                        None,
-                    );
-                    return Some(RxJsonRpcMessage::<Role>::error(error, Some(id)));
+                    return Some(RxJsonRpcMessage::<Role>::error(
+                        ErrorData::oversized_message(self.max_line_length),
+                        Some(id),
+                    ));
                 }
                 LineRead::Oversized(None) => {
                     continue;

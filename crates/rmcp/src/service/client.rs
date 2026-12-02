@@ -1181,7 +1181,7 @@ where
                 if matches!(
                     &error,
                     ClientInitializeError::JsonRpcError(data)
-                        if !is_modern_rejection_code(data.code)
+                        if !data.is_oversized_message() && !is_modern_rejection_code(data.code)
                 ) =>
             {
                 return Ok(DiscoverOutcome::Legacy(Box::new(error)));
