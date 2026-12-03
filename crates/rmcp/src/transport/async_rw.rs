@@ -69,6 +69,10 @@ const OVERSIZED_LINE_PREFIX_LENGTH: usize = 8 * 1024;
 /// oversized line.
 const MAX_OVERSIZED_RESPONSE_ID_BYTES: usize = 256;
 
+/// Maximum bytes buffered for a top-level JSON key (including quotes and
+/// escapes) in [`OversizedResponseScanner`].
+const MAX_OVERSIZED_KEY_BYTES: usize = 64;
+
 pub struct AsyncRwTransport<Role: ServiceRole, R: AsyncRead, W: AsyncWrite> {
     read: BufReader<R>,
     line_buf: Vec<u8>,
@@ -469,14 +473,10 @@ impl OversizedResponseScanner {
             {
                 self.push_id_byte(b);
             } else if self.phase == ScannerPhase::Key && self.depth == 1 {
-                if self.escape || b == b'\\' {
+                if self.key_buf.len() < MAX_OVERSIZED_KEY_BYTES {
+                    self.key_buf.push(b);
+                } else {
                     self.key_overflow = true;
-                } else if b != b'"' {
-                    if self.key_buf.len() < 16 {
-                        self.key_buf.push(b);
-                    } else {
-                        self.key_overflow = true;
-                    }
                 }
             }
 
@@ -502,6 +502,7 @@ impl OversizedResponseScanner {
                     b'"' => {
                         self.in_string = true;
                         self.key_buf.clear();
+                        self.key_buf.push(b'"');
                         self.key_overflow = false;
                         self.phase = ScannerPhase::Key;
                     }
@@ -584,8 +585,12 @@ impl OversizedResponseScanner {
             self.phase = ScannerPhase::ExpectColon;
             return;
         }
-        match self.key_buf.as_slice() {
-            b"id" => {
+        let Ok(key) = serde_json::from_slice::<String>(&self.key_buf) else {
+            self.invalid = true;
+            return;
+        };
+        match key.as_str() {
+            "id" => {
                 if self.seen_id {
                     self.invalid = true;
                     return;
@@ -593,7 +598,7 @@ impl OversizedResponseScanner {
                 self.seen_id = true;
                 self.current_field = ScannerField::Id;
             }
-            b"method" => {
+            "method" => {
                 if self.has_response_field {
                     self.invalid = true;
                     return;
@@ -601,7 +606,7 @@ impl OversizedResponseScanner {
                 self.has_method = true;
                 self.current_field = ScannerField::Other;
             }
-            b"result" | b"error" => {
+            "result" | "error" => {
                 if self.has_method || self.has_response_field {
                     self.invalid = true;
                     return;

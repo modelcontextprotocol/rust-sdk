@@ -670,6 +670,8 @@ impl ErrorData {
     const TRANSPORT_CLOSED_MARKER: &str = "io.modelcontextprotocol/transportClosed";
     #[cfg(any(feature = "client", feature = "server"))]
     const OVERSIZED_MESSAGE_MARKER: &str = "io.modelcontextprotocol/oversizedMessage";
+    #[cfg(any(feature = "client", feature = "server"))]
+    const OVERSIZED_MESSAGE_LIMIT_KEY: &str = "maxLineLength";
 
     pub fn new(
         code: ErrorCode,
@@ -772,19 +774,31 @@ impl ErrorData {
             Self::OVERSIZED_MESSAGE_MARKER.to_owned(),
             Value::from(Self::oversized_message_token()),
         );
-        Self::invalid_request(
-            format!("Incoming response exceeded the maximum line length ({max_line_length} bytes)"),
+        data.insert(
+            Self::OVERSIZED_MESSAGE_LIMIT_KEY.to_owned(),
+            Value::from(max_line_length as u64),
+        );
+        Self::internal_error(
+            format!(
+                "Incoming response exceeded the maximum line length ({max_line_length} bytes); \
+                 raise it with AsyncRwTransport::with_max_line_length"
+            ),
             Some(Value::Object(data)),
         )
     }
 
     #[cfg(any(feature = "client", feature = "server"))]
-    pub(crate) fn is_oversized_message(&self) -> bool {
-        self.data
-            .as_ref()
-            .and_then(|data| data.get(Self::OVERSIZED_MESSAGE_MARKER))
+    pub(crate) fn oversized_message_limit(&self) -> Option<usize> {
+        let data = self.data.as_ref()?;
+        let token = data
+            .get(Self::OVERSIZED_MESSAGE_MARKER)
+            .and_then(Value::as_u64)?;
+        if token != Self::oversized_message_token() {
+            return None;
+        }
+        data.get(Self::OVERSIZED_MESSAGE_LIMIT_KEY)
             .and_then(Value::as_u64)
-            == Some(Self::oversized_message_token())
+            .and_then(|limit| usize::try_from(limit).ok())
     }
 
     #[cfg(any(feature = "client", feature = "server"))]

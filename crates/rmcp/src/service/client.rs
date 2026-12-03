@@ -123,6 +123,12 @@ pub enum ClientInitializeError {
         discover: Box<ClientInitializeError>,
         fallback: Box<ClientInitializeError>,
     },
+
+    #[error(
+        "Incoming response exceeded the maximum line length ({max_line_length} bytes); \
+         raise it with AsyncRwTransport::with_max_line_length"
+    )]
+    ResponseTooLarge { max_line_length: usize },
 }
 
 impl ClientInitializeError {
@@ -249,12 +255,22 @@ where
                 }
                 return Err(match &error.id {
                     Some(id) if expected_id.matches_response_id(id) => {
-                        ClientInitializeError::JsonRpcError(error.error)
+                        if let Some(max_line_length) = error.error.oversized_message_limit() {
+                            ClientInitializeError::ResponseTooLarge { max_line_length }
+                        } else {
+                            ClientInitializeError::JsonRpcError(error.error)
+                        }
                     }
                     // Spec: error id is optional; a server that cannot read
                     // the request id omits it. The error is still a response
                     // to our request, so it remains available to the caller.
-                    None => ClientInitializeError::JsonRpcError(error.error),
+                    None => {
+                        if let Some(max_line_length) = error.error.oversized_message_limit() {
+                            ClientInitializeError::ResponseTooLarge { max_line_length }
+                        } else {
+                            ClientInitializeError::JsonRpcError(error.error)
+                        }
+                    }
                     Some(id) => ClientInitializeError::UncorrelatedErrorResponse {
                         expected: expected_id.clone(),
                         received: id.clone(),
@@ -1181,7 +1197,7 @@ where
                 if matches!(
                     &error,
                     ClientInitializeError::JsonRpcError(data)
-                        if !data.is_oversized_message() && !is_modern_rejection_code(data.code)
+                        if !is_modern_rejection_code(data.code)
                 ) =>
             {
                 return Ok(DiscoverOutcome::Legacy(Box::new(error)));
@@ -1225,7 +1241,8 @@ fn is_stale_fallback_eligible(error: &ServiceError) -> bool {
         | ServiceError::Cancelled { .. }
         | ServiceError::SubscriptionLagged { .. }
         | ServiceError::InputRequiredRoundsExceeded { .. }
-        | ServiceError::ListPaginationExceeded { .. } => false,
+        | ServiceError::ListPaginationExceeded { .. }
+        | ServiceError::ResponseTooLarge { .. } => false,
     }
 }
 

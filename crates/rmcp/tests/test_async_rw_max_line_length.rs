@@ -331,7 +331,7 @@ async fn oversized_response_surfaces_local_error_without_writing_to_peer() {
         .expect("oversized result response should surface a local error");
     let first_json = serde_json::to_value(&first).unwrap();
     assert_eq!(first_json["id"], serde_json::json!(88));
-    assert_eq!(first_json["error"]["code"], serde_json::json!(-32600));
+    assert_eq!(first_json["error"]["code"], serde_json::json!(-32603));
     assert!(
         first_json["error"]["message"]
             .as_str()
@@ -345,7 +345,7 @@ async fn oversized_response_surfaces_local_error_without_writing_to_peer() {
         .expect("oversized error response should surface a local error");
     let second_json = serde_json::to_value(&second).unwrap();
     assert_eq!(second_json["id"], serde_json::json!("err-89"));
-    assert_eq!(second_json["error"]["code"], serde_json::json!(-32600));
+    assert_eq!(second_json["error"]["code"], serde_json::json!(-32603));
 
     let next = transport
         .receive()
@@ -433,14 +433,10 @@ async fn oversized_response_fails_pending_client_call_promptly_and_recovers() {
             .expect_err("oversized response must fail the tool call");
 
             match err {
-                ServiceError::McpError(data) => {
-                    assert!(
-                        data.message.contains(&MAX.to_string()),
-                        "unexpected error message: {}",
-                        data.message
-                    );
+                ServiceError::ResponseTooLarge { max_line_length } => {
+                    assert_eq!(max_line_length, MAX);
                 }
-                other => panic!("expected ServiceError::McpError, got {other:?}"),
+                other => panic!("expected ServiceError::ResponseTooLarge, got {other:?}"),
             }
 
             let ok = tokio::time::timeout(
@@ -464,11 +460,15 @@ async fn oversized_response_with_late_id_after_payload_surfaces_local_error() {
         r#"{{"jsonrpc":"2.0","result":{{"pad":"{}"}},"id":123}}"#,
         "x".repeat(MAX * 2)
     );
+    let escaped_key_response = format!(
+        r#"{{"jsonrpc":"2.0","result":{{"pad":"{}"}},"\u0069d":124}}"#,
+        "x".repeat(MAX * 2)
+    );
 
     let (peer, mut transport) = transport_with_replies(MAX);
     let (mut peer_read, mut peer_write) = tokio::io::split(peer);
 
-    for line in [&response, &small_request(999)] {
+    for line in [&response, &escaped_key_response, &small_request(999)] {
         peer_write.write_all(line.as_bytes()).await.unwrap();
         peer_write.write_all(b"\n").await.unwrap();
     }
@@ -480,13 +480,21 @@ async fn oversized_response_with_late_id_after_payload_surfaces_local_error() {
         .expect("oversized response with late id should surface a local error");
     let first_json = serde_json::to_value(&first).unwrap();
     assert_eq!(first_json["id"], serde_json::json!(123));
-    assert_eq!(first_json["error"]["code"], serde_json::json!(-32600));
+    assert_eq!(first_json["error"]["code"], serde_json::json!(-32603));
     assert!(
         first_json["error"]["message"]
             .as_str()
             .unwrap()
             .contains(&MAX.to_string())
     );
+
+    let second = transport
+        .receive()
+        .await
+        .expect("oversized response with escaped late id should surface a local error");
+    let second_json = serde_json::to_value(&second).unwrap();
+    assert_eq!(second_json["id"], serde_json::json!(124));
+    assert_eq!(second_json["error"]["code"], serde_json::json!(-32603));
 
     let next = transport
         .receive()
@@ -575,14 +583,12 @@ async fn oversized_discover_response_surfaces_size_limit_without_legacy_fallback
             .expect_err("oversized server/discover response must fail startup");
 
             match err {
-                ClientInitializeError::JsonRpcError(data) => {
-                    assert!(
-                        data.message.contains(&MAX.to_string()),
-                        "expected size-limit message, got: {}",
-                        data.message
-                    );
+                ClientInitializeError::ResponseTooLarge { max_line_length } => {
+                    assert_eq!(max_line_length, MAX);
                 }
-                other => panic!("expected ClientInitializeError::JsonRpcError, got {other:?}"),
+                other => {
+                    panic!("expected ClientInitializeError::ResponseTooLarge, got {other:?}")
+                }
             }
 
             server.await.unwrap();
