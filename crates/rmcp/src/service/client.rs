@@ -345,6 +345,10 @@ impl ServiceRole for RoleClient {
     type InitializeError = ClientInitializeError;
     const IS_CLIENT: bool = true;
 
+    fn peer_request_method(peer_request: &Self::PeerReq) -> Option<&str> {
+        Some(peer_request.method())
+    }
+
     fn configure_direct_peer(peer: &Peer<Self>, info: &Self::Info) {
         let Some(server_info) = peer.peer_info() else {
             return;
