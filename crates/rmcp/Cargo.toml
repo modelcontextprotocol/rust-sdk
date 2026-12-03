@@ -205,8 +205,15 @@ transport-streamable-http-server = [
 ]
 transport-streamable-http-server-session = [
   "transport-async-rw",
+  "transport-worker",
+  "uuid",
   "dep:async-trait",
   "dep:tokio-stream",
+  "dep:bytes",
+  "dep:http",
+  "dep:http-body",
+  "dep:http-body-util",
+  "dep:sse-stream",
 ]
 # transport-ws = ["transport-io", "dep:tokio-tungstenite"]
 tower = ["dep:tower-service"]

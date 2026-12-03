@@ -80,6 +80,12 @@ jobs:
         run: |
           cargo hack clippy --package rmcp --lib --each-feature --exclude-features local -- -D warnings
 
+      # --each-feature drops the default features and skips the role-gated
+      # `transport` module; check the session feature with the server role.
+      - name: Run clippy (session feature with server)
+        run: |
+          cargo clippy --package rmcp --lib --no-default-features --features server,transport-streamable-http-server-session -- -D warnings
+
       # armv5te has no 64-bit atomics. Features that compile OpenSSL or aws-lc
       # need a C cross toolchain, so they are skipped.
       - name: Check target without 64-bit atomics
