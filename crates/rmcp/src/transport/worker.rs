@@ -338,6 +338,19 @@ impl<W: Worker> WorkerContext<W> {
             .await
             .ok_or(WorkerQuitReason::HandlerTerminated)
     }
+
+    #[cfg(all(test, feature = "transport-streamable-http-client"))]
+    pub(super) fn for_test(
+        to_handler_tx: tokio::sync::mpsc::Sender<RxJsonRpcMessage<W::Role>>,
+    ) -> Self {
+        Self {
+            to_handler_tx,
+            from_handler_rx: tokio::sync::mpsc::channel(1).1,
+            control_from_handler_rx: tokio::sync::mpsc::channel(1).1,
+            cancellation_token: CancellationToken::new(),
+            control_generation: Default::default(),
+        }
+    }
 }
 
 impl<W: Worker> Transport<W::Role> for WorkerTransport<W> {
