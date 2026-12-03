@@ -5035,6 +5035,18 @@ ts_union!(
     | CustomNotification;
 );
 
+impl ClientNotification {
+    pub fn method(&self) -> &str {
+        match &self {
+            ClientNotification::CancelledNotification(n) => n.method.as_str(),
+            ClientNotification::ProgressNotification(n) => n.method.as_str(),
+            ClientNotification::InitializedNotification(n) => n.method.as_str(),
+            ClientNotification::RootsListChangedNotification(n) => n.method.as_str(),
+            ClientNotification::CustomNotification(n) => n.method.as_str(),
+        }
+    }
+}
+
 ts_union!(
     export type ClientResult =
     box CreateMessageResult
@@ -5086,6 +5098,23 @@ ts_union!(
     | TaskStatusNotification
     | CustomNotification;
 );
+
+impl ServerNotification {
+    pub fn method(&self) -> &str {
+        match &self {
+            ServerNotification::CancelledNotification(n) => n.method.as_str(),
+            ServerNotification::ProgressNotification(n) => n.method.as_str(),
+            ServerNotification::LoggingMessageNotification(n) => n.method.as_str(),
+            ServerNotification::ResourceUpdatedNotification(n) => n.method.as_str(),
+            ServerNotification::ResourceListChangedNotification(n) => n.method.as_str(),
+            ServerNotification::ToolListChangedNotification(n) => n.method.as_str(),
+            ServerNotification::PromptListChangedNotification(n) => n.method.as_str(),
+            ServerNotification::SubscriptionsAcknowledgedNotification(n) => n.method.as_str(),
+            ServerNotification::TaskStatusNotification(n) => n.method.as_str(),
+            ServerNotification::CustomNotification(n) => n.method.as_str(),
+        }
+    }
+}
 
 ts_union!(
     export type ServerResult =

@@ -178,6 +178,10 @@ pub trait ServiceRole: std::fmt::Debug + Send + Sync + 'static + Copy + Clone {
         None
     }
     #[doc(hidden)]
+    fn peer_notification_method(_peer_notification: &Self::PeerNot) -> Option<&str> {
+        None
+    }
+    #[doc(hidden)]
     fn configure_direct_peer(_peer: &Peer<Self>, _info: &Self::Info) {}
     #[doc(hidden)]
     fn peer_cancelled_params(_notification: &Self::PeerNot) -> Option<&CancelledNotificationParam> {
@@ -2023,7 +2027,8 @@ where
                     notification,
                     ..
                 })) => {
-                    tracing::info!(?notification, "received notification");
+                    tracing::debug!(method = R::peer_notification_method(&notification), "received notification");
+                    tracing::trace!(?notification, "received notification payload");
                     R::invalidate_response_cache(&peer, &notification).await;
                     let subscription_id =
                         if let Some(cancelled) = R::peer_cancelled_params(&notification) {

@@ -4,13 +4,17 @@ use std::sync::{Arc, Mutex};
 
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
-    model::{CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock},
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, LoggingLevel,
+        LoggingMessageNotificationParam,
+    },
     service::RequestContext,
 };
 use tracing_subscriber::layer::SubscriberExt;
 
 const ARGUMENT: &str = "argument-41001";
 const RESULT: &str = "result-42002";
+const LOG_DATA: &str = "log-data-43003";
 
 struct Server;
 
@@ -18,8 +22,16 @@ impl ServerHandler for Server {
     async fn call_tool(
         &self,
         _request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        context
+            .peer
+            .notify_logging_message(LoggingMessageNotificationParam::new(
+                LoggingLevel::Info,
+                LOG_DATA.into(),
+            ))
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         Ok(CallToolResult::success(vec![ContentBlock::text(RESULT)]).into())
     }
 }
@@ -52,7 +64,7 @@ impl tracing::field::Visit for FieldVisitor {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn tool_call_payloads_are_logged_only_at_trace() -> anyhow::Result<()> {
+async fn payloads_are_logged_only_at_trace() -> anyhow::Result<()> {
     let events = Arc::new(Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::registry().with(CapturingLayer {
         events: events.clone(),
@@ -82,8 +94,10 @@ async fn tool_call_payloads_are_logged_only_at_trace() -> anyhow::Result<()> {
 
     for (level, fields) in &above_trace {
         assert!(
-            !fields.contains(ARGUMENT) && !fields.contains(RESULT),
-            "{level} event logs a tool call payload: {fields}"
+            [ARGUMENT, RESULT, LOG_DATA]
+                .iter()
+                .all(|payload| !fields.contains(payload)),
+            "{level} event logs a payload: {fields}"
         );
     }
     assert!(
@@ -94,7 +108,16 @@ async fn tool_call_payloads_are_logged_only_at_trace() -> anyhow::Result<()> {
                 && fields.contains("tools/call")),
         "debug should still log the request method"
     );
+    assert!(
+        above_trace
+            .iter()
+            .any(|(level, fields)| *level == tracing::Level::DEBUG
+                && fields.contains("received notification")
+                && fields.contains("notifications/message")),
+        "debug should still log the notification method"
+    );
     assert!(trace.iter().any(|(_, fields)| fields.contains(ARGUMENT)));
     assert!(trace.iter().any(|(_, fields)| fields.contains(RESULT)));
+    assert!(trace.iter().any(|(_, fields)| fields.contains(LOG_DATA)));
     Ok(())
 }
