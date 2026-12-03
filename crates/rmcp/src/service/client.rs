@@ -3022,6 +3022,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cache_hit_and_miss_can_share_a_read_lock() {
+        use std::{pin::pin, task::Poll};
+
+        let peer = disconnected_peer();
+        peer.set_response_cache_config(
+            ClientCacheConfig::default().with_serve_stale_on_error(false),
+        )
+        .await;
+        let key = list_response_cache_key(TOOL_LIST_CACHE_PREFIX, &None);
+        let result = tools_result(Some(60_000), Some(CacheScope::Public));
+        peer.cache_response(
+            key.clone(),
+            ServerResult::ListToolsResult(result.clone()),
+            result.ttl_ms,
+            result.cache_scope,
+        )
+        .await;
+
+        let _read_guard = peer.response_cache.read().await;
+        assert!(matches!(
+            futures::poll!(pin!(peer.cached_response(&key))),
+            Poll::Ready(Some(ServerResult::ListToolsResult(_)))
+        ));
+        assert!(matches!(
+            futures::poll!(pin!(peer.cached_response("missing"))),
+            Poll::Ready(None)
+        ));
+    }
+
+    #[tokio::test]
     async fn cached_page_reports_the_time_left_until_expiry() {
         let peer = disconnected_peer();
         let key = list_response_cache_key(TOOL_LIST_CACHE_PREFIX, &None);
