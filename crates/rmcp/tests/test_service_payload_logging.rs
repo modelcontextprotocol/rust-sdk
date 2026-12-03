@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, LoggingLevel,
-        LoggingMessageNotificationParam,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, CustomNotification,
+        ServerNotification,
     },
     service::RequestContext,
 };
@@ -14,7 +14,8 @@ use tracing_subscriber::layer::SubscriberExt;
 
 const ARGUMENT: &str = "argument-41001";
 const RESULT: &str = "result-42002";
-const LOG_DATA: &str = "log-data-43003";
+const NOTIFICATION_METHOD: &str = "notifications/example";
+const NOTIFICATION_PARAMS: &str = "params-43003";
 
 struct Server;
 
@@ -26,9 +27,8 @@ impl ServerHandler for Server {
     ) -> Result<CallToolResponse, ErrorData> {
         context
             .peer
-            .notify_logging_message(LoggingMessageNotificationParam::new(
-                LoggingLevel::Info,
-                LOG_DATA.into(),
+            .send_notification(ServerNotification::CustomNotification(
+                CustomNotification::new(NOTIFICATION_METHOD, Some(NOTIFICATION_PARAMS.into())),
             ))
             .await
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
@@ -94,7 +94,7 @@ async fn payloads_are_logged_only_at_trace() -> anyhow::Result<()> {
 
     for (level, fields) in &above_trace {
         assert!(
-            [ARGUMENT, RESULT, LOG_DATA]
+            [ARGUMENT, RESULT, NOTIFICATION_PARAMS]
                 .iter()
                 .all(|payload| !fields.contains(payload)),
             "{level} event logs a payload: {fields}"
@@ -113,11 +113,15 @@ async fn payloads_are_logged_only_at_trace() -> anyhow::Result<()> {
             .iter()
             .any(|(level, fields)| *level == tracing::Level::DEBUG
                 && fields.contains("received notification")
-                && fields.contains("notifications/message")),
+                && fields.contains(NOTIFICATION_METHOD)),
         "debug should still log the notification method"
     );
     assert!(trace.iter().any(|(_, fields)| fields.contains(ARGUMENT)));
     assert!(trace.iter().any(|(_, fields)| fields.contains(RESULT)));
-    assert!(trace.iter().any(|(_, fields)| fields.contains(LOG_DATA)));
+    assert!(
+        trace
+            .iter()
+            .any(|(_, fields)| fields.contains(NOTIFICATION_PARAMS))
+    );
     Ok(())
 }
