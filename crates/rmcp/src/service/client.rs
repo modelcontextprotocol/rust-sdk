@@ -282,7 +282,11 @@ where
                 let ServerNotification::LoggingMessageNotification(logging) =
                     &mut notification.notification
                 else {
-                    tracing::warn!(?notification, "Received unexpected message");
+                    tracing::warn!(
+                        method = notification.notification.method(),
+                        "Received unexpected message"
+                    );
+                    tracing::trace!(?notification, "unexpected message payload");
                     continue;
                 };
 
@@ -327,7 +331,10 @@ where
                 }
             }
             // Server SHOULD NOT send any other messages before handshake. We ignore them anyway
-            _ => tracing::warn!(?message, "Received unexpected message"),
+            _ => {
+                tracing::warn!("Received unexpected message");
+                tracing::trace!(?message, "unexpected message payload");
+            }
         }
     }
 }
@@ -360,6 +367,14 @@ impl ServiceRole for RoleClient {
     type PeerInfo = ServerPeerInfo;
     type InitializeError = ClientInitializeError;
     const IS_CLIENT: bool = true;
+
+    fn peer_request_method(peer_request: &Self::PeerReq) -> Option<&str> {
+        Some(peer_request.method())
+    }
+
+    fn peer_notification_method(peer_notification: &Self::PeerNot) -> Option<&str> {
+        Some(peer_notification.method())
+    }
 
     fn configure_direct_peer(peer: &Peer<Self>, info: &Self::Info) {
         let Some(server_info) = peer.peer_info() else {

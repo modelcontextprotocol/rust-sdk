@@ -277,6 +277,11 @@ required-features = ["client", "local"]
 path = "tests/test_local_client_handler.rs"
 
 [[test]]
+name = "test_service_payload_logging"
+required-features = ["server", "client"]
+path = "tests/test_service_payload_logging.rs"
+
+[[test]]
 name = "test_notification"
 required-features = ["server", "client"]
 path = "tests/test_notification.rs"

@@ -180,6 +180,14 @@ pub trait ServiceRole: std::fmt::Debug + Send + Sync + 'static + Copy + Clone {
     type Info: TransferObject;
     type PeerInfo: TransferObject;
     #[doc(hidden)]
+    fn peer_request_method(_peer_request: &Self::PeerReq) -> Option<&str> {
+        None
+    }
+    #[doc(hidden)]
+    fn peer_notification_method(_peer_notification: &Self::PeerNot) -> Option<&str> {
+        None
+    }
+    #[doc(hidden)]
     fn configure_direct_peer(_peer: &Peer<Self>, _info: &Self::Info) {}
     #[doc(hidden)]
     fn peer_cancelled_params(_notification: &Self::PeerNot) -> Option<&CancelledNotificationParam> {
@@ -1949,7 +1957,8 @@ where
                     mut request,
                     ..
                 })) => {
-                    tracing::debug!(%id, ?request, "received request");
+                    tracing::debug!(%id, method = R::peer_request_method(&request), "received request");
+                    tracing::trace!(%id, ?request, "received request payload");
                     if let Err(error) = R::enforce_peer_request_association(
                         &request,
                         peer.peer_info().as_deref(),
@@ -2007,7 +2016,8 @@ where
                                 .await;
                             let response = match result {
                                 Ok(result) => {
-                                    tracing::debug!(%id, ?result, "response message");
+                                    tracing::debug!(%id, "response message");
+                                    tracing::trace!(%id, ?result, "response message payload");
                                     JsonRpcMessage::response(result, id)
                                 }
                                 Err(error) => {
@@ -2023,7 +2033,8 @@ where
                     notification,
                     ..
                 })) => {
-                    tracing::info!(?notification, "received notification");
+                    tracing::debug!(method = R::peer_notification_method(&notification), "received notification");
+                    tracing::trace!(?notification, "received notification payload");
                     R::invalidate_response_cache(&peer, &notification).await;
                     let subscription_id =
                         if let Some(cancelled) = R::peer_cancelled_params(&notification) {
