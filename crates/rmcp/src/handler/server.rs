@@ -214,10 +214,15 @@ impl<H: ServerHandler> Service<RoleServer> for H {
                 .complete(request.params, context)
                 .await
                 .map(ServerResult::CompleteResult),
-            ClientRequest::SetLevelRequest(request) => self
-                .set_level(request.params, context)
-                .await
-                .map(ServerResult::empty),
+            ClientRequest::SetLevelRequest(request) => {
+                if !legacy_request {
+                    Err(McpError::method_not_found::<SetLevelRequestMethod>())
+                } else {
+                    self.set_level(request.params, context)
+                        .await
+                        .map(ServerResult::empty)
+                }
+            }
             ClientRequest::GetPromptRequest(request) => self
                 .get_prompt(request.params, context)
                 .await

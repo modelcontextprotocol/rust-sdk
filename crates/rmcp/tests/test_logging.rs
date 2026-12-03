@@ -8,7 +8,12 @@ use std::sync::{Arc, Mutex};
 use common::handlers::{TestClientHandler, TestServer};
 use rmcp::{
     ServiceExt,
-    model::{LoggingLevel, LoggingMessageNotificationParam, SetLevelRequestParams},
+    model::{
+        ClientCapabilities, ClientJsonRpcMessage, ClientRequest, ErrorCode, Implementation,
+        LoggingLevel, LoggingMessageNotificationParam, ProtocolVersion, RequestId,
+        RequestMetaObject, ServerJsonRpcMessage, SetLevelRequest, SetLevelRequestParams,
+    },
+    transport::{IntoTransport, Transport},
 };
 use serde_json::json;
 use tokio::sync::Notify;
@@ -344,5 +349,33 @@ async fn test_logging_optional_fields() -> anyhow::Result<()> {
     // Wait for server to complete
     server_handle.await??;
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_set_level_is_not_found_without_legacy_lifecycle() -> anyhow::Result<()> {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server_task = tokio::spawn(async move { TestServer::new().serve(server_transport).await });
+    let mut client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+
+    let mut meta = RequestMetaObject::new();
+    meta.set_protocol_version(ProtocolVersion::V_2026_07_28);
+    meta.set_client_info(Implementation::new("stateless-client", "1.0.0"));
+    meta.set_client_capabilities(ClientCapabilities::default());
+    let mut request = SetLevelRequest::new(SetLevelRequestParams::new(LoggingLevel::Info));
+    request.extensions.insert(meta);
+    client
+        .send(ClientJsonRpcMessage::request(
+            ClientRequest::SetLevelRequest(request),
+            RequestId::Number(1),
+        ))
+        .await?;
+
+    let Some(ServerJsonRpcMessage::Error(error)) = client.receive().await else {
+        panic!("expected method not found");
+    };
+    assert_eq!(error.error.code, ErrorCode::METHOD_NOT_FOUND);
+
+    server_task.await??.cancel().await?;
     Ok(())
 }
