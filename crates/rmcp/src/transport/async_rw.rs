@@ -251,8 +251,13 @@ where
     fn finish_oversized_line(&mut self) -> Option<OversizedMessage> {
         let message = oversized_message_from_prefix(&self.oversized_line_prefix);
         self.oversized_line_prefix.clear();
-        let late_response_id = std::mem::take(&mut self.oversized_response_scanner).finish();
-        message.or_else(|| late_response_id.map(OversizedMessage::Response))
+        let scanner = std::mem::take(&mut self.oversized_response_scanner);
+        match message {
+            Some(OversizedMessage::Request(id)) => Some(OversizedMessage::Request(id)),
+            Some(OversizedMessage::Response(_)) | None => {
+                scanner.finish().map(OversizedMessage::Response)
+            }
+        }
     }
 }
 

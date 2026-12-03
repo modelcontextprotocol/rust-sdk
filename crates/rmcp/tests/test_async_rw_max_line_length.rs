@@ -464,11 +464,20 @@ async fn oversized_response_with_late_id_after_payload_surfaces_local_error() {
         r#"{{"jsonrpc":"2.0","result":{{"pad":"{}"}},"\u0069d":124}}"#,
         "x".repeat(MAX * 2)
     );
+    let duplicate_id_in_tail = format!(
+        r#"{{"jsonrpc":"2.0","id":125,"result":{{"pad":"{}"}},"id":126}}"#,
+        "x".repeat(MAX * 2)
+    );
 
     let (peer, mut transport) = transport_with_replies(MAX);
     let (mut peer_read, mut peer_write) = tokio::io::split(peer);
 
-    for line in [&response, &escaped_key_response, &small_request(999)] {
+    for line in [
+        &response,
+        &escaped_key_response,
+        &duplicate_id_in_tail,
+        &small_request(999),
+    ] {
         peer_write.write_all(line.as_bytes()).await.unwrap();
         peer_write.write_all(b"\n").await.unwrap();
     }
