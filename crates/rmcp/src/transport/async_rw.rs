@@ -70,6 +70,14 @@ pub const DEFAULT_MAX_LINE_LENGTH: usize = 16 * 1024 * 1024;
 /// undermining the line-length bound.
 const OVERSIZED_LINE_PREFIX_LENGTH: usize = 8 * 1024;
 
+/// Maximum bytes buffered for a late top-level response `id` while draining an
+/// oversized line.
+const MAX_OVERSIZED_RESPONSE_ID_BYTES: usize = 256;
+
+/// Maximum bytes buffered for a top-level JSON key (including quotes and
+/// escapes) in [`OversizedResponseScanner`].
+const MAX_OVERSIZED_KEY_BYTES: usize = 64;
+
 pub struct AsyncRwTransport<Role: ServiceRole, R: AsyncRead, W: AsyncWrite> {
     read: BufReader<R>,
     line_buf: Vec<u8>,
@@ -82,6 +90,9 @@ pub struct AsyncRwTransport<Role: ServiceRole, R: AsyncRead, W: AsyncWrite> {
     /// also lives across cancelled `receive` calls so a correlatable request
     /// can still receive an Invalid Request response after the line is drained.
     oversized_line_prefix: Vec<u8>,
+    /// O(1)-memory scanner that tracks a top-level response `id` across the
+    /// discarded tail when `result`/`error` precedes `id`.
+    oversized_response_scanner: OversizedResponseScanner,
     write: Arc<Mutex<Option<TransportWriter<Role, W>>>>,
     pending_error_response: Option<PendingErrorResponse>,
     _role: PhantomData<fn() -> Role>,
@@ -97,10 +108,20 @@ enum LineRead {
     /// A whole `\n`-terminated line is in `line_buf`.
     Line,
     /// The line exceeded `max_line_length`; it has been dropped.
-    Oversized(Option<RequestId>),
+    Oversized(Option<OversizedMessage>),
     /// The peer closed the stream.
     Eof,
     Io(std::io::Error),
+}
+
+/// Correlatable identity recovered from the retained prefix of an oversized line.
+#[derive(Debug, PartialEq, Eq)]
+enum OversizedMessage {
+    /// A request with a complete `id` and `method`; reply with `-32600 Invalid request`.
+    Request(RequestId),
+    /// A response (`result` or `error`) with a complete `id`; surface an error to
+    /// the local caller waiting on that `id` without writing back to the peer.
+    Response(RequestId),
 }
 
 impl<Role: ServiceRole, R, W> AsyncRwTransport<Role, R, W>
@@ -120,6 +141,7 @@ where
             max_line_length: DEFAULT_MAX_LINE_LENGTH,
             discarding: false,
             oversized_line_prefix: Vec::new(),
+            oversized_response_scanner: OversizedResponseScanner::default(),
             write,
             pending_error_response: None,
             _role: PhantomData,
@@ -169,6 +191,7 @@ where
 
                 if self.discarding {
                     // Still dropping the tail of a line already rejected.
+                    self.oversized_response_scanner.feed(&available[..take]);
                     (
                         take,
                         newline.map(|_| Step::EndDiscard).unwrap_or(Step::More),
@@ -186,6 +209,9 @@ where
                     let remaining = prefix_length - self.oversized_line_prefix.len();
                     self.oversized_line_prefix
                         .extend_from_slice(&available[..take.min(remaining)]);
+                    self.oversized_response_scanner = OversizedResponseScanner::default();
+                    self.oversized_response_scanner.feed(&self.line_buf);
+                    self.oversized_response_scanner.feed(&available[..take]);
                     self.line_buf.clear();
                     (
                         take,
@@ -227,26 +253,33 @@ where
         }
     }
 
-    fn finish_oversized_line(&mut self) -> Option<RequestId> {
-        let request_id = request_id_from_oversized_prefix(&self.oversized_line_prefix);
+    fn finish_oversized_line(&mut self) -> Option<OversizedMessage> {
+        let message = oversized_message_from_prefix(&self.oversized_line_prefix);
         self.oversized_line_prefix.clear();
-        request_id
+        let scanner = std::mem::take(&mut self.oversized_response_scanner);
+        match message {
+            Some(OversizedMessage::Request(id)) => Some(OversizedMessage::Request(id)),
+            Some(OversizedMessage::Response(_)) | None => {
+                scanner.finish().map(OversizedMessage::Response)
+            }
+        }
     }
 }
 
-/// Recover a correlatable request id from a truncated top-level JSON object.
+/// Recover a correlatable request or response id from a truncated top-level JSON object.
 ///
 /// Check all retained bytes before using an ID. An expected cutoff can follow
-/// complete, delimited `id` and string `method` fields. Definite syntax errors,
-/// duplicate request fields, and visible response fields keep the line unanswered.
-fn request_id_from_oversized_prefix(prefix: &[u8]) -> Option<RequestId> {
+/// complete, delimited `id` and `method` (for requests) or `result`/`error`
+/// (for responses) fields. Definite syntax errors, duplicate fields, and
+/// messages mixing request and response fields keep the line unanswered.
+fn oversized_message_from_prefix(prefix: &[u8]) -> Option<OversizedMessage> {
     let prefix = prefix.strip_prefix(UTF8_BOM.as_slice()).unwrap_or(prefix);
     // An incomplete final code point is consistent with a truncated prefix.
     if std::str::from_utf8(prefix).is_err_and(|error| error.error_len().is_some()) {
         return None;
     }
 
-    let mut fields = RequestPrefixFields::default();
+    let mut fields = OversizedPrefixFields::default();
     let mut deserializer = serde_json::Deserializer::from_slice(prefix);
     match deserializer
         .deserialize_map(&mut fields)
@@ -264,48 +297,74 @@ fn request_id_from_oversized_prefix(prefix: &[u8]) -> Option<RequestId> {
         Err(_) => return None,
     }
 
-    if fields.has_method { fields.id } else { None }
+    let id = fields.id?;
+    if fields.has_method && !fields.has_response_field {
+        Some(OversizedMessage::Request(id))
+    } else if fields.has_response_field && !fields.has_method {
+        Some(OversizedMessage::Response(id))
+    } else {
+        None
+    }
 }
 
 #[derive(Default)]
-struct RequestPrefixFields {
+struct OversizedPrefixFields {
     id: Option<RequestId>,
     has_method: bool,
-    pending: Option<RequestPrefixField>,
+    has_response_field: bool,
+    pending: Option<OversizedPrefixField>,
 }
 
-enum RequestPrefixField {
+enum OversizedPrefixField {
     Id(RequestId),
     Method,
 }
 
-impl RequestPrefixFields {
+impl OversizedPrefixFields {
     fn confirm_pending_field(&mut self) {
         match self.pending.take() {
-            Some(RequestPrefixField::Id(id)) => self.id = Some(id),
-            Some(RequestPrefixField::Method) => self.has_method = true,
+            Some(OversizedPrefixField::Id(id)) => self.id = Some(id),
+            Some(OversizedPrefixField::Method) => self.has_method = true,
             None => {}
         }
     }
 }
 
-impl<'de> Visitor<'de> for &mut RequestPrefixFields {
+impl<'de> Visitor<'de> for &mut OversizedPrefixFields {
     type Value = ();
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("a JSON-RPC request object")
+        formatter.write_str("a JSON-RPC message object")
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         while let Some(key) = map.next_key_seed(ConfirmFieldBeforeKey(self))? {
             match key.as_str() {
-                "result" | "error" => return Err(A::Error::custom("JSON-RPC response field")),
+                "result" | "error" => {
+                    if self.has_method {
+                        return Err(A::Error::custom(
+                            "JSON-RPC message cannot have both method and response fields",
+                        ));
+                    }
+                    if self.has_response_field {
+                        return Err(A::Error::custom(
+                            "JSON-RPC response cannot have multiple result/error fields",
+                        ));
+                    }
+                    self.has_response_field = true;
+                    let _: serde_json::Value = map.next_value()?;
+                }
                 "id" if self.id.is_some() => return Err(A::Error::duplicate_field("id")),
                 "method" if self.has_method => return Err(A::Error::duplicate_field("method")),
-                "id" => self.pending = Some(RequestPrefixField::Id(map.next_value()?)),
+                "method" if self.has_response_field => {
+                    return Err(A::Error::custom(
+                        "JSON-RPC message cannot have both method and response fields",
+                    ));
+                }
+                "id" => self.pending = Some(OversizedPrefixField::Id(map.next_value()?)),
                 "method" => {
                     let _: String = map.next_value()?;
-                    self.pending = Some(RequestPrefixField::Method);
+                    self.pending = Some(OversizedPrefixField::Method);
                 }
                 _ => {
                     // Validate string encoding and escapes even inside fields we do not use.
@@ -318,7 +377,7 @@ impl<'de> Visitor<'de> for &mut RequestPrefixFields {
     }
 }
 
-struct ConfirmFieldBeforeKey<'a>(&'a mut RequestPrefixFields);
+struct ConfirmFieldBeforeKey<'a>(&'a mut OversizedPrefixFields);
 
 impl<'de> DeserializeSeed<'de> for ConfirmFieldBeforeKey<'_> {
     type Value = String;
@@ -328,6 +387,256 @@ impl<'de> DeserializeSeed<'de> for ConfirmFieldBeforeKey<'_> {
         // delimiter, a parsed number at EOF could still be part of a longer ID.
         self.0.confirm_pending_field();
         String::deserialize(deserializer)
+    }
+}
+
+#[derive(Default)]
+struct OversizedResponseScanner {
+    phase: ScannerPhase,
+    depth: usize,
+    in_string: bool,
+    escape: bool,
+    bom_matched: usize,
+    key_buf: Vec<u8>,
+    key_overflow: bool,
+    id_buf: Vec<u8>,
+    seen_id: bool,
+    has_method: bool,
+    has_response_field: bool,
+    current_field: ScannerField,
+    invalid: bool,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum ScannerPhase {
+    #[default]
+    BeforeRoot,
+    ExpectKeyOrEnd,
+    Key,
+    ExpectColon,
+    Value,
+    Closed,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum ScannerField {
+    #[default]
+    Other,
+    Id,
+}
+
+impl OversizedResponseScanner {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.invalid {
+                return;
+            }
+            self.step(b);
+        }
+    }
+
+    fn finish(self) -> Option<RequestId> {
+        if self.invalid
+            || self.phase != ScannerPhase::Closed
+            || !self.has_response_field
+            || self.has_method
+            || self.id_buf.is_empty()
+        {
+            return None;
+        }
+        serde_json::from_slice::<RequestId>(self.id_buf.trim_ascii()).ok()
+    }
+
+    fn step(&mut self, b: u8) {
+        if self.phase == ScannerPhase::BeforeRoot {
+            if self.bom_matched < UTF8_BOM.len() && b == UTF8_BOM[self.bom_matched] {
+                self.bom_matched += 1;
+                return;
+            }
+            if self.bom_matched > 0 && self.bom_matched < UTF8_BOM.len() {
+                self.invalid = true;
+                return;
+            }
+            if b.is_ascii_whitespace() {
+                return;
+            }
+            if b == b'{' {
+                self.depth = 1;
+                self.phase = ScannerPhase::ExpectKeyOrEnd;
+            } else {
+                self.invalid = true;
+            }
+            return;
+        }
+
+        if self.phase == ScannerPhase::Closed {
+            if !b.is_ascii_whitespace() {
+                self.invalid = true;
+            }
+            return;
+        }
+
+        if self.in_string {
+            if self.phase == ScannerPhase::Value
+                && self.depth == 1
+                && self.current_field == ScannerField::Id
+            {
+                self.push_id_byte(b);
+            } else if self.phase == ScannerPhase::Key && self.depth == 1 {
+                if self.key_buf.len() < MAX_OVERSIZED_KEY_BYTES {
+                    self.key_buf.push(b);
+                } else {
+                    self.key_overflow = true;
+                }
+            }
+
+            if self.escape {
+                self.escape = false;
+            } else if b == b'\\' {
+                self.escape = true;
+            } else if b == b'"' {
+                self.in_string = false;
+                if self.phase == ScannerPhase::Key && self.depth == 1 {
+                    self.finish_key();
+                }
+            }
+            return;
+        }
+
+        match self.phase {
+            ScannerPhase::ExpectKeyOrEnd => {
+                if b.is_ascii_whitespace() {
+                    return;
+                }
+                match b {
+                    b'"' => {
+                        self.in_string = true;
+                        self.key_buf.clear();
+                        self.key_buf.push(b'"');
+                        self.key_overflow = false;
+                        self.phase = ScannerPhase::Key;
+                    }
+                    b'}' => {
+                        self.depth = 0;
+                        self.phase = ScannerPhase::Closed;
+                    }
+                    _ => self.invalid = true,
+                }
+            }
+            ScannerPhase::ExpectColon => {
+                if b.is_ascii_whitespace() {
+                    return;
+                }
+                if b == b':' {
+                    self.phase = ScannerPhase::Value;
+                } else {
+                    self.invalid = true;
+                }
+            }
+            ScannerPhase::Value => {
+                if self.depth == 1 {
+                    match b {
+                        b'"' => {
+                            self.in_string = true;
+                            if self.current_field == ScannerField::Id {
+                                self.push_id_byte(b);
+                            }
+                        }
+                        b'{' | b'[' => {
+                            if self.current_field == ScannerField::Id {
+                                self.invalid = true;
+                            } else {
+                                self.depth += 1;
+                            }
+                        }
+                        b',' => {
+                            if self.current_field == ScannerField::Id
+                                && self.id_buf.trim_ascii().is_empty()
+                            {
+                                self.invalid = true;
+                            } else {
+                                self.current_field = ScannerField::Other;
+                                self.phase = ScannerPhase::ExpectKeyOrEnd;
+                            }
+                        }
+                        b'}' => {
+                            if self.current_field == ScannerField::Id
+                                && self.id_buf.trim_ascii().is_empty()
+                            {
+                                self.invalid = true;
+                            } else {
+                                self.depth = 0;
+                                self.current_field = ScannerField::Other;
+                                self.phase = ScannerPhase::Closed;
+                            }
+                        }
+                        _ => {
+                            if self.current_field == ScannerField::Id {
+                                self.push_id_byte(b);
+                            }
+                        }
+                    }
+                } else {
+                    match b {
+                        b'"' => self.in_string = true,
+                        b'{' | b'[' => self.depth += 1,
+                        b'}' | b']' => self.depth -= 1,
+                        _ => {}
+                    }
+                }
+            }
+            ScannerPhase::BeforeRoot | ScannerPhase::Key | ScannerPhase::Closed => {}
+        }
+    }
+
+    fn finish_key(&mut self) {
+        if self.key_overflow {
+            self.current_field = ScannerField::Other;
+            self.phase = ScannerPhase::ExpectColon;
+            return;
+        }
+        let Ok(key) = serde_json::from_slice::<String>(&self.key_buf) else {
+            self.invalid = true;
+            return;
+        };
+        match key.as_str() {
+            "id" => {
+                if self.seen_id {
+                    self.invalid = true;
+                    return;
+                }
+                self.seen_id = true;
+                self.current_field = ScannerField::Id;
+            }
+            "method" => {
+                if self.has_response_field {
+                    self.invalid = true;
+                    return;
+                }
+                self.has_method = true;
+                self.current_field = ScannerField::Other;
+            }
+            "result" | "error" => {
+                if self.has_method || self.has_response_field {
+                    self.invalid = true;
+                    return;
+                }
+                self.has_response_field = true;
+                self.current_field = ScannerField::Other;
+            }
+            _ => {
+                self.current_field = ScannerField::Other;
+            }
+        }
+        self.phase = ScannerPhase::ExpectColon;
+    }
+
+    fn push_id_byte(&mut self, b: u8) {
+        if self.id_buf.len() < MAX_OVERSIZED_RESPONSE_ID_BYTES {
+            self.id_buf.push(b);
+        } else {
+            self.invalid = true;
+        }
     }
 }
 
@@ -418,10 +727,17 @@ where
             // incoming requests under concurrent response load.
             match self.read_line().await {
                 LineRead::Line => {}
-                LineRead::Oversized(id) => {
-                    if id.is_some() {
-                        self.pending_error_response = Some(PendingErrorResponse::Queue(id));
-                    }
+                LineRead::Oversized(Some(OversizedMessage::Request(id))) => {
+                    self.pending_error_response = Some(PendingErrorResponse::Queue(Some(id)));
+                    continue;
+                }
+                LineRead::Oversized(Some(OversizedMessage::Response(id))) => {
+                    return Some(RxJsonRpcMessage::<Role>::error(
+                        ErrorData::oversized_message(self.max_line_length),
+                        Some(id),
+                    ));
+                }
+                LineRead::Oversized(None) => {
                     continue;
                 }
                 // EOF. Any bytes still in `line_buf` are an incomplete trailing
@@ -773,13 +1089,17 @@ mod test {
     #[case::malformed_value(br#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{"value":]}"#)]
     #[case::trailing_data(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}[]"#)]
     #[case::response_field(br#"{"jsonrpc":"2.0","id":1,"method":"ping","result":{}}"#)]
+    #[case::both_result_and_error(
+        br#"{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":-32603,"message":"x"}}"#
+    )]
     #[case::duplicate_id(br#"{"jsonrpc":"2.0","id":1,"method":"ping","id":2}"#)]
     #[case::response_key_at_cutoff(br#"{"id":1,"method":"ping","error""#)]
     #[case::duplicate_method_at_cutoff(br#"{"id":1,"method":"ping","method""#)]
     #[case::id_without_delimiter(br#"{"method":"ping","id":1 "#)]
     #[case::method_without_delimiter(br#"{"id":1,"method":"ping""#)]
+    #[case::response_id_without_delimiter(br#"{"result":{},"id":1 "#)]
     fn oversized_prefix_rejects_malformed_or_ambiguous_json(#[case] prefix: &[u8]) {
-        assert_eq!(request_id_from_oversized_prefix(prefix), None);
+        assert_eq!(oversized_message_from_prefix(prefix), None);
     }
 
     #[rstest::rstest]
@@ -787,10 +1107,24 @@ mod test {
     #[case::method_before_partial_key(br#"{"id":1,"method":"ping","par"#)]
     #[case::comma_at_cutoff(br#"{"method":"ping","id":1,  "#)]
     #[case::closing_brace(br#"{"method":"ping","id":1}"#)]
-    fn oversized_prefix_recovers_fields_with_confirmed_delimiters(#[case] prefix: &[u8]) {
+    fn oversized_prefix_recovers_request_fields_with_confirmed_delimiters(#[case] prefix: &[u8]) {
         assert_eq!(
-            request_id_from_oversized_prefix(prefix),
-            Some(RequestId::Number(1))
+            oversized_message_from_prefix(prefix),
+            Some(OversizedMessage::Request(RequestId::Number(1)))
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::truncated_result_value(br#"{"jsonrpc":"2.0","id":1,"result":{"text":"xxxx"#)]
+    #[case::truncated_error_value(
+        br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"xxxx"#
+    )]
+    #[case::id_after_small_result(br#"{"jsonrpc":"2.0","result":{"ok":true},"id":1,"extra":"#)]
+    #[case::closing_brace(br#"{"jsonrpc":"2.0","id":1,"result":{}}"#)]
+    fn oversized_prefix_recovers_response_fields_with_confirmed_delimiters(#[case] prefix: &[u8]) {
+        assert_eq!(
+            oversized_message_from_prefix(prefix),
+            Some(OversizedMessage::Response(RequestId::Number(1)))
         );
     }
 
@@ -798,12 +1132,12 @@ mod test {
     fn oversized_prefix_accepts_a_truncated_code_point_but_rejects_invalid_utf8() {
         let mut prefix = b"{\"id\":1,\"method\":\"ping\",\"params\":\"\xe2".to_vec();
         assert_eq!(
-            request_id_from_oversized_prefix(&prefix),
-            Some(RequestId::Number(1))
+            oversized_message_from_prefix(&prefix),
+            Some(OversizedMessage::Request(RequestId::Number(1)))
         );
 
         prefix.push(b'a');
-        assert_eq!(request_id_from_oversized_prefix(&prefix), None);
+        assert_eq!(oversized_message_from_prefix(&prefix), None);
     }
 
     fn from_async_read<T: DeserializeOwned, R: AsyncRead>(reader: R) -> impl Stream<Item = T> {

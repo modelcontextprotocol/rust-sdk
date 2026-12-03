@@ -97,6 +97,12 @@ pub enum ServiceError {
     /// A `list_all_*` walk kept returning a cursor beyond the configured page cap.
     #[error("listing did not finish within {max_pages} pages")]
     ListPaginationExceeded { max_pages: usize },
+    /// An incoming response exceeded the transport's configured line length limit.
+    #[error(
+        "Incoming response exceeded the maximum line length ({max_line_length} bytes); \
+         raise it with AsyncRwTransport::with_max_line_length"
+    )]
+    ResponseTooLarge { max_line_length: usize },
 }
 
 impl ServiceError {
@@ -2138,6 +2144,8 @@ where
                     {
                         let service_error = if error.is_transport_closed() {
                             ServiceError::TransportClosed
+                        } else if let Some(max_line_length) = error.oversized_message_limit() {
+                            ServiceError::ResponseTooLarge { max_line_length }
                         } else {
                             ServiceError::McpError(error)
                         };
