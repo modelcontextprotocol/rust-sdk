@@ -767,7 +767,10 @@ impl ErrorData {
         })
     }
 
-    #[cfg(any(feature = "client", feature = "server"))]
+    #[cfg(all(
+        feature = "transport-async-rw",
+        any(feature = "client", feature = "server")
+    ))]
     pub(crate) fn oversized_message(max_line_length: usize) -> Self {
         let mut data = JsonObject::new();
         data.insert(
