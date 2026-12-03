@@ -6,7 +6,7 @@
 //! client closes its input, the server shuts down, and the client reads everything the server wrote.
 //! Every line it reads must be a whole JSON message: the progress frame either reaches it whole or
 //! not at all.
-#![cfg(all(feature = "server", not(feature = "local")))]
+#![cfg(feature = "server")]
 
 use std::{
     pin::Pin,
@@ -109,6 +109,13 @@ impl Transport<RoleServer> for Latched {
     }
 }
 
+/// Runs a test body inside a `LocalSet`: with the `local` feature the service loop is spawned
+/// with `tokio::task::spawn_local`, which needs one (as `with_probe` in
+/// `test_abandoned_request_cancel.rs`); without it the body runs as before.
+async fn in_local_set(body: impl Future<Output = ()>) {
+    tokio::task::LocalSet::new().run_until(body).await;
+}
+
 async fn line(w: &mut DuplexStream, message: Value) {
     let mut bytes = serde_json::to_vec(&message).unwrap();
     bytes.push(b'\n');
@@ -117,6 +124,10 @@ async fn line(w: &mut DuplexStream, message: Value) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn progress_abandoned_mid_flush_is_not_left_partial() {
+    in_local_set(progress_abandoned_mid_flush_is_not_left_partial_body()).await;
+}
+
+async fn progress_abandoned_mid_flush_is_not_left_partial_body() {
     let (cancelled_tx, mut cancelled) = mpsc::unbounded_channel();
     let (mut client_in, server_in) = tokio::io::duplex(4096);
     let (server_out, mut client_out) = tokio::io::duplex(64);
@@ -380,6 +391,11 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Tap<W> {
 /// at the codec's buffer leaves the tail unwritten.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn progress_abandoned_mid_flush_under_a_buffered_writer_is_not_left_partial() {
+    in_local_set(progress_abandoned_mid_flush_under_a_buffered_writer_is_not_left_partial_body())
+        .await;
+}
+
+async fn progress_abandoned_mid_flush_under_a_buffered_writer_is_not_left_partial_body() {
     let (server_out, client_out) = tokio::io::duplex(64);
     let (above, below) = (Arc::default(), Arc::default());
     let out = Tap {
@@ -432,6 +448,10 @@ async fn progress_abandoned_mid_flush_under_a_buffered_writer_is_not_left_partia
 /// send's drop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn progress_abandoned_with_eof_at_the_cancel_is_not_left_partial() {
+    in_local_set(progress_abandoned_with_eof_at_the_cancel_is_not_left_partial_body()).await;
+}
+
+async fn progress_abandoned_with_eof_at_the_cancel_is_not_left_partial_body() {
     let (server_out, client_out) = tokio::io::duplex(64);
     let mut s = session_on(server_out).await;
     cancel(&mut s.client_in).await;
@@ -453,6 +473,10 @@ async fn progress_abandoned_with_eof_at_the_cancel_is_not_left_partial() {
 /// peer reads nothing, so no line is checked.
 #[tokio::test(start_paused = true)]
 async fn close_flush_is_bounded_when_the_peer_stops_reading() {
+    in_local_set(close_flush_is_bounded_when_the_peer_stops_reading_body()).await;
+}
+
+async fn close_flush_is_bounded_when_the_peer_stops_reading_body() {
     let (server_out, client_out) = tokio::io::duplex(64);
     let mut s = session_on(server_out).await;
     cancel(&mut s.client_in).await;
@@ -478,6 +502,10 @@ async fn close_flush_is_bounded_when_the_peer_stops_reading() {
 /// reads whole lines.
 #[tokio::test(start_paused = true)]
 async fn progress_dropped_after_eof_is_not_left_partial() {
+    in_local_set(progress_dropped_after_eof_is_not_left_partial_body()).await;
+}
+
+async fn progress_dropped_after_eof_is_not_left_partial_body() {
     let (server_out, client_out) = tokio::io::duplex(64);
     let mut s = session_on(server_out).await;
     let started = tokio::time::Instant::now();
