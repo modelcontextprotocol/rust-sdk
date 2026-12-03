@@ -1,6 +1,20 @@
 use std::process::Stdio;
 
 use futures::future::Future;
+/// The version of `process-wrap` used by the child process transport.
+///
+/// Use this path to create wrappers accepted by [`TokioChildProcess::builder`]
+/// without adding a separate `process-wrap` dependency.
+///
+/// ```
+/// use rmcp::transport::child_process::{TokioChildProcess, process_wrap::tokio::CommandWrap};
+///
+/// let command = CommandWrap::with_new("my-mcp-server", |command| {
+///     command.arg("--stdio");
+/// });
+/// let _builder = TokioChildProcess::builder(command);
+/// ```
+pub use process_wrap;
 use process_wrap::tokio::{ChildWrapper, CommandWrap};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 
