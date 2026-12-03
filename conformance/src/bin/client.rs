@@ -782,7 +782,6 @@ async fn run_client_credentials_jwt(
 }
 
 /// The enterprise credential that an EMA scenario hands the client.
-#[derive(Clone, Copy)]
 enum EmaSubject {
     /// `auth/enterprise-managed-authorization`: an OIDC ID token. The fixture
     /// hands no IdP secret, so the IdP client is public.
@@ -809,16 +808,6 @@ async fn run_ema_client(
             .as_deref()
             .context("Missing idp_client_id")?,
     );
-    let idp = match subject {
-        EmaSubject::IdToken => idp,
-        EmaSubject::RefreshToken => idp.with_client_authentication(
-            EmaClientAuthentication::ClientSecretBasic(ClientSecret::new(
-                ctx.idp_client_secret
-                    .clone()
-                    .context("Missing idp_client_secret")?,
-            )),
-        ),
-    };
     let resource_as = EmaAuthorizationServer::new(
         metadata
             .issuer
@@ -829,30 +818,38 @@ async fn run_ema_client(
     .with_client_authentication(EmaClientAuthentication::ClientSecretBasic(
         ClientSecret::new(ctx.client_secret.clone().context("Missing client_secret")?),
     ));
-    let refresh_token;
-    let request = match subject {
-        EmaSubject::IdToken => EmaExchangeRequest::new_with_id_token(
-            idp,
-            resource_as,
-            server_url,
-            ctx.idp_id_token
+    let scopes = manager.select_scopes(None, &[]);
+    let http = default_oauth_http_client()?;
+    let token = match subject {
+        EmaSubject::IdToken => {
+            let id_token = ctx
+                .idp_id_token
                 .as_deref()
-                .context("Missing idp_id_token")?,
-        ),
+                .context("Missing idp_id_token")?;
+            EmaExchangeRequest::new_with_id_token(idp, resource_as, server_url, id_token)
+                .with_scopes(scopes)
+                .exchange(&http, &http)
+                .await?
+        }
         EmaSubject::RefreshToken => {
-            refresh_token = RefreshToken::new(
+            let idp = idp.with_client_authentication(EmaClientAuthentication::ClientSecretBasic(
+                ClientSecret::new(
+                    ctx.idp_client_secret
+                        .clone()
+                        .context("Missing idp_client_secret")?,
+                ),
+            ));
+            let refresh_token = RefreshToken::new(
                 ctx.idp_refresh_token
                     .clone()
                     .context("Missing idp_refresh_token")?,
             );
             EmaExchangeRequest::new(idp, resource_as, server_url, &refresh_token)
+                .with_scopes(scopes)
+                .exchange(&http, &http)
+                .await?
         }
     };
-    let http = default_oauth_http_client()?;
-    let token = request
-        .with_scopes(manager.select_scopes(None, &[]))
-        .exchange(&http, &http)
-        .await?;
 
     let transport = StreamableHttpClientTransport::from_config(
         StreamableHttpClientTransportConfig::with_uri(server_url)
