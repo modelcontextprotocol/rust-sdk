@@ -396,7 +396,8 @@ impl StreamableHttpClient for UnixSocketHttpClient {
                     content_length,
                     limits.max_json_response_size,
                 )
-                .await?;
+                .await
+                .map_err(|error| unusable_reply_error(&message, session_id.clone(), error))?;
                 match serde_json::from_slice::<ServerJsonRpcMessage>(&body) {
                     Ok(parsed) => Ok(StreamableHttpPostResponse::Json(parsed, session_id)),
                     Err(e) if awaits_no_response => {
@@ -405,9 +406,7 @@ impl StreamableHttpClient for UnixSocketHttpClient {
                         );
                         Ok(StreamableHttpPostResponse::Accepted)
                     }
-                    Err(e) => Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
-                        json_rpc_parse_error_message(&e, &body),
-                    ))),
+                    Err(e) => Err(unparsable_json_reply_error(&message, session_id, &e, &body)),
                 }
             }
             // Neither JSON nor SSE. A POST that awaits no response needs nothing
