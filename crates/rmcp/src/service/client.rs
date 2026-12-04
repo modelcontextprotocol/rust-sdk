@@ -56,7 +56,13 @@ fn typed_result_decode_error<T: DeserializeOwned>(
         return None;
     };
     let error = serde_path_to_error::deserialize::<_, T>(&custom.0).err()?;
-    Some((error.path().to_string(), error.into_inner()))
+    let path = error.path();
+    let path = if path.iter().next().is_none() {
+        String::new()
+    } else {
+        path.to_string()
+    };
+    Some((path, error.into_inner()))
 }
 
 fn unexpected_typed_result<T: DeserializeOwned>(
@@ -111,10 +117,12 @@ pub enum ClientInitializeError {
     #[error("expect initialized result, but received: {0:?}")]
     ExpectedInitResult(Option<ServerResult>),
 
-    /// A JSON-RPC result could not be decoded as the expected startup result.
-    #[error("invalid {method} result at {path}: {source}")]
+    /// A fallback `CustomResult` could not be decoded as the expected startup result.
+    /// A result already decoded as a different known variant yields `ExpectedInitResult`.
+    #[error("invalid {method} result{}{path}: {source}", if path.is_empty() { "" } else { " at " })]
     ResponseDecode {
         method: &'static str,
+        /// An empty path indicates an error at the result root.
         path: String,
         #[source]
         source: serde_json::Error,

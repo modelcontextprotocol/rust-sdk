@@ -85,11 +85,13 @@ pub enum ServiceError {
     TransportClosed,
     #[error("Unexpected response type")]
     UnexpectedResponse,
-    /// A JSON-RPC result could not be decoded as the expected result for this method.
+    /// A fallback `CustomResult` could not be decoded as the expected result.
+    /// A result already decoded as a different known variant yields `UnexpectedResponse`.
     #[cfg(feature = "client")]
-    #[error("invalid {method} result at {path}: {source}")]
+    #[error("invalid {method} result{}{path}: {source}", if path.is_empty() { "" } else { " at " })]
     ResponseDecode {
         method: &'static str,
+        /// An empty path indicates an error at the result root.
         path: String,
         #[source]
         source: serde_json::Error,

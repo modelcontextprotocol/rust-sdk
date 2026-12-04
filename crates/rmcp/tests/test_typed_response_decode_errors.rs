@@ -40,10 +40,11 @@ fn assert_decode_error(error: &dyn Error, method: &str, path: Option<&str>, fiel
             .contains(&format!("missing field `{field}`")),
         "{source}",
     );
-    assert!(message.contains(method), "{message}");
-    if let Some(path) = path {
-        assert!(message.contains(path), "{message}");
-    }
+    let prefix = match path {
+        Some(path) => format!("invalid {method} result at {path}: "),
+        None => format!("invalid {method} result: "),
+    };
+    assert!(message.starts_with(&prefix), "{message}");
 }
 
 #[tokio::test]
@@ -96,14 +97,15 @@ async fn list_tools_keeps_the_decode_error_and_can_read_the_next_reply() {
 }
 
 #[rstest::rstest]
-#[case("prompts/list", json!({ "prompts": [{ "description": "missing name" }] }), "prompts[0]", "name")]
-#[case("resources/list", json!({ "resources": [{ "name": "missing URI" }] }), "resources[0]", "uri")]
-#[case("resources/templates/list", json!({ "resourceTemplates": [{ "name": "missing URI template" }] }), "resourceTemplates[0]", "uriTemplate")]
+#[case("prompts/list", json!({ "prompts": [{ "description": "missing name" }] }), Some("prompts[0]"), "name")]
+#[case("resources/list", json!({ "resources": [{ "name": "missing URI" }] }), Some("resources[0]"), "uri")]
+#[case("resources/templates/list", json!({ "resourceTemplates": [{ "name": "missing URI template" }] }), Some("resourceTemplates[0]"), "uriTemplate")]
+#[case("prompts/list", json!({ "unexpected": true }), None, "prompts")]
 #[tokio::test]
 async fn other_typed_lists_keep_the_decode_error(
     #[case] method: &str,
     #[case] malformed: Value,
-    #[case] path: &str,
+    #[case] path: Option<&str>,
     #[case] field: &str,
 ) {
     LocalSet::new()
@@ -129,7 +131,7 @@ async fn other_typed_lists_keep_the_decode_error(
                 reply(&mut peer, method, json!({ "result": malformed })),
                 list
             );
-            assert_decode_error(&result.unwrap_err(), method, Some(path), field);
+            assert_decode_error(&result.unwrap_err(), method, path, field);
         })
         .await;
 }

@@ -293,6 +293,11 @@ required-features = ["client"]
 path = "tests/test_message_protocol.rs"
 
 [[test]]
+name = "test_typed_response_decode_errors"
+required-features = ["client", "transport-async-rw"]
+path = "tests/test_typed_response_decode_errors.rs"
+
+[[test]]
 name = "test_message_schema"
 required-features = ["server", "client", "schemars"]
 path = "tests/test_message_schema.rs"
