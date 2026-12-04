@@ -341,6 +341,17 @@ impl std::fmt::Debug for StreamableHttpPostResponse {
 }
 
 impl StreamableHttpPostResponse {
+    /// The `Mcp-Session-Id` the server sent with this response, if any.
+    ///
+    /// Read it before parsing the body: parsing consumes the response, and
+    /// on failure the server may already have created this session.
+    pub(crate) fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::Json(_, session_id) | Self::Sse(_, session_id) => session_id.as_deref(),
+            Self::Accepted => None,
+        }
+    }
+
     pub async fn expect_initialized<E>(
         self,
     ) -> Result<(ServerJsonRpcMessage, Option<String>), StreamableHttpError<E>>
