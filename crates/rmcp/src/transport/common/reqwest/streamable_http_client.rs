@@ -483,7 +483,8 @@ impl StreamableHttpClient for reqwest::Client {
                     content_length,
                     limits.max_json_response_size,
                 )
-                .await?;
+                .await
+                .map_err(|error| unusable_reply_error(&message, session_id.clone(), error))?;
                 match serde_json::from_slice::<ServerJsonRpcMessage>(&body) {
                     Ok(parsed) => Ok(StreamableHttpPostResponse::Json(parsed, session_id)),
                     Err(e) if awaits_no_response => {
