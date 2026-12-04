@@ -695,8 +695,9 @@ async fn dropping_shadows_does_not_affect_primary() {
 // ─── Tests: Cache replay on dead primary replacement ─────────────────────────
 
 /// When a notification is sent while the primary is alive, then the primary
-/// dies and a new GET resumes with Last-Event-ID "0", the replacement primary
-/// should receive the cached notification via sync() replay.
+/// dies and a new GET resumes with Last-Event-ID "0" (the priming event, so the
+/// client has read no notification yet), the replacement primary should
+/// receive the cached notification via sync() replay.
 #[tokio::test]
 async fn dead_primary_replacement_replays_cached_events() {
     let ct = CancellationToken::new();
@@ -722,7 +723,7 @@ async fn dead_primary_replacement_replays_cached_events() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Resume with Last-Event-ID "0" — primary is dead, should replace it
-    // and replay cached events from index 0
+    // and replay every cached event after the priming event
     let get_resume = open_resume_get(&client, &url, &session_id, "0").await;
     assert_eq!(get_resume.status(), 200);
 
@@ -730,6 +731,59 @@ async fn dead_primary_replacement_replays_cached_events() {
     assert!(
         wait_for_sse_event(get_resume, "tools/list_changed", Duration::from_secs(3)).await,
         "Replacement primary should receive cached notification via sync() replay"
+    );
+
+    ct.cancel();
+}
+
+/// `Last-Event-ID` names the last event the client received, so a resume
+/// replays only what came after it. Replaying that event again would hand
+/// the client a message it has already processed.
+#[tokio::test]
+async fn resume_does_not_replay_the_event_named_by_last_event_id() {
+    let ct = CancellationToken::new();
+    let trigger = Arc::new(Notify::new());
+    let url = start_test_server(ct.clone(), trigger.clone()).await;
+    let client = reqwest::Client::new();
+
+    let session_id = initialize_session(&client, &url).await;
+    send_initialized_notification(&client, &url, &session_id).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // First GET — becomes primary
+    let get1 = open_standalone_get(&client, &url, &session_id).await;
+    assert_eq!(get1.status(), 200);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // The client reads the notification and remembers its event id.
+    trigger.notify_one();
+    let mut stream = get1.bytes_stream();
+    let mut received = String::new();
+    let last_event_id = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let chunk = stream.next().await.expect("stream open").expect("chunk");
+            received.push_str(&String::from_utf8_lossy(&chunk));
+            let id = received
+                .split("\n\n")
+                .filter(|event| event.contains("tools/list_changed"))
+                .find_map(|event| event.lines().find_map(|line| line.strip_prefix("id:")));
+            if let Some(id) = id {
+                break id.trim().to_owned();
+            }
+        }
+    })
+    .await
+    .expect("primary should receive the notification with an event id");
+
+    // Drop primary, then resume from the notification the client already has.
+    drop(stream);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let get_resume = open_resume_get(&client, &url, &session_id, &last_event_id).await;
+    assert_eq!(get_resume.status(), 200);
+
+    assert!(
+        !wait_for_sse_event(get_resume, "tools/list_changed", Duration::from_millis(500)).await,
+        "the event named by Last-Event-ID {last_event_id:?} must not be replayed"
     );
 
     ct.cancel();
