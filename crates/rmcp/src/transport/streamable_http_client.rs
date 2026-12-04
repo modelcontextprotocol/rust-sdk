@@ -329,6 +329,17 @@ pub(crate) fn unparsable_json_reply_error<E: std::error::Error + Send + Sync + '
 }
 
 impl<E: std::error::Error + Send + Sync + 'static> StreamableHttpError<E> {
+    /// Session ID the server issued with an `initialize` reply the client
+    /// could not use. The caller must delete that session.
+    pub(crate) fn unusable_initialize_session_id(&self) -> Option<Arc<str>> {
+        match self {
+            Self::UnexpectedInitializeResponse { session_id, .. } => {
+                Some(Arc::from(session_id.as_str()))
+            }
+            _ => None,
+        }
+    }
+
     /// The `WWW-Authenticate` challenge carried by this error, when the
     /// server answered 401 ([`AuthRequired`](Self::AuthRequired)) or 403
     /// ([`InsufficientScope`](Self::InsufficientScope)). Feed it to
@@ -1259,7 +1270,25 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         ),
         StreamableHttpError<C::Error>,
     > {
-        let (init_msg, new_session_id_str) = client
+        // The server may create the replacement session before the rest of
+        // recovery fails. Delete it then, or every failed recovery leaks one.
+        // Owns its captures: `C` need not be `Sync`, so a borrowing closure
+        // held across an await would make the worker future `!Send`.
+        let delete_session = {
+            let (client, uri, auth_header) = (client.clone(), uri.clone(), auth_header.clone());
+            move |session_id: Arc<str>, protocol_headers| {
+                SessionCleanupInfo {
+                    client: client.clone(),
+                    uri: uri.clone(),
+                    session_id,
+                    auth_header: auth_header.clone(),
+                    protocol_headers,
+                }
+                .delete()
+            }
+        };
+
+        let response = match client
             .post_message_with_response_limits(
                 uri.clone(),
                 saved_init_request,
@@ -1268,14 +1297,34 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
                 custom_headers.clone(),
                 response_limits,
             )
-            .await?
-            .expect_initialized::<C::Error>()
-            .await?;
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                if let Some(session_id) = error.unusable_initialize_session_id() {
+                    delete_session(session_id, custom_headers.clone()).await;
+                }
+                return Err(error);
+            }
+        };
+        let raw_session_id: Option<Arc<str>> = response.session_id().map(Arc::from);
+        let init_msg = match response.expect_initialized::<C::Error>().await {
+            Ok((init_msg, _)) => init_msg,
+            Err(error) => {
+                if let Some(session_id) = raw_session_id {
+                    delete_session(session_id, custom_headers.clone()).await;
+                }
+                return Err(error);
+            }
+        };
         if let ServerJsonRpcMessage::Error(error) = init_msg {
+            if let Some(session_id) = raw_session_id {
+                delete_session(session_id, custom_headers.clone()).await;
+            }
             return Err(StreamableHttpError::ReinitializationFailed(error.error));
         }
 
-        let new_session_id: Option<Arc<str>> = new_session_id_str.map(|s| Arc::from(s.as_str()));
+        let new_session_id = raw_session_id;
 
         let (negotiated_version, new_protocol_headers) =
             negotiate_version_headers(&init_msg, custom_headers);
@@ -1293,17 +1342,23 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
             &HashMap::new(),
             &negotiated_version,
         );
-        client
+        let initialized = client
             .post_message_with_response_limits(
-                uri,
+                uri.clone(),
                 initialized_notification,
                 new_session_id.clone(),
-                auth_header,
+                auth_header.clone(),
                 initialized_headers,
                 response_limits,
             )
-            .await?
-            .expect_accepted_or_json::<C::Error>()?;
+            .await
+            .and_then(|response| response.expect_accepted_or_json::<C::Error>());
+        if let Err(error) = initialized {
+            if let Some(session_id) = new_session_id {
+                delete_session(session_id, new_protocol_headers).await;
+            }
+            return Err(error);
+        }
 
         Ok((new_session_id, negotiated_version, new_protocol_headers))
     }
@@ -1415,16 +1470,13 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
             Err(err) => {
                 let msg = format!("{:?}", err);
                 // A client that parses the body itself reports the session ID
-                // of an unusable initialize reply in the error.
-                let raw_session_id =
-                    match &err {
-                        StreamableHttpError::UnexpectedInitializeResponse {
-                            session_id, ..
-                        } if is_legacy_startup => Some(Arc::from(session_id.as_str())),
-                        _ => None,
-                    };
-                let _ = responder.send(Err(err));
-                if let Some(session_id) = raw_session_id {
+                // of an unusable initialize reply in the error. Delete it before
+                // reporting, so a caller that exits on the error cannot cut the
+                // DELETE short.
+                if let Some(session_id) = err
+                    .unusable_initialize_session_id()
+                    .filter(|_| is_legacy_startup)
+                {
                     SessionCleanupInfo {
                         client: self.client.clone(),
                         uri: config.uri.clone(),
@@ -1435,6 +1487,7 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                     .delete()
                     .await;
                 }
+                let _ = responder.send(Err(err));
                 return Err(WorkerQuitReason::fatal(
                     StreamableHttpError::TransportChannelClosed,
                     msg,
@@ -1838,17 +1891,11 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                                 response
                             }
                             Err(error) => {
-                                let raw_session_id = match &error {
-                                    StreamableHttpError::UnexpectedInitializeResponse {
-                                        session_id,
-                                        ..
-                                    } => Some(Arc::from(session_id.as_str())),
-                                    _ => None,
-                                };
-                                let _ = responder.send(Err(error));
                                 // The worker keeps running so the handler can retry,
-                                // so delete the session now rather than at exit.
-                                if let Some(session_id) = raw_session_id {
+                                // so delete the session now rather than at exit, and
+                                // before reporting so a caller that exits on the
+                                // error cannot cut the DELETE short.
+                                if let Some(session_id) = error.unusable_initialize_session_id() {
                                     SessionCleanupInfo {
                                         client: self.client.clone(),
                                         uri: config.uri.clone(),
@@ -1859,6 +1906,7 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                                     .delete()
                                     .await;
                                 }
+                                let _ = responder.send(Err(error));
                                 continue;
                             }
                         };

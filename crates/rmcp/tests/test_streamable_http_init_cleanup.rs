@@ -155,15 +155,16 @@ async fn assert_initialize_fails<C: StreamableHttpClient>(client: C, uri: &str, 
     );
 }
 
-/// Waits for the worker's DELETE and checks it was sent once, for the raw
-/// session, with the initialize headers.
+/// Checks the DELETE was sent once, for the raw session, with the initialize
+/// headers. Call it as soon as the failure is reported.
 async fn assert_single_delete(deletes: &Mutex<Vec<RecordedDelete>>) {
-    // The worker deletes the session before it exits, but `serve` may report
-    // the failure first. Wait for the worker instead of racing it.
-    let deadline = tokio::time::Instant::now() + TIMEOUT;
-    while deletes.lock().unwrap().is_empty() && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    // The DELETE must finish before the failure is reported: a caller that
+    // exits on the error shuts down the runtime, which would abort a DELETE
+    // still running in the background.
+    assert!(
+        !deletes.lock().unwrap().is_empty(),
+        "the DELETE must finish before initialize reports its failure"
+    );
     // Give a duplicate DELETE a chance to show up.
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -277,5 +278,180 @@ async fn reqwest_failed_initialize_parse_deletes_the_raw_session(
 
     assert_initialize_fails(reqwest::Client::new(), &uri, auto).await;
     assert_single_delete(&deletes).await;
+    server.abort();
+}
+
+const FIRST_SESSION: &str = "first-session";
+
+/// How the server breaks the re-initialization that follows a session expiry.
+#[derive(Clone, Copy, Debug)]
+enum BrokenReinit {
+    /// `200 application/json`, session ID, unparsable body.
+    MalformedJson,
+    /// `200 text/event-stream`, session ID, an event that is not JSON.
+    MalformedSse,
+    /// A JSON-RPC error reply that still carries a session ID.
+    JsonRpcError,
+    /// A good reply, but `notifications/initialized` is then rejected.
+    InitializedRejected,
+}
+
+/// A server that accepts one session, expires it on the next request, and
+/// then breaks the client's re-initialization as `reinit` describes.
+async fn expiring_session_server(
+    reinit: BrokenReinit,
+    deletes: Arc<Mutex<Vec<RecordedDelete>>>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use axum::{
+        Router,
+        body::Bytes,
+        http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
+        response::{IntoResponse, Response},
+        routing::post,
+    };
+
+    fn json_reply(session_id: &'static str, body: String) -> Response {
+        (
+            StatusCode::OK,
+            [
+                (CONTENT_TYPE, "application/json"),
+                (HeaderName::from_static("mcp-session-id"), session_id),
+            ],
+            body,
+        )
+            .into_response()
+    }
+
+    let initialize_count = Arc::new(Mutex::new(0));
+    let post_handler = move |headers: HeaderMap, request: Bytes| {
+        let initialize_count = initialize_count.clone();
+        async move {
+            let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+            let session = headers
+                .get("mcp-session-id")
+                .map(|value| value.to_str().unwrap().to_owned());
+            let method = request["method"].as_str().unwrap_or_default();
+            match (method, session.as_deref()) {
+                ("initialize", None) => {
+                    let count = {
+                        let mut count = initialize_count.lock().unwrap();
+                        *count += 1;
+                        *count
+                    };
+                    let result = json!({
+                        "jsonrpc": "2.0", "id": request["id"],
+                        "result": {
+                            "protocolVersion": request["params"]["protocolVersion"],
+                            "capabilities": {},
+                            "serverInfo": { "name": "expiring", "version": "1.0.0" },
+                        },
+                    })
+                    .to_string();
+                    if count == 1 {
+                        return json_reply(FIRST_SESSION, result);
+                    }
+                    match reinit {
+                        BrokenReinit::MalformedJson => {
+                            json_reply(RAW_SESSION, "{not json".to_owned())
+                        }
+                        BrokenReinit::MalformedSse => (
+                            StatusCode::OK,
+                            [
+                                (CONTENT_TYPE, "text/event-stream"),
+                                (HeaderName::from_static("mcp-session-id"), RAW_SESSION),
+                            ],
+                            "data: {not json\n\n",
+                        )
+                            .into_response(),
+                        BrokenReinit::JsonRpcError => json_reply(
+                            RAW_SESSION,
+                            json!({
+                                "jsonrpc": "2.0", "id": request["id"],
+                                "error": { "code": -32603, "message": "cannot start a session" },
+                            })
+                            .to_string(),
+                        ),
+                        BrokenReinit::InitializedRejected => json_reply(RAW_SESSION, result),
+                    }
+                }
+                ("notifications/initialized", Some(RAW_SESSION)) => {
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+                ("notifications/initialized", Some(FIRST_SESSION)) => {
+                    StatusCode::ACCEPTED.into_response()
+                }
+                // Any other request on the first session finds it expired.
+                (_, Some(FIRST_SESSION)) => StatusCode::NOT_FOUND.into_response(),
+                other => panic!("unexpected POST: {other:?}"),
+            }
+        }
+    };
+    let delete_handler = move |headers: HeaderMap| {
+        let deletes = deletes.clone();
+        async move {
+            deletes.lock().unwrap().push(RecordedDelete {
+                session_id: headers["mcp-session-id"].to_str().unwrap().to_owned(),
+                marker: headers
+                    .get(MARKER_HEADER)
+                    .map(|value| value.to_str().unwrap().to_owned()),
+            });
+            StatusCode::OK
+        }
+    };
+
+    let router = Router::new().route(
+        "/mcp",
+        post(post_handler)
+            .delete(delete_handler)
+            // No standalone SSE stream.
+            .get(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (uri, server)
+}
+
+#[rstest]
+#[case::malformed_json(BrokenReinit::MalformedJson)]
+#[case::malformed_sse(BrokenReinit::MalformedSse)]
+#[case::json_rpc_error(BrokenReinit::JsonRpcError)]
+#[case::initialized_rejected(BrokenReinit::InitializedRejected)]
+#[tokio::test]
+async fn failed_reinitialization_deletes_the_replacement_session(#[case] reinit: BrokenReinit) {
+    let deletes = Arc::<Mutex<Vec<RecordedDelete>>>::default();
+    let (uri, server) = expiring_session_server(reinit, deletes.clone()).await;
+
+    let transport = StreamableHttpClientTransport::with_client(
+        reqwest::Client::new(),
+        StreamableHttpClientTransportConfig::with_uri(uri).custom_headers(HashMap::from([(
+            HeaderName::from_static(MARKER_HEADER),
+            HeaderValue::from_static("from-config"),
+        )])),
+    );
+    let client = tokio::time::timeout(TIMEOUT, ClientConfig::default().serve(transport))
+        .await
+        .expect("first initialize must not hang")
+        .expect("first initialize must succeed");
+
+    // The first session has expired, so this request triggers recovery.
+    let result = tokio::time::timeout(TIMEOUT, client.peer().list_tools(None))
+        .await
+        .expect("the request must fail, not hang");
+    assert!(result.is_err(), "recovery must fail, got {result:?}");
+
+    // Only the replacement session matters here: the expired first session
+    // is the worker's to clean up when the client closes.
+    let replacement_deletes = Mutex::new(
+        std::mem::take(&mut *deletes.lock().unwrap())
+            .into_iter()
+            .filter(|delete| delete.session_id == RAW_SESSION)
+            .collect(),
+    );
+    assert_single_delete(&replacement_deletes).await;
+
+    drop(client);
     server.abort();
 }
