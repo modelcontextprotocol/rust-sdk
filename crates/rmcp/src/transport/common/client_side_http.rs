@@ -178,6 +178,30 @@ pub(super) fn json_rpc_parse_error_message(err: &serde_json::Error, body: &[u8])
     )
 }
 
+/// Error for a request-POST JSON body that is not JSON-RPC. A reply to
+/// `initialize` keeps its session ID so the worker can delete the session the
+/// server created before the reply turned out unusable.
+pub(super) fn unparsable_json_reply_error<E: std::error::Error + Send + Sync + 'static>(
+    request: &ClientJsonRpcMessage,
+    session_id: Option<String>,
+    err: &serde_json::Error,
+    body: &[u8],
+) -> StreamableHttpError<E> {
+    let message = Cow::Owned(json_rpc_parse_error_message(err, body));
+    let is_initialize = matches!(
+        request,
+        ClientJsonRpcMessage::Request(request)
+            if matches!(&request.request, ClientRequest::InitializeRequest(_))
+    );
+    match session_id {
+        Some(session_id) if is_initialize => StreamableHttpError::UnexpectedInitializeResponse {
+            message,
+            session_id,
+        },
+        _ => StreamableHttpError::UnexpectedServerResponse(message),
+    }
+}
+
 /// Convert a sessionless discovery rejection into a response the lifecycle
 /// layer can classify. The server's own JSON-RPC error is preserved so the
 /// lifecycle can tell a modern rejection (retry at a supported version) from a
