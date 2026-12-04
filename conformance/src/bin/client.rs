@@ -44,11 +44,13 @@ struct ConformanceContext {
     private_key_pem: Option<String>,
     #[serde(default)]
     signing_algorithm: Option<String>,
-    // enterprise-managed-authorization-refresh-token
+    // enterprise-managed-authorization and its refresh-token variant
     #[serde(default)]
     idp_client_id: Option<String>,
     #[serde(default)]
     idp_client_secret: Option<String>,
+    #[serde(default)]
+    idp_id_token: Option<String>,
     #[serde(default)]
     idp_refresh_token: Option<String>,
     #[serde(default)]
@@ -779,10 +781,21 @@ async fn run_client_credentials_jwt(
     Ok(())
 }
 
-/// Exchange the fixture's IdP refresh token, then exercise authenticated MCP access.
-async fn run_ema_refresh_token_client(
+/// The enterprise credential that an EMA scenario hands the client.
+enum EmaSubject {
+    /// `auth/enterprise-managed-authorization`: an OIDC ID token. The fixture
+    /// hands no IdP secret, so the IdP client is public.
+    IdToken,
+    /// `auth/enterprise-managed-authorization-refresh-token`: an IdP refresh
+    /// token, for a confidential IdP client.
+    RefreshToken,
+}
+
+/// Exchange the fixture's IdP credential, then exercise authenticated MCP access.
+async fn run_ema_client(
     server_url: &str,
     ctx: &ConformanceContext,
+    subject: EmaSubject,
 ) -> anyhow::Result<()> {
     let manager = AuthorizationManager::new(server_url).await?;
     let metadata = manager.resolve_metadata().await?.metadata;
@@ -794,14 +807,7 @@ async fn run_ema_refresh_token_client(
         ctx.idp_client_id
             .as_deref()
             .context("Missing idp_client_id")?,
-    )
-    .with_client_authentication(EmaClientAuthentication::ClientSecretBasic(
-        ClientSecret::new(
-            ctx.idp_client_secret
-                .clone()
-                .context("Missing idp_client_secret")?,
-        ),
-    ));
+    );
     let resource_as = EmaAuthorizationServer::new(
         metadata
             .issuer
@@ -812,16 +818,38 @@ async fn run_ema_refresh_token_client(
     .with_client_authentication(EmaClientAuthentication::ClientSecretBasic(
         ClientSecret::new(ctx.client_secret.clone().context("Missing client_secret")?),
     ));
-    let refresh_token = RefreshToken::new(
-        ctx.idp_refresh_token
-            .clone()
-            .context("Missing idp_refresh_token")?,
-    );
+    let scopes = manager.select_scopes(None, &[]);
     let http = default_oauth_http_client()?;
-    let token = EmaExchangeRequest::new(idp, resource_as, server_url, &refresh_token)
-        .with_scopes(manager.select_scopes(None, &[]))
-        .exchange(&http, &http)
-        .await?;
+    let token = match subject {
+        EmaSubject::IdToken => {
+            let id_token = ctx
+                .idp_id_token
+                .as_deref()
+                .context("Missing idp_id_token")?;
+            EmaExchangeRequest::new_with_id_token(idp, resource_as, server_url, id_token)
+                .with_scopes(scopes)
+                .exchange(&http, &http)
+                .await?
+        }
+        EmaSubject::RefreshToken => {
+            let idp = idp.with_client_authentication(EmaClientAuthentication::ClientSecretBasic(
+                ClientSecret::new(
+                    ctx.idp_client_secret
+                        .clone()
+                        .context("Missing idp_client_secret")?,
+                ),
+            ));
+            let refresh_token = RefreshToken::new(
+                ctx.idp_refresh_token
+                    .clone()
+                    .context("Missing idp_refresh_token")?,
+            );
+            EmaExchangeRequest::new(idp, resource_as, server_url, &refresh_token)
+                .with_scopes(scopes)
+                .exchange(&http, &http)
+                .await?
+        }
+    };
 
     let transport = StreamableHttpClientTransport::from_config(
         StreamableHttpClientTransportConfig::with_uri(server_url)
@@ -1223,9 +1251,12 @@ async fn run_scenario(
         "auth/client-credentials-basic" => run_client_credentials_basic(server_url, ctx).await?,
         "auth/client-credentials-jwt" => run_client_credentials_jwt(server_url, ctx).await?,
 
-        // Auth - enterprise-managed authorization with a refresh-token subject
+        // Auth - enterprise-managed authorization (SEP-990), by subject
+        "auth/enterprise-managed-authorization" => {
+            run_ema_client(server_url, ctx, EmaSubject::IdToken).await?
+        }
         "auth/enterprise-managed-authorization-refresh-token" => {
-            run_ema_refresh_token_client(server_url, ctx).await?
+            run_ema_client(server_url, ctx, EmaSubject::RefreshToken).await?
         }
 
         // Auth - cross-app access

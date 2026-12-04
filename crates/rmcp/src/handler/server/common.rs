@@ -2,6 +2,7 @@
 
 use std::{
     any::TypeId,
+    cell::RefCell,
     collections::HashMap,
     sync::{Arc, LazyLock},
 };
@@ -16,7 +17,7 @@ use crate::{
 /// Use this for tool and prompt inputs.
 pub fn schema_for_type<T: JsonSchema + std::any::Any>() -> Arc<JsonObject> {
     thread_local! {
-        static CACHE_FOR_TYPE: std::sync::RwLock<HashMap<TypeId, Arc<JsonObject>>> = Default::default();
+        static CACHE_FOR_TYPE: RefCell<HashMap<TypeId, Arc<JsonObject>>> = Default::default();
     };
     // explicitly to align json schema version to official specifications.
     // refer to https://github.com/modelcontextprotocol/modelcontextprotocol/pull/655 for details.
@@ -33,7 +34,7 @@ pub fn schema_for_type<T: JsonSchema + std::any::Any>() -> Arc<JsonObject> {
 /// a `Decimal` is a string, a `#[serde(default)]` field is always written).
 fn schema_for_serialized<T: JsonSchema + std::any::Any>() -> Arc<JsonObject> {
     thread_local! {
-        static CACHE_FOR_SERIALIZED: std::sync::RwLock<HashMap<TypeId, Arc<JsonObject>>> = Default::default();
+        static CACHE_FOR_SERIALIZED: RefCell<HashMap<TypeId, Arc<JsonObject>>> = Default::default();
     };
     cached_schema::<T>(
         &CACHE_FOR_SERIALIZED,
@@ -42,16 +43,12 @@ fn schema_for_serialized<T: JsonSchema + std::any::Any>() -> Arc<JsonObject> {
 }
 
 fn cached_schema<T: JsonSchema + std::any::Any>(
-    cache: &'static std::thread::LocalKey<std::sync::RwLock<HashMap<TypeId, Arc<JsonObject>>>>,
+    cache: &'static std::thread::LocalKey<RefCell<HashMap<TypeId, Arc<JsonObject>>>>,
     settings: SchemaSettings,
 ) -> Arc<JsonObject> {
     cache.with(|cache| {
-        if let Some(x) = cache
-            .read()
-            .expect("schema cache lock poisoned")
-            .get(&TypeId::of::<T>())
-        {
-            return x.clone();
+        if let Some(schema) = cache.borrow().get(&TypeId::of::<T>()).cloned() {
+            return schema;
         }
         let generator = settings.into_generator();
         let schema = generator.into_root_schema_for::<T>();
@@ -63,8 +60,7 @@ fn cached_schema<T: JsonSchema + std::any::Any>(
         };
         let schema = Arc::new(object);
         cache
-            .write()
-            .expect("schema cache lock poisoned")
+            .borrow_mut()
             .insert(TypeId::of::<T>(), schema.clone());
         schema
     })
@@ -96,21 +92,14 @@ fn validate_and_strip(raw: &Arc<JsonObject>, purpose: &str) -> Result<Arc<JsonOb
 /// top-level "title" and "description" are removed).
 pub fn schema_for_input<T: JsonSchema + std::any::Any>() -> Result<Arc<JsonObject>, String> {
     thread_local! {
-        static CACHE_FOR_INPUT: std::sync::RwLock<HashMap<TypeId, Result<Arc<JsonObject>, String>>> = Default::default();
+        static CACHE_FOR_INPUT: RefCell<HashMap<TypeId, Result<Arc<JsonObject>, String>>> = Default::default();
     };
     CACHE_FOR_INPUT.with(|cache| {
-        if let Some(result) = cache
-            .read()
-            .expect("input schema cache lock poisoned")
-            .get(&TypeId::of::<T>())
-        {
-            return result.clone();
+        if let Some(result) = cache.borrow().get(&TypeId::of::<T>()).cloned() {
+            return result;
         }
         let result = validate_and_strip(&schema_for_type::<T>(), "inputSchema");
-        cache
-            .write()
-            .expect("input schema cache lock poisoned")
-            .insert(TypeId::of::<T>(), result.clone());
+        cache.borrow_mut().insert(TypeId::of::<T>(), result.clone());
         result
     })
 }
@@ -141,24 +130,17 @@ fn strip_output(raw: &Arc<JsonObject>) -> Arc<JsonObject> {
 /// "object").
 pub fn schema_for_output<T: JsonSchema + std::any::Any>() -> Arc<JsonObject> {
     thread_local! {
-        static CACHE_FOR_OUTPUT: std::sync::RwLock<HashMap<TypeId, Arc<JsonObject>>> = Default::default();
+        static CACHE_FOR_OUTPUT: RefCell<HashMap<TypeId, Arc<JsonObject>>> = Default::default();
     };
 
     CACHE_FOR_OUTPUT.with(|cache| {
-        if let Some(schema) = cache
-            .read()
-            .expect("output schema cache lock poisoned")
-            .get(&TypeId::of::<T>())
-        {
-            return schema.clone();
+        if let Some(schema) = cache.borrow().get(&TypeId::of::<T>()).cloned() {
+            return schema;
         }
 
         let schema = strip_output(&schema_for_serialized::<T>());
 
-        cache
-            .write()
-            .expect("output schema cache lock poisoned")
-            .insert(TypeId::of::<T>(), schema.clone());
+        cache.borrow_mut().insert(TypeId::of::<T>(), schema.clone());
 
         schema
     })

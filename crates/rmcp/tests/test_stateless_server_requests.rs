@@ -7,12 +7,14 @@ use std::{
 
 use rmcp::{
     ServerHandler, ServiceExt,
+    handler::server::router::{Router, prompt::PromptRoute, tool::ToolRoute},
     model::{
-        ClientCapabilities, ClientJsonRpcMessage, ClientRequest, DiscoverRequest,
-        DiscoverRequestParams, ErrorCode, ErrorData, Implementation, ListToolsRequest,
-        ListToolsResult, NumberOrString, PaginatedRequestParams, ProgressNotificationParam,
-        ProgressToken, ProtocolVersion, RequestId, RequestMetaObject, ServerCapabilities,
-        ServerConfig, ServerJsonRpcMessage, ServerNotification,
+        CallToolResult, ClientCapabilities, ClientJsonRpcMessage, ClientRequest, DiscoverRequest,
+        DiscoverRequestParams, ErrorCode, ErrorData, GetPromptResult, Implementation, JsonObject,
+        ListToolsRequest, ListToolsResult, NumberOrString, PaginatedRequestParams,
+        ProgressNotificationParam, ProgressToken, Prompt, ProtocolVersion, RequestId,
+        RequestMetaObject, ServerCapabilities, ServerConfig, ServerJsonRpcMessage,
+        ServerNotification, Tool,
     },
     service::{MaybeSendFuture, RequestContext, RoleServer},
     transport::{IntoTransport, Transport},
@@ -340,4 +342,137 @@ async fn stateless_server_first_request_handler_can_send_notifications() {
         .cancel()
         .await
         .expect("cancel server");
+}
+
+/// A client notification during the bootstrap window (after `server/discover`,
+/// before the committing request) must be tolerated, not terminate the server.
+/// Regression test: `notifications/cancelled` used to hit the pre-init loop's
+/// `other` arm and end the session with `ExpectedInitializeRequest`.
+#[tokio::test]
+async fn bootstrap_tolerates_a_client_notification_after_discover() {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server_task = tokio::spawn(async move {
+        StatelessServer
+            .serve(server_transport)
+            .await
+            .expect("server should start")
+    });
+    let mut client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+
+    // Bootstrap probe.
+    let mut discover = DiscoverRequest::new(DiscoverRequestParams {});
+    discover.extensions.insert(complete_meta());
+    client
+        .send(ClientJsonRpcMessage::request(
+            ClientRequest::DiscoverRequest(discover),
+            RequestId::Number(1),
+        ))
+        .await
+        .expect("send discover");
+    assert!(matches!(
+        client.receive().await,
+        Some(ServerJsonRpcMessage::Response(_))
+    ));
+
+    // A legitimate client->server notification arrives before any committing request.
+    let cancelled: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": 1, "reason": "timed out" }
+    }))
+    .expect("cancelled notification should deserialize");
+    client
+        .send(cancelled)
+        .await
+        .expect("send cancelled notification");
+
+    // The server must still be serving: a valid request is answered.
+    client
+        .send(list_tools_request(complete_meta()))
+        .await
+        .expect("send list tools");
+    assert!(
+        matches!(
+            client.receive().await,
+            Some(ServerJsonRpcMessage::Response(_))
+        ),
+        "server terminated by a notification during the bootstrap window"
+    );
+
+    let running = server_task.await.expect("server task");
+    running.cancel().await.expect("cancel server");
+}
+
+fn router() -> Router<StatelessServer> {
+    Router::new(StatelessServer)
+        .with_tool(ToolRoute::new_dyn(
+            Tool::new("routed", "routed tool", Arc::new(JsonObject::new())),
+            |_ctx| Box::pin(async { Ok(CallToolResult::default().into()) }),
+        ))
+        .with_prompt(PromptRoute::new_dyn(
+            Prompt::new("routed", None::<String>, None),
+            |_ctx| Box::pin(async { Ok(GetPromptResult::new(Vec::new()).into()) }),
+        ))
+}
+
+/// Opens a stateless session with a valid request, then sends one whose
+/// `_meta` selects 2026-07-28 but omits the client info and capabilities, and
+/// returns the router's error for it.
+async fn router_error_for_incomplete_meta(method: &str, params: serde_json::Value) -> ErrorData {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server_task = tokio::spawn(async move { router().serve(server_transport).await });
+    let mut client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+
+    client
+        .send(list_tools_request(complete_meta()))
+        .await
+        .expect("send opening request");
+    assert!(matches!(
+        client.receive().await,
+        Some(ServerJsonRpcMessage::Response(_))
+    ));
+
+    let mut params = params;
+    params["_meta"] = serde_json::json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+    });
+    let request: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": method,
+        "params": params,
+    }))
+    .unwrap();
+    client.send(request).await.expect("send request");
+    let Some(ServerJsonRpcMessage::Error(error)) = client.receive().await else {
+        panic!("expected an error response");
+    };
+    server_task.abort();
+    error.error
+}
+
+#[tokio::test]
+async fn router_rejects_incomplete_metadata_on_tools_list() {
+    let error = router_error_for_incomplete_meta("tools/list", serde_json::json!({})).await;
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+}
+
+#[tokio::test]
+async fn router_rejects_incomplete_metadata_on_routed_tools_call() {
+    let params = serde_json::json!({"name": "routed", "arguments": {}});
+    let error = router_error_for_incomplete_meta("tools/call", params).await;
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+}
+
+#[tokio::test]
+async fn router_rejects_incomplete_metadata_on_prompts_list() {
+    let error = router_error_for_incomplete_meta("prompts/list", serde_json::json!({})).await;
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+}
+
+#[tokio::test]
+async fn router_rejects_incomplete_metadata_on_routed_prompts_get() {
+    let params = serde_json::json!({"name": "routed"});
+    let error = router_error_for_incomplete_meta("prompts/get", params).await;
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
 }

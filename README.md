@@ -1881,6 +1881,7 @@ See [Oauth_support](docs/OAUTH_SUPPORT.md) for details.
 ### Extending `rmcp`
 
 - [rmcp-actix-web](https://gitlab.com/lx-industries/rmcp-actix-web) - An `actix_web` backend for `rmcp`
+- [rmcp-apps](https://gitlab.com/lx-industries/rmcp-apps) - Typed MCP Apps extension (`io.modelcontextprotocol/ui`) for `rmcp`
 - [rmcp-openapi](https://gitlab.com/lx-industries/rmcp-openapi) - Transform OpenAPI definition endpoints into MCP tools
 
 ### Built with `rmcp`
@@ -1908,15 +1909,15 @@ See [Oauth_support](docs/OAUTH_SUPPORT.md) for details.
 
 ## Development
 
-### Tips for Contributors
+### Contributing
 
-See [docs/CONTRIBUTE.MD](docs/CONTRIBUTE.MD) to get some tips for contributing.
+See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for the contributing guide.
 
 ### Triage
 
 New issues and pull requests are labeled by an automated pass and then assigned to
 the maintainer on weekly rotation, who owns the final call. See
-[docs/CONTRIBUTE.MD](docs/CONTRIBUTE.MD#triage) for the rotation and the response-time
+[docs/CONTRIBUTING.md](docs/CONTRIBUTING.md#triage) for the rotation and the response-time
 expectations.
 
 ### Using Dev Container

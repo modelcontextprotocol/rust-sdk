@@ -14,7 +14,7 @@ name: Triage
 # modelcontextprotocol/access (src/config/users.ts), sorted for a stable order,
 # with the ISO week number selecting whose turn it is. Reading it from that
 # public repo instead of the org teams API means no `read:org` token is needed.
-# Adding or removing a member there re-partitions future weeks. See docs/CONTRIBUTE.MD ("Triage")
+# Adding or removing a member there re-partitions future weeks. See docs/CONTRIBUTING.md ("Triage")
 # for the response-time expectations that go with being on rotation.
 #
 # Both stages also run on `reopened`, so labels get refreshed on an item coming

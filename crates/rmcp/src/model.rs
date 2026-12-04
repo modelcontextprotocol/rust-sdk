@@ -668,6 +668,10 @@ pub struct ErrorData {
 impl ErrorData {
     #[cfg(any(feature = "client", feature = "server"))]
     const TRANSPORT_CLOSED_MARKER: &str = "io.modelcontextprotocol/transportClosed";
+    #[cfg(any(feature = "client", feature = "server"))]
+    const OVERSIZED_MESSAGE_MARKER: &str = "io.modelcontextprotocol/oversizedMessage";
+    #[cfg(any(feature = "client", feature = "server"))]
+    const OVERSIZED_MESSAGE_LIMIT_KEY: &str = "maxLineLength";
 
     pub fn new(
         code: ErrorCode,
@@ -759,6 +763,59 @@ impl ErrorData {
         *TOKEN.get_or_init(|| {
             let mut hasher = RandomState::new().build_hasher();
             hasher.write(b"rmcp transport-closed marker");
+            hasher.finish()
+        })
+    }
+
+    #[cfg(all(
+        feature = "transport-async-rw",
+        any(feature = "client", feature = "server")
+    ))]
+    pub(crate) fn oversized_message(max_line_length: usize) -> Self {
+        let mut data = JsonObject::new();
+        data.insert(
+            Self::OVERSIZED_MESSAGE_MARKER.to_owned(),
+            Value::from(Self::oversized_message_token()),
+        );
+        data.insert(
+            Self::OVERSIZED_MESSAGE_LIMIT_KEY.to_owned(),
+            Value::from(max_line_length as u64),
+        );
+        Self::internal_error(
+            format!(
+                "Incoming response exceeded the maximum line length ({max_line_length} bytes); \
+                 raise it with AsyncRwTransport::with_max_line_length"
+            ),
+            Some(Value::Object(data)),
+        )
+    }
+
+    #[cfg(any(feature = "client", feature = "server"))]
+    pub(crate) fn oversized_message_limit(&self) -> Option<usize> {
+        let data = self.data.as_ref()?;
+        let token = data
+            .get(Self::OVERSIZED_MESSAGE_MARKER)
+            .and_then(Value::as_u64)?;
+        if token != Self::oversized_message_token() {
+            return None;
+        }
+        data.get(Self::OVERSIZED_MESSAGE_LIMIT_KEY)
+            .and_then(Value::as_u64)
+            .and_then(|limit| usize::try_from(limit).ok())
+    }
+
+    #[cfg(any(feature = "client", feature = "server"))]
+    fn oversized_message_token() -> u64 {
+        use std::{
+            collections::hash_map::RandomState,
+            hash::{BuildHasher, Hasher},
+            sync::OnceLock,
+        };
+
+        static TOKEN: OnceLock<u64> = OnceLock::new();
+        *TOKEN.get_or_init(|| {
+            let mut hasher = RandomState::new().build_hasher();
+            hasher.write(b"rmcp oversized-message marker");
             hasher.finish()
         })
     }
@@ -4163,13 +4220,16 @@ pub type ElicitRequest = Request<ElicitationCreateRequestMethod, ElicitRequestPa
 // TOOL EXECUTION RESULTS
 // =============================================================================
 
-/// Deserialize a field that is present on the wire as `Some`, even when its
-/// value is `null`. Combined with `#[serde(default)]`, an absent field stays `None`.
-fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+/// Deserialize an optional field that is present on the wire as `Some(T)`.
+/// Combined with `#[serde(default)]`, an omitted field stays `None`, while an
+/// explicit JSON `null` succeeds only if `T` itself accepts `null` (for
+/// example `Value` produces `Some(Value::Null)`, whereas typed structs/maps reject it).
+fn deserialize_present_option<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
 where
+    T: Deserialize<'de>,
     D: serde::Deserializer<'de>,
 {
-    Value::deserialize(deserializer).map(Some)
+    T::deserialize(deserializer).map(Some)
 }
 
 /// The result of a tool call operation.
@@ -4229,7 +4289,7 @@ impl<'de> Deserialize<'de> for CallToolResult {
             #[serde(default)]
             result_type: Option<ResultType>,
             content: Option<Vec<ContentBlock>>,
-            #[serde(default, deserialize_with = "deserialize_present_value")]
+            #[serde(default, deserialize_with = "deserialize_present_option")]
             structured_content: Option<Value>,
             is_error: Option<bool>,
             #[serde(rename = "_meta")]
@@ -4469,15 +4529,30 @@ pub struct CallToolRequestParams {
     /// The name of the tool to call
     pub name: Cow<'static, str>,
     /// Arguments to pass to the tool (must match the tool's input schema)
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
+    #[cfg_attr(feature = "schemars", schemars(with = "JsonObject"))]
     pub arguments: Option<JsonObject>,
     /// Client responses to server-initiated input requests from a previous
     /// [`InputRequiredResult`]. Present only when retrying after an incomplete result.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
+    #[cfg_attr(feature = "schemars", schemars(with = "InputResponses"))]
     pub input_responses: Option<InputResponses>,
     /// Opaque request state echoed back from a previous [`InputRequiredResult`].
     /// Clients MUST return this value exactly as received.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
+    #[cfg_attr(feature = "schemars", schemars(with = "String"))]
     pub request_state: Option<String>,
 }
 

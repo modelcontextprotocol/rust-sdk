@@ -123,6 +123,12 @@ pub enum ClientInitializeError {
         discover: Box<ClientInitializeError>,
         fallback: Box<ClientInitializeError>,
     },
+
+    #[error(
+        "Incoming response exceeded the maximum line length ({max_line_length} bytes); \
+         raise it with AsyncRwTransport::with_max_line_length"
+    )]
+    ResponseTooLarge { max_line_length: usize },
 }
 
 impl ClientInitializeError {
@@ -249,12 +255,22 @@ where
                 }
                 return Err(match &error.id {
                     Some(id) if expected_id.matches_response_id(id) => {
-                        ClientInitializeError::JsonRpcError(error.error)
+                        if let Some(max_line_length) = error.error.oversized_message_limit() {
+                            ClientInitializeError::ResponseTooLarge { max_line_length }
+                        } else {
+                            ClientInitializeError::JsonRpcError(error.error)
+                        }
                     }
                     // Spec: error id is optional; a server that cannot read
                     // the request id omits it. The error is still a response
                     // to our request, so it remains available to the caller.
-                    None => ClientInitializeError::JsonRpcError(error.error),
+                    None => {
+                        if let Some(max_line_length) = error.error.oversized_message_limit() {
+                            ClientInitializeError::ResponseTooLarge { max_line_length }
+                        } else {
+                            ClientInitializeError::JsonRpcError(error.error)
+                        }
+                    }
                     Some(id) => ClientInitializeError::UncorrelatedErrorResponse {
                         expected: expected_id.clone(),
                         received: id.clone(),
@@ -362,6 +378,18 @@ impl ServiceRole for RoleClient {
     fn peer_cancelled_params(notification: &Self::PeerNot) -> Option<&CancelledNotificationParam> {
         match notification {
             ServerNotification::CancelledNotification(notification) => Some(&notification.params),
+            _ => None,
+        }
+    }
+
+    fn outbound_progress_token(notification: &Self::Not) -> Option<crate::model::ProgressToken> {
+        match notification {
+            ClientNotification::ProgressNotification(notification) => {
+                Some(notification.params.progress_token.clone())
+            }
+            ClientNotification::CustomNotification(notification) => {
+                super::custom_progress_token(notification)
+            }
             _ => None,
         }
     }
@@ -1198,6 +1226,49 @@ const RESOURCE_LIST_CACHE_PREFIX: &str = "resources/list:";
 const RESOURCE_TEMPLATE_LIST_CACHE_PREFIX: &str = "resources/templates/list:";
 const RESOURCE_READ_CACHE_PREFIX: &str = "resources/read:";
 
+fn is_auth_transport_error(error: &ServiceError) -> bool {
+    if error.is_authorization_required() {
+        return true;
+    }
+    #[cfg(feature = "transport-streamable-http-client")]
+    if error.auth_challenge().is_some() {
+        return true;
+    }
+    false
+}
+
+/// Returns whether `error` represents an availability failure for which a
+/// stale cached response may be served under `serve_stale_on_error`.
+///
+/// Authoritative server rejections (`McpError`), authorization failures
+/// (401/403 / OAuth challenges), protocol mismatches (`UnexpectedResponse`),
+/// and explicit cancellations (`Cancelled`) must propagate instead of being
+/// masked by stale data.
+fn is_stale_fallback_eligible(error: &ServiceError) -> bool {
+    match error {
+        ServiceError::TransportClosed | ServiceError::Timeout { .. } => true,
+        ServiceError::TransportSend(_) => !is_auth_transport_error(error),
+        ServiceError::McpError(_)
+        | ServiceError::UnexpectedResponse
+        | ServiceError::Cancelled { .. }
+        | ServiceError::SubscriptionLagged { .. }
+        | ServiceError::InputRequiredRoundsExceeded { .. }
+        | ServiceError::ListPaginationExceeded { .. }
+        | ServiceError::ResponseTooLarge { .. } => false,
+    }
+}
+
+/// Returns whether `error` is an authoritative rejection that should drop the
+/// corresponding cached entry so a later transient transport failure cannot
+/// resurrect deleted or unauthorized data.
+fn should_invalidate_cache_on_error(error: &ServiceError) -> bool {
+    match error {
+        ServiceError::McpError(_) => true,
+        ServiceError::TransportSend(_) => is_auth_transport_error(error),
+        _ => false,
+    }
+}
+
 // Cache keys are built only from the request method plus the parameters that
 // affect the result (SEP-2549). Request `_meta` (progress tokens, trace
 // context, etc.) does not affect the result, so it is deliberately excluded to
@@ -1445,8 +1516,9 @@ impl Peer<RoleClient> {
         let result = match result {
             Ok(result) => result,
             Err(error) => {
-                if let Some(ServerResult::DiscoverResult(result)) =
-                    self.stale_cached_response(&cache_key).await
+                if let Some(ServerResult::DiscoverResult(result)) = self
+                    .stale_cached_response_on_error(&cache_key, &error)
+                    .await
                 {
                     return Ok(result);
                 }
@@ -1467,6 +1539,20 @@ impl Peer<RoleClient> {
             }
             _ => Err(ServiceError::UnexpectedResponse),
         }
+    }
+
+    async fn stale_cached_response_on_error(
+        &self,
+        logical_key: &str,
+        error: &ServiceError,
+    ) -> Option<ServerResult> {
+        if is_stale_fallback_eligible(error) {
+            return self.stale_cached_response(logical_key).await;
+        }
+        if should_invalidate_cache_on_error(error) {
+            self.invalidate_cached_response(logical_key).await;
+        }
+        None
     }
 
     async fn cache_result(
@@ -1723,7 +1809,7 @@ impl Peer<RoleClient> {
             Err(error) => {
                 if let Some(key) = cache_key.as_deref()
                     && let Some(ServerResult::ReadResourceResult(result)) =
-                        self.stale_cached_response(key).await
+                        self.stale_cached_response_on_error(key, &error).await
                 {
                     return Ok(ReadResourceResponse::Complete(result));
                 }
@@ -1808,8 +1894,9 @@ impl Peer<RoleClient> {
                     self.invalidate_prompt_cache().await;
                     return Err(error);
                 }
-                if let Some(ServerResult::ListPromptsResult(result)) =
-                    self.stale_cached_response(&cache_key).await
+                if let Some(ServerResult::ListPromptsResult(result)) = self
+                    .stale_cached_response_on_error(&cache_key, &error)
+                    .await
                 {
                     return Ok(result);
                 }
@@ -1861,8 +1948,9 @@ impl Peer<RoleClient> {
                         .await;
                     return Err(error);
                 }
-                if let Some(ServerResult::ListResourcesResult(result)) =
-                    self.stale_cached_response(&cache_key).await
+                if let Some(ServerResult::ListResourcesResult(result)) = self
+                    .stale_cached_response_on_error(&cache_key, &error)
+                    .await
                 {
                     return Ok(result);
                 }
@@ -1914,8 +2002,9 @@ impl Peer<RoleClient> {
                         .await;
                     return Err(error);
                 }
-                if let Some(ServerResult::ListResourceTemplatesResult(result)) =
-                    self.stale_cached_response(&cache_key).await
+                if let Some(ServerResult::ListResourceTemplatesResult(result)) = self
+                    .stale_cached_response_on_error(&cache_key, &error)
+                    .await
                 {
                     return Ok(result);
                 }
@@ -1973,8 +2062,9 @@ impl Peer<RoleClient> {
                     self.invalidate_tool_cache().await;
                     return Err(error);
                 }
-                if let Some(ServerResult::ListToolsResult(result)) =
-                    self.stale_cached_response(&cache_key).await
+                if let Some(ServerResult::ListToolsResult(result)) = self
+                    .stale_cached_response_on_error(&cache_key, &error)
+                    .await
                 {
                     return Ok(result);
                 }
@@ -2949,6 +3039,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cache_hit_and_miss_can_share_a_read_lock() {
+        use std::{pin::pin, task::Poll};
+
+        let peer = disconnected_peer();
+        peer.set_response_cache_config(
+            ClientCacheConfig::default().with_serve_stale_on_error(false),
+        )
+        .await;
+        let key = list_response_cache_key(TOOL_LIST_CACHE_PREFIX, &None);
+        let result = tools_result(Some(60_000), Some(CacheScope::Public));
+        peer.cache_response(
+            key.clone(),
+            ServerResult::ListToolsResult(result.clone()),
+            result.ttl_ms,
+            result.cache_scope,
+        )
+        .await;
+
+        let _read_guard = peer.response_cache.read().await;
+        assert!(matches!(
+            futures::poll!(pin!(peer.cached_response(&key))),
+            Poll::Ready(Some(ServerResult::ListToolsResult(_)))
+        ));
+        assert!(matches!(
+            futures::poll!(pin!(peer.cached_response("missing"))),
+            Poll::Ready(None)
+        ));
+    }
+
+    #[tokio::test]
     async fn cached_page_reports_the_time_left_until_expiry() {
         let peer = disconnected_peer();
         let key = list_response_cache_key(TOOL_LIST_CACHE_PREFIX, &None);
@@ -3458,5 +3578,64 @@ mod list_page_cap_tests {
         .await
         .expect("finishing exactly on the last allowed page must succeed");
         assert_eq!(result.items.len(), 2);
+    }
+
+    #[test]
+    fn stale_fallback_predicate_only_allows_availability_failures() {
+        assert!(is_stale_fallback_eligible(&ServiceError::TransportClosed));
+        assert!(is_stale_fallback_eligible(&ServiceError::Timeout {
+            timeout: std::time::Duration::from_secs(1),
+        }));
+        let generic_transport = ServiceError::TransportSend(DynamicTransportError::from_parts(
+            "test-transport",
+            std::any::TypeId::of::<()>(),
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "connection reset",
+            )),
+        ));
+        assert!(is_stale_fallback_eligible(&generic_transport));
+        assert!(!should_invalidate_cache_on_error(&generic_transport));
+
+        let mcp_err = ServiceError::McpError(ErrorData::resource_not_found("missing", None));
+        assert!(!is_stale_fallback_eligible(&mcp_err));
+        assert!(should_invalidate_cache_on_error(&mcp_err));
+
+        assert!(!is_stale_fallback_eligible(
+            &ServiceError::UnexpectedResponse
+        ));
+        assert!(!should_invalidate_cache_on_error(
+            &ServiceError::UnexpectedResponse
+        ));
+
+        let cancelled = ServiceError::Cancelled { reason: None };
+        assert!(!is_stale_fallback_eligible(&cancelled));
+        assert!(!should_invalidate_cache_on_error(&cancelled));
+
+        #[cfg(feature = "transport-streamable-http-client")]
+        {
+            use crate::transport::streamable_http_client::{
+                AuthRequiredError, InsufficientScopeError,
+            };
+
+            let err_401 = ServiceError::TransportSend(DynamicTransportError::from_parts(
+                "http",
+                std::any::TypeId::of::<()>(),
+                Box::new(AuthRequiredError::new("Bearer".to_string())),
+            ));
+            assert!(!is_stale_fallback_eligible(&err_401));
+            assert!(should_invalidate_cache_on_error(&err_401));
+
+            let err_403 = ServiceError::TransportSend(DynamicTransportError::from_parts(
+                "http",
+                std::any::TypeId::of::<()>(),
+                Box::new(InsufficientScopeError::new(
+                    "Bearer error=\"insufficient_scope\"".to_string(),
+                    Some("read".to_string()),
+                )),
+            ));
+            assert!(!is_stale_fallback_eligible(&err_403));
+            assert!(should_invalidate_cache_on_error(&err_403));
+        }
     }
 }

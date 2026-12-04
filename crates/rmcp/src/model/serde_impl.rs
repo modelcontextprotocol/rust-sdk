@@ -38,8 +38,20 @@ pub(crate) mod json_float {
     pub(crate) fn option_f32<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<f32>, D::Error> {
-        // serde_json also reads an `f32` field as `f64` and narrows it with `as`.
-        Ok(option_f64(deserializer)?.map(|value| value as f32))
+        // serde_json also reads an `f32` field as `f64` and narrows it with `as`,
+        // which turns a number beyond `f32` into an infinity.
+        option_f64(deserializer)?
+            .map(|value| {
+                let narrowed = value as f32;
+                if narrowed.is_finite() {
+                    Ok(narrowed)
+                } else {
+                    Err(D::Error::custom(format_args!(
+                        "number out of range: {value}"
+                    )))
+                }
+            })
+            .transpose()
     }
 }
 
@@ -112,6 +124,8 @@ struct Proxy<'a, M, P> {
 #[derive(Serialize, Deserialize)]
 struct ProxyOptionalParam<'a, M, P> {
     method: M,
+    // JSON-RPC 2.0 allows `params` to be omitted, but not to be `null`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     params: Option<WithMeta<'a, P>>,
 }
 
@@ -502,8 +516,9 @@ mod test {
     use serde_json::json;
 
     use crate::model::{
-        CallToolRequest, CallToolRequestParams, CustomRequest, Extensions, InitializedNotification,
-        ListToolsRequest, NotificationMetaObject, PingRequest, RequestMetaObject,
+        CallToolRequest, CallToolRequestParams, CustomNotification, CustomRequest, Extensions,
+        InitializedNotification, ListToolsRequest, NotificationMetaObject, PingRequest,
+        RequestMetaObject,
     };
 
     #[test]
@@ -764,6 +779,36 @@ mod test {
         assert!(
             value.get("params").is_none(),
             "meta-less no-param requests must keep the historical wire shape: {value}"
+        );
+    }
+
+    #[test]
+    fn test_custom_request_and_notification_without_params_omit_params_key() {
+        // JSON-RPC 2.0 lets `params` be omitted but not be `null`, and the
+        // MCP schema types it as an object; peers such as the TypeScript SDK
+        // reject `"params": null`.
+        let req = CustomRequest::new("custom/no-params", None);
+        let value = serde_json::to_value(&req).unwrap();
+        assert!(value.get("params").is_none(), "unexpected params: {value}");
+
+        let notification = CustomNotification::new("notifications/custom", None);
+        let value = serde_json::to_value(&notification).unwrap();
+        assert!(value.get("params").is_none(), "unexpected params: {value}");
+
+        // A message received without params is sent on the same way.
+        let req: CustomRequest =
+            serde_json::from_value(json!({ "method": "custom/no-params" })).unwrap();
+        assert_eq!(req.params, None);
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            json!({ "method": "custom/no-params" })
+        );
+
+        // Explicit params, including an empty object, are still sent.
+        let req = CustomRequest::new("custom/empty", Some(json!({})));
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            json!({ "method": "custom/empty", "params": {} })
         );
     }
 
@@ -1041,6 +1086,38 @@ mod test {
             }
             for key in ["minimum", "maximum", "default"] {
                 rejects::<NumberSchema>(&format!(r#"{{"type":"number","{key}":{n}}}"#));
+            }
+        }
+
+        #[test]
+        fn call_tool_params_rejects_explicit_null_fields() {
+            let omitted: crate::model::CallToolRequestParams =
+                decode(r#"{"name":"optional_tool"}"#);
+            assert_eq!(omitted.arguments, None);
+            assert_eq!(omitted.input_responses, None);
+            assert_eq!(omitted.request_state, None);
+
+            rejects::<crate::model::CallToolRequestParams>(
+                r#"{"name":"optional_tool","arguments":null}"#,
+            );
+            rejects::<crate::model::CallToolRequestParams>(
+                r#"{"name":"optional_tool","inputResponses":null}"#,
+            );
+            rejects::<crate::model::CallToolRequestParams>(
+                r#"{"name":"optional_tool","requestState":null}"#,
+            );
+        }
+
+        #[test]
+        fn f32_fields_reject_a_number_beyond_f32() {
+            for n in ["1e39", "-1e39"] {
+                rejects::<Annotations>(&format!(r#"{{"priority":{n}}}"#));
+                rejects::<CreateMessageRequestParams>(&format!(
+                    r#"{{"messages":[],"maxTokens":1,"temperature":{n}}}"#
+                ));
+                for key in ["costPriority", "speedPriority", "intelligencePriority"] {
+                    rejects::<ModelPreferences>(&format!(r#"{{"{key}":{n}}}"#));
+                }
             }
         }
     }

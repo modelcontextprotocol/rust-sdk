@@ -854,17 +854,35 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         pending_stream_response_ids.take(&id)
     }
 
+    async fn forward_server_message(
+        context: &mut super::worker::WorkerContext<Self>,
+        mut message: ServerJsonRpcMessage,
+        tool_header_cache: &mut HashMap<String, Arc<JsonObject>>,
+        version: &ProtocolVersion,
+    ) -> Result<(), WorkerQuitReason<StreamableHttpError<C::Error>>> {
+        cache_tools_from_response(tool_header_cache, &mut message, version);
+        context.send_to_handler(message).await
+    }
+
     async fn drain_queued_stream_messages(
         sse_worker_rx: &mut tokio::sync::mpsc::Receiver<ServerJsonRpcMessage>,
         context: &mut super::worker::WorkerContext<Self>,
         pending_stream_response_ids: &mut HashSet<RequestId>,
+        tool_header_cache: &mut HashMap<String, Arc<JsonObject>>,
+        negotiated_version: &ProtocolVersion,
     ) -> Result<(), WorkerQuitReason<StreamableHttpError<C::Error>>> {
         loop {
             match sse_worker_rx.try_recv() {
                 Ok(message) => {
                     let _ =
                         Self::clear_stream_response_pending(pending_stream_response_ids, &message);
-                    context.send_to_handler(message).await?;
+                    Self::forward_server_message(
+                        context,
+                        message,
+                        tool_header_cache,
+                        negotiated_version,
+                    )
+                    .await?;
                 }
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return Ok(()),
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Ok(()),
@@ -1436,6 +1454,8 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                             &mut sse_worker_rx,
                             &mut context,
                             &mut pending_stream_response_ids,
+                            &mut tool_header_cache,
+                            &negotiated_version,
                         )
                         .await?;
                         Self::fail_pending_responses_except_retries(
@@ -1828,13 +1848,14 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                             tracing::trace!("client message accepted");
                             Ok(())
                         }
-                        Ok(StreamableHttpPostResponse::Json(mut message, ..)) => {
-                            cache_tools_from_response(
+                        Ok(StreamableHttpPostResponse::Json(message, ..)) => {
+                            Self::forward_server_message(
+                                &mut context,
+                                message,
                                 &mut tool_header_cache,
-                                &mut message,
                                 &version,
-                            );
-                            context.send_to_handler(message).await?;
+                            )
+                            .await?;
                             Ok(())
                         }
                         Ok(StreamableHttpPostResponse::Sse(stream, ..)) => {
@@ -1908,7 +1929,7 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                     }
                     let _ = responder.send(send_result);
                 }
-                Event::ServerMessage(mut json_rpc_message) => {
+                Event::ServerMessage(json_rpc_message) => {
                     // Match against all pending requests, not just open response streams.
                     if let Some(request_id) = Self::clear_stream_response_pending(
                         &mut pending_stream_response_ids,
@@ -1916,13 +1937,14 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                     ) {
                         drop(request_stream_cancellations.remove(&request_id));
                     }
-                    cache_tools_from_response(
+                    if let Err(e) = Self::forward_server_message(
+                        &mut context,
+                        json_rpc_message,
                         &mut tool_header_cache,
-                        &mut json_rpc_message,
                         &negotiated_version,
-                    );
-                    // send the message to the handler
-                    if let Err(e) = context.send_to_handler(json_rpc_message).await {
+                    )
+                    .await
+                    {
                         break 'main_loop Err(e);
                     }
                 }
@@ -1934,6 +1956,8 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                             &mut sse_worker_rx,
                             &mut context,
                             &mut pending_stream_response_ids,
+                            &mut tool_header_cache,
+                            &negotiated_version,
                         )
                         .await?;
                         let cancelled = request_stream_cancellations
@@ -2427,9 +2451,11 @@ mod tests {
     use super::*;
     use crate::{
         model::{
-            GetExtensions, ListToolsResult, NumberOrString, ServerRequest, ServerResult, Tool,
+            CallToolRequest, CallToolRequestParams, GetExtensions, ListToolsResult, NumberOrString,
+            ServerRequest, ServerResult, Tool,
         },
         service::InboundStreamOrigin,
+        transport::worker::WorkerContext,
     };
 
     #[test]
@@ -2785,6 +2811,51 @@ mod tests {
             name,
             Arc::new(schema.as_object().expect("object schema").clone()),
         )
+    }
+
+    #[tokio::test]
+    async fn drained_tools_list_supplies_param_header() {
+        let (sse_tx, mut sse_rx) = tokio::sync::mpsc::channel(1);
+        let (handler_tx, mut handler_rx) = tokio::sync::mpsc::channel(1);
+        let mut context = WorkerContext::for_test(handler_tx);
+        let id = RequestId::Number(1);
+        let mut pending = HashSet::from([id.clone()]);
+        let mut cache = HashMap::new();
+        let version = ProtocolVersion::V_2026_07_28;
+        let annotated = tool(
+            "annotated",
+            json!({"type": "string", "x-mcp-header": "Value"}),
+        );
+        sse_tx
+            .try_send(ServerJsonRpcMessage::response(
+                ServerResult::ListToolsResult(ListToolsResult::with_all_items(vec![annotated])),
+                id,
+            ))
+            .expect("queue the tools/list reply");
+
+        StreamableHttpClientWorker::<StatelessReconnectClient>::drain_queued_stream_messages(
+            &mut sse_rx,
+            &mut context,
+            &mut pending,
+            &mut cache,
+            &version,
+        )
+        .await
+        .expect("drain the queued reply");
+        handler_rx.try_recv().expect("forward the tools/list reply");
+
+        let arguments = JsonObject::from_iter([("value".to_owned(), json!("north"))]);
+        let call = ClientJsonRpcMessage::request(
+            ClientRequest::CallToolRequest(CallToolRequest::new(
+                CallToolRequestParams::new("annotated").with_arguments(arguments),
+            )),
+            RequestId::Number(2),
+        );
+        let headers = build_request_headers(&HashMap::new(), &call, &cache, &version);
+        assert_eq!(
+            headers.get(&HeaderName::from_static("mcp-param-value")),
+            Some(&HeaderValue::from_static("north")),
+        );
     }
 
     #[test]

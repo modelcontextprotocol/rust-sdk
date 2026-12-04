@@ -78,6 +78,106 @@ fn invalid_handler_result(error: impl std::fmt::Display) -> McpError {
     McpError::internal_error(format!("handler returned an invalid result: {error}"), None)
 }
 
+pub(crate) fn shape_result_for_protocol_version(
+    result: Result<ServerResult, McpError>,
+    protocol_version: Option<&ProtocolVersion>,
+) -> Result<ServerResult, McpError> {
+    // ISO `YYYY-MM-DD` versions compare lexically the same as chronologically.
+    let is_2026_07_28_or_later = protocol_version
+        .is_some_and(|version| version.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
+    let result = result.and_then(|mut result| {
+        if matches!(result, ServerResult::InputRequiredResult(_)) && !is_2026_07_28_or_later {
+            Err(McpError::invalid_request(
+                "InputRequiredResult requires negotiated protocol version 2026-07-28 or newer",
+                None,
+            ))
+        } else {
+            // 2026-07-28 requires caching hints on cacheable results; older
+            // peers keep the legacy shape without them, without
+            // `resultType: "complete"` and without non-object tool output
+            // (SEP-2106).
+            if is_2026_07_28_or_later {
+                result.fill_missing_cache_hints();
+            } else {
+                result.strip_result_type_for_legacy_peer();
+                result.strip_cache_hints_for_legacy_peer();
+                result.strip_non_object_output_for_legacy_peer();
+            }
+            Ok(result)
+        }
+    });
+
+    // Peers on 2026-07-28+ get the standard INVALID_PARAMS code for
+    // resource-not-found; older peers keep RESOURCE_NOT_FOUND.
+    result.map_err(|mut error| {
+        if is_2026_07_28_or_later && error.code == ErrorCode::RESOURCE_NOT_FOUND {
+            error.code = ErrorCode::INVALID_PARAMS;
+        }
+        error
+    })
+}
+
+/// Validates the protocol version and `_meta` of a request other than
+/// `initialize`, and returns whether that `_meta` has to be self-contained.
+pub(crate) fn validate_request_meta<S: Service<RoleServer>>(
+    service: &S,
+    context: &RequestContext<RoleServer>,
+    is_discover: bool,
+) -> Result<bool, McpError> {
+    let requested_version = context.meta.protocol_version();
+    if let Some(requested_version) = requested_version.as_ref() {
+        let supported_versions = service.supported_protocol_versions();
+        if !supported_versions.contains(requested_version) {
+            return Err(McpError::unsupported_protocol_version(
+                requested_version.clone(),
+                &supported_versions,
+            ));
+        }
+    }
+    // Self-contained metadata is required only when the request itself uses
+    // the inline lifecycle: a discover opener, a session that started without
+    // `initialize`, or a request that declares 2026-07-28+ in its own _meta.
+    // Sessions that negotiated via `initialize` (or `serve_directly`) keep the
+    // session model and may omit per-request metadata.
+    let requires_request_metadata = is_discover
+        || context.peer.request_metadata_required()
+        || requested_version
+            .as_ref()
+            .is_some_and(|version| version.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
+    if requires_request_metadata {
+        // Inline lifecycle requests are defined by the 2026-07-28 protocol.
+        // Validate that lifecycle contract even when a request selects an
+        // older application protocol version.
+        let missing = context
+            .meta
+            .missing_required_keys(&ProtocolVersion::V_2026_07_28);
+        if !missing.is_empty() {
+            return Err(McpError::invalid_params(
+                format!(
+                    "request _meta is missing or has malformed required fields: {}",
+                    missing.join(", ")
+                ),
+                None,
+            ));
+        }
+    }
+    Ok(requires_request_metadata)
+}
+
+/// SEP-2663: a client that did not declare the tasks capability cannot parse
+/// a task handle, so a handler that returns one anyway is refused.
+pub(crate) fn reject_undeclared_task(
+    response: &CallToolResponse,
+    client_declared_tasks: bool,
+) -> Result<(), McpError> {
+    if matches!(response, CallToolResponse::Task(_)) && !client_declared_tasks {
+        return Err(McpError::missing_required_client_capability(
+            ClientCapabilities::builder().enable_tasks().build(),
+        ));
+    }
+    Ok(())
+}
+
 impl<H: ServerHandler> Service<RoleServer> for H {
     async fn handle_request(
         &self,
@@ -86,49 +186,12 @@ impl<H: ServerHandler> Service<RoleServer> for H {
     ) -> Result<<RoleServer as ServiceRole>::Resp, McpError> {
         // `context` is moved into the dispatch below, so read the negotiated version first.
         let protocol_version = context.protocol_version();
-        // ISO `YYYY-MM-DD` versions compare lexically the same as chronologically.
-        let is_2026_07_28_or_later = protocol_version
-            .as_ref()
-            .is_some_and(|v| v.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
-        let requested_version = context.meta.protocol_version();
-        let uses_inline_negotiation = !matches!(&request, ClientRequest::InitializeRequest(_));
-        if uses_inline_negotiation && let Some(requested_version) = requested_version.as_ref() {
-            let supported_versions = self.supported_protocol_versions();
-            if !supported_versions.contains(requested_version) {
-                return Err(McpError::unsupported_protocol_version(
-                    requested_version.clone(),
-                    &supported_versions,
-                ));
-            }
-        }
-        // Self-contained metadata is required only when the request itself uses
-        // the inline lifecycle: a discover opener, a session that started without
-        // `initialize`, or a request that declares 2026-07-28+ in its own _meta.
-        // Sessions that negotiated via `initialize` (or `serve_directly`) keep the
-        // session model and may omit per-request metadata.
-        let requires_request_metadata = uses_inline_negotiation
-            && (matches!(&request, ClientRequest::DiscoverRequest(_))
-                || context.peer.request_metadata_required()
-                || requested_version.as_ref().is_some_and(|version| {
-                    version.as_str() >= ProtocolVersion::V_2026_07_28.as_str()
-                }));
-        if requires_request_metadata {
-            // Inline lifecycle requests are defined by the 2026-07-28 protocol.
-            // Validate that lifecycle contract even when a request selects an
-            // older application protocol version.
-            let missing = context
-                .meta
-                .missing_required_keys(&ProtocolVersion::V_2026_07_28);
-            if !missing.is_empty() {
-                return Err(McpError::invalid_params(
-                    format!(
-                        "request _meta is missing or has malformed required fields: {}",
-                        missing.join(", ")
-                    ),
-                    None,
-                ));
-            }
-        }
+        let requires_request_metadata = !matches!(&request, ClientRequest::InitializeRequest(_))
+            && validate_request_meta(
+                self,
+                &context,
+                matches!(&request, ClientRequest::DiscoverRequest(_)),
+            )?;
         let legacy_request =
             uses_legacy_lifecycle(protocol_version.as_ref(), requires_request_metadata);
         let result = match request {
@@ -151,10 +214,15 @@ impl<H: ServerHandler> Service<RoleServer> for H {
                 .complete(request.params, context)
                 .await
                 .map(ServerResult::CompleteResult),
-            ClientRequest::SetLevelRequest(request) => self
-                .set_level(request.params, context)
-                .await
-                .map(ServerResult::empty),
+            ClientRequest::SetLevelRequest(request) => {
+                if !legacy_request {
+                    Err(McpError::method_not_found::<SetLevelRequestMethod>())
+                } else {
+                    self.set_level(request.params, context)
+                        .await
+                        .map(ServerResult::empty)
+                }
+            }
             ClientRequest::GetPromptRequest(request) => self
                 .get_prompt(request.params, context)
                 .await
@@ -236,15 +304,7 @@ impl<H: ServerHandler> Service<RoleServer> for H {
                     .client_capabilities()
                     .is_some_and(|caps| caps.supports_tasks());
                 let response = self.call_tool(request.params, context).await?;
-                // SEP-2663: the server MUST NOT return CreateTaskResult unless
-                // the request declared the tasks extension capability. Guard
-                // against handlers that fail to check before materializing a
-                // task; such clients cannot parse a task handle.
-                if matches!(response, CallToolResponse::Task(_)) && !client_declared_tasks {
-                    return Err(McpError::missing_required_client_capability(
-                        ClientCapabilities::builder().enable_tasks().build(),
-                    ));
-                }
+                reject_undeclared_task(&response, client_declared_tasks)?;
                 Ok(ServerResult::from(response))
             }
             ClientRequest::ListToolsRequest(request) => self
@@ -305,36 +365,7 @@ impl<H: ServerHandler> Service<RoleServer> for H {
                     .map(ServerResult::ListResourcesResult)
             }
         };
-        let result = result.and_then(|mut result| {
-            if matches!(result, ServerResult::InputRequiredResult(_)) && !is_2026_07_28_or_later {
-                Err(McpError::invalid_request(
-                    "InputRequiredResult requires negotiated protocol version 2026-07-28 or newer",
-                    None,
-                ))
-            } else {
-                // 2026-07-28 requires caching hints on cacheable results; older
-                // peers keep the legacy shape without them, without
-                // `resultType: "complete"` and without non-object tool output
-                // (SEP-2106).
-                if is_2026_07_28_or_later {
-                    result.fill_missing_cache_hints();
-                } else {
-                    result.strip_result_type_for_legacy_peer();
-                    result.strip_cache_hints_for_legacy_peer();
-                    result.strip_non_object_output_for_legacy_peer();
-                }
-                Ok(result)
-            }
-        });
-
-        // Peers on 2026-07-28+ get the standard INVALID_PARAMS code for
-        // resource-not-found; older peers keep RESOURCE_NOT_FOUND.
-        result.map_err(|mut error| {
-            if is_2026_07_28_or_later && error.code == ErrorCode::RESOURCE_NOT_FOUND {
-                error.code = ErrorCode::INVALID_PARAMS;
-            }
-            error
-        })
+        shape_result_for_protocol_version(result, protocol_version.as_ref())
     }
 
     async fn handle_notification(

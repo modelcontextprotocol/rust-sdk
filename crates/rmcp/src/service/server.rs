@@ -51,6 +51,46 @@ impl ServiceRole for RoleServer {
         }
     }
 
+    fn outbound_progress_token(notification: &Self::Not) -> Option<crate::model::ProgressToken> {
+        match notification {
+            ServerNotification::ProgressNotification(notification) => {
+                Some(notification.params.progress_token.clone())
+            }
+            ServerNotification::CustomNotification(notification) => {
+                super::custom_progress_token(notification)
+            }
+            _ => None,
+        }
+    }
+
+    fn validate_peer_request(peer_request: &Self::PeerReq) -> Result<(), ErrorData> {
+        use serde::Deserialize as _;
+
+        use crate::model::{CallToolRequestMethod, CallToolRequestParams, ConstString as _};
+
+        if let ClientRequest::CustomRequest(request) = peer_request
+            && request.method == CallToolRequestMethod::VALUE
+        {
+            let detail = match &request.params {
+                Some(params) => ["arguments", "inputResponses", "requestState"]
+                    .into_iter()
+                    .find(|&field| params.get(field) == Some(&serde_json::Value::Null))
+                    .map(|field| format!("null value not allowed for field `{field}`"))
+                    .or_else(|| {
+                        CallToolRequestParams::deserialize(params)
+                            .err()
+                            .map(|err| err.to_string())
+                    }),
+                None => Some("missing params object for tools/call".to_string()),
+            };
+            return Err(ErrorData::invalid_params(
+                "invalid parameters for tools/call",
+                detail.map(|message| serde_json::json!({ "detail": message })),
+            ));
+        }
+        Ok(())
+    }
+
     fn enforce_outbound_request(peer: &Peer<Self>) -> Result<(), ServiceError> {
         // Same order as `RequestContext::protocol_version`: the version the
         // current request names wins. Outside a handler, fall back to the version
@@ -669,6 +709,16 @@ where
                     VecDeque::from([ClientJsonRpcMessage::request(request, id)]),
                     ct,
                 ));
+            }
+            // Notifications carry no response obligation, and before the first
+            // request there is nothing for one to act on (no in-flight requests to
+            // cancel or report progress for), so drop it and keep waiting for the
+            // committing request instead of ending the session.
+            ClientJsonRpcMessage::Notification(notification) => {
+                tracing::debug!(
+                    notification = ?notification.notification,
+                    "dropping a client notification received before the first request"
+                );
             }
             other => {
                 return Err(ServerInitializeError::ExpectedInitializeRequest(Some(

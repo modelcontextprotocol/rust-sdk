@@ -1,7 +1,10 @@
 use std::{marker::PhantomData, sync::Arc};
 
 use futures::SinkExt;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{DeserializeOwned, DeserializeSeed, Error as _, MapAccess, Visitor},
+};
 use thiserror::Error;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader},
@@ -14,7 +17,7 @@ use tokio_util::{
 
 use super::{IntoTransport, Transport};
 use crate::{
-    model::ErrorData,
+    model::{ErrorData, RequestId},
     service::{RxJsonRpcMessage, ServiceRole, TxJsonRpcMessage},
 };
 
@@ -48,6 +51,11 @@ where
 
 pub type TransportWriter<Role, W> = FramedWrite<W, JsonRpcMessageCodec<TxJsonRpcMessage<Role>>>;
 
+/// How long [`AsyncRwTransport`]'s `close` waits for the rest of an abandoned frame to be written
+/// (best effort: a peer that is not reading within this time still gets a partial line). It also
+/// delays closing the output, e.g. a child process's stdin, by up to this long when bytes are left.
+const CLOSE_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Default cap on the size of a single incoming line (one JSON-RPC message) for
 /// [`AsyncRwTransport`].
 ///
@@ -57,6 +65,19 @@ pub type TransportWriter<Role, W> = FramedWrite<W, JsonRpcMessageCodec<TxJsonRpc
 /// HTTP is also acceptable over stdio.
 pub const DEFAULT_MAX_LINE_LENGTH: usize = 16 * 1024 * 1024;
 
+/// Maximum prefix retained while draining an oversized line. A small prefix is
+/// enough to recover the conventional early `id` and `method` fields without
+/// undermining the line-length bound.
+const OVERSIZED_LINE_PREFIX_LENGTH: usize = 8 * 1024;
+
+/// Maximum bytes buffered for a late top-level response `id` while draining an
+/// oversized line.
+const MAX_OVERSIZED_RESPONSE_ID_BYTES: usize = 256;
+
+/// Maximum bytes buffered for a top-level JSON key (including quotes and
+/// escapes) in [`OversizedResponseScanner`].
+const MAX_OVERSIZED_KEY_BYTES: usize = 64;
+
 pub struct AsyncRwTransport<Role: ServiceRole, R: AsyncRead, W: AsyncWrite> {
     read: BufReader<R>,
     line_buf: Vec<u8>,
@@ -65,13 +86,20 @@ pub struct AsyncRwTransport<Role: ServiceRole, R: AsyncRead, W: AsyncWrite> {
     /// newline is seen. Lives on the struct rather than in `read_line` because
     /// `receive` is polled inside a `select!` and can be cancelled mid-discard.
     discarding: bool,
+    /// Bounded prefix of the oversized line currently being discarded. This
+    /// also lives across cancelled `receive` calls so a correlatable request
+    /// can still receive an Invalid Request response after the line is drained.
+    oversized_line_prefix: Vec<u8>,
+    /// O(1)-memory scanner that tracks a top-level response `id` across the
+    /// discarded tail when `result`/`error` precedes `id`.
+    oversized_response_scanner: OversizedResponseScanner,
     write: Arc<Mutex<Option<TransportWriter<Role, W>>>>,
     pending_error_response: Option<PendingErrorResponse>,
     _role: PhantomData<fn() -> Role>,
 }
 
 enum PendingErrorResponse {
-    Queue,
+    Queue(Option<RequestId>),
     Flush,
 }
 
@@ -80,10 +108,20 @@ enum LineRead {
     /// A whole `\n`-terminated line is in `line_buf`.
     Line,
     /// The line exceeded `max_line_length`; it has been dropped.
-    Oversized,
+    Oversized(Option<OversizedMessage>),
     /// The peer closed the stream.
     Eof,
     Io(std::io::Error),
+}
+
+/// Correlatable identity recovered from the retained prefix of an oversized line.
+#[derive(Debug, PartialEq, Eq)]
+enum OversizedMessage {
+    /// A request with a complete `id` and `method`; reply with `-32600 Invalid request`.
+    Request(RequestId),
+    /// A response (`result` or `error`) with a complete `id`; surface an error to
+    /// the local caller waiting on that `id` without writing back to the peer.
+    Response(RequestId),
 }
 
 impl<Role: ServiceRole, R, W> AsyncRwTransport<Role, R, W>
@@ -102,6 +140,8 @@ where
             line_buf: Vec::new(),
             max_line_length: DEFAULT_MAX_LINE_LENGTH,
             discarding: false,
+            oversized_line_prefix: Vec::new(),
+            oversized_response_scanner: OversizedResponseScanner::default(),
             write,
             pending_error_response: None,
             _role: PhantomData,
@@ -110,11 +150,16 @@ where
 
     /// Override the maximum size of a single incoming line.
     ///
-    /// Defaults to [`DEFAULT_MAX_LINE_LENGTH`]. Lines longer than this are
-    /// dropped and logged rather than buffered, and the connection stays open.
+    /// Defaults to [`DEFAULT_MAX_LINE_LENGTH`]. Lines are logged as soon as they
+    /// exceed this limit and the rest of the line is discarded without buffering.
+    /// The connection stays open.
     /// `usize::MAX` restores the previous unbounded behaviour. Must be greater
     /// than zero: with `0` every line is dropped.
     pub fn with_max_line_length(mut self, max_line_length: usize) -> Self {
+        debug_assert!(
+            max_line_length > 0,
+            "max_line_length must be greater than zero"
+        );
         self.max_line_length = max_line_length;
         self
     }
@@ -151,11 +196,27 @@ where
 
                 if self.discarding {
                     // Still dropping the tail of a line already rejected.
+                    self.oversized_response_scanner.feed(&available[..take]);
                     (
                         take,
                         newline.map(|_| Step::EndDiscard).unwrap_or(Step::More),
                     )
                 } else if self.line_buf.len().saturating_add(take) > self.max_line_length {
+                    tracing::error!(
+                        max_line_length = self.max_line_length,
+                        "Incoming message exceeded the maximum line length, discarding it"
+                    );
+                    let prefix_length = OVERSIZED_LINE_PREFIX_LENGTH.min(self.max_line_length);
+                    self.oversized_line_prefix.clear();
+                    self.oversized_line_prefix.extend_from_slice(
+                        &self.line_buf[..self.line_buf.len().min(prefix_length)],
+                    );
+                    let remaining = prefix_length - self.oversized_line_prefix.len();
+                    self.oversized_line_prefix
+                        .extend_from_slice(&available[..take.min(remaining)]);
+                    self.oversized_response_scanner = OversizedResponseScanner::default();
+                    self.oversized_response_scanner.feed(&self.line_buf);
+                    self.oversized_response_scanner.feed(&available[..take]);
                     self.line_buf.clear();
                     (
                         take,
@@ -183,13 +244,403 @@ where
             match step {
                 Step::Line => return LineRead::Line,
                 Step::More => {}
-                Step::EndDiscard => self.discarding = false,
-                Step::Oversized => return LineRead::Oversized,
+                Step::EndDiscard => {
+                    self.discarding = false;
+                    return LineRead::Oversized(self.finish_oversized_line());
+                }
+                Step::Oversized => {
+                    return LineRead::Oversized(self.finish_oversized_line());
+                }
                 Step::OversizedNeedsDiscard => {
                     self.discarding = true;
-                    return LineRead::Oversized;
                 }
             }
+        }
+    }
+
+    fn finish_oversized_line(&mut self) -> Option<OversizedMessage> {
+        let message = oversized_message_from_prefix(&self.oversized_line_prefix);
+        self.oversized_line_prefix.clear();
+        let scanner = std::mem::take(&mut self.oversized_response_scanner);
+        match message {
+            Some(OversizedMessage::Request(id)) => Some(OversizedMessage::Request(id)),
+            Some(OversizedMessage::Response(_)) | None => {
+                scanner.finish().map(OversizedMessage::Response)
+            }
+        }
+    }
+}
+
+/// Recover a correlatable request or response id from a truncated top-level JSON object.
+///
+/// Check all retained bytes before using an ID. An expected cutoff can follow
+/// complete, delimited `id` and `method` (for requests) or `result`/`error`
+/// (for responses) fields. Definite syntax errors, duplicate fields, and
+/// messages mixing request and response fields keep the line unanswered.
+fn oversized_message_from_prefix(prefix: &[u8]) -> Option<OversizedMessage> {
+    let prefix = prefix.strip_prefix(UTF8_BOM.as_slice()).unwrap_or(prefix);
+    // An incomplete final code point is consistent with a truncated prefix.
+    if std::str::from_utf8(prefix).is_err_and(|error| error.error_len().is_some()) {
+        return None;
+    }
+
+    let mut fields = OversizedPrefixFields::default();
+    let mut deserializer = serde_json::Deserializer::from_slice(prefix);
+    match deserializer
+        .deserialize_map(&mut fields)
+        .and_then(|()| deserializer.end())
+    {
+        Ok(()) => {}
+        Err(error) if error.is_eof() => {
+            // A final comma confirms the pending field even if the prefix ends
+            // before the next key begins.
+            // The parser has already consumed the closing quote of any pending string.
+            if prefix.trim_ascii_end().ends_with(b",") {
+                fields.confirm_pending_field();
+            }
+        }
+        Err(_) => return None,
+    }
+
+    let id = fields.id?;
+    if fields.has_method && !fields.has_response_field {
+        Some(OversizedMessage::Request(id))
+    } else if fields.has_response_field && !fields.has_method {
+        Some(OversizedMessage::Response(id))
+    } else {
+        None
+    }
+}
+
+#[derive(Default)]
+struct OversizedPrefixFields {
+    id: Option<RequestId>,
+    has_method: bool,
+    has_response_field: bool,
+    pending: Option<OversizedPrefixField>,
+}
+
+enum OversizedPrefixField {
+    Id(RequestId),
+    Method,
+}
+
+impl OversizedPrefixFields {
+    fn confirm_pending_field(&mut self) {
+        match self.pending.take() {
+            Some(OversizedPrefixField::Id(id)) => self.id = Some(id),
+            Some(OversizedPrefixField::Method) => self.has_method = true,
+            None => {}
+        }
+    }
+}
+
+impl<'de> Visitor<'de> for &mut OversizedPrefixFields {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON-RPC message object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key_seed(ConfirmFieldBeforeKey(self))? {
+            match key.as_str() {
+                "result" | "error" => {
+                    if self.has_method {
+                        return Err(A::Error::custom(
+                            "JSON-RPC message cannot have both method and response fields",
+                        ));
+                    }
+                    if self.has_response_field {
+                        return Err(A::Error::custom(
+                            "JSON-RPC response cannot have multiple result/error fields",
+                        ));
+                    }
+                    self.has_response_field = true;
+                    let _: serde_json::Value = map.next_value()?;
+                }
+                "id" if self.id.is_some() => return Err(A::Error::duplicate_field("id")),
+                "method" if self.has_method => return Err(A::Error::duplicate_field("method")),
+                "method" if self.has_response_field => {
+                    return Err(A::Error::custom(
+                        "JSON-RPC message cannot have both method and response fields",
+                    ));
+                }
+                "id" => self.pending = Some(OversizedPrefixField::Id(map.next_value()?)),
+                "method" => {
+                    let _: String = map.next_value()?;
+                    self.pending = Some(OversizedPrefixField::Method);
+                }
+                _ => {
+                    // Validate string encoding and escapes even inside fields we do not use.
+                    let _: serde_json::Value = map.next_value()?;
+                }
+            }
+        }
+        self.confirm_pending_field();
+        Ok(())
+    }
+}
+
+struct ConfirmFieldBeforeKey<'a>(&'a mut OversizedPrefixFields);
+
+impl<'de> DeserializeSeed<'de> for ConfirmFieldBeforeKey<'_> {
+    type Value = String;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
+        // A key after the first confirms the preceding comma. Without a
+        // delimiter, a parsed number at EOF could still be part of a longer ID.
+        self.0.confirm_pending_field();
+        String::deserialize(deserializer)
+    }
+}
+
+#[derive(Default)]
+struct OversizedResponseScanner {
+    phase: ScannerPhase,
+    depth: usize,
+    in_string: bool,
+    escape: bool,
+    bom_matched: usize,
+    key_buf: Vec<u8>,
+    key_overflow: bool,
+    id_buf: Vec<u8>,
+    seen_id: bool,
+    has_method: bool,
+    has_response_field: bool,
+    current_field: ScannerField,
+    invalid: bool,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum ScannerPhase {
+    #[default]
+    BeforeRoot,
+    ExpectKeyOrEnd,
+    Key,
+    ExpectColon,
+    Value,
+    Closed,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum ScannerField {
+    #[default]
+    Other,
+    Id,
+}
+
+impl OversizedResponseScanner {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.invalid {
+                return;
+            }
+            self.step(b);
+        }
+    }
+
+    fn finish(self) -> Option<RequestId> {
+        if self.invalid
+            || self.phase != ScannerPhase::Closed
+            || !self.has_response_field
+            || self.has_method
+            || self.id_buf.is_empty()
+        {
+            return None;
+        }
+        serde_json::from_slice::<RequestId>(self.id_buf.trim_ascii()).ok()
+    }
+
+    fn step(&mut self, b: u8) {
+        if self.phase == ScannerPhase::BeforeRoot {
+            if self.bom_matched < UTF8_BOM.len() && b == UTF8_BOM[self.bom_matched] {
+                self.bom_matched += 1;
+                return;
+            }
+            if self.bom_matched > 0 && self.bom_matched < UTF8_BOM.len() {
+                self.invalid = true;
+                return;
+            }
+            if b.is_ascii_whitespace() {
+                return;
+            }
+            if b == b'{' {
+                self.depth = 1;
+                self.phase = ScannerPhase::ExpectKeyOrEnd;
+            } else {
+                self.invalid = true;
+            }
+            return;
+        }
+
+        if self.phase == ScannerPhase::Closed {
+            if !b.is_ascii_whitespace() {
+                self.invalid = true;
+            }
+            return;
+        }
+
+        if self.in_string {
+            if self.phase == ScannerPhase::Value
+                && self.depth == 1
+                && self.current_field == ScannerField::Id
+            {
+                self.push_id_byte(b);
+            } else if self.phase == ScannerPhase::Key && self.depth == 1 {
+                if self.key_buf.len() < MAX_OVERSIZED_KEY_BYTES {
+                    self.key_buf.push(b);
+                } else {
+                    self.key_overflow = true;
+                }
+            }
+
+            if self.escape {
+                self.escape = false;
+            } else if b == b'\\' {
+                self.escape = true;
+            } else if b == b'"' {
+                self.in_string = false;
+                if self.phase == ScannerPhase::Key && self.depth == 1 {
+                    self.finish_key();
+                }
+            }
+            return;
+        }
+
+        match self.phase {
+            ScannerPhase::ExpectKeyOrEnd => {
+                if b.is_ascii_whitespace() {
+                    return;
+                }
+                match b {
+                    b'"' => {
+                        self.in_string = true;
+                        self.key_buf.clear();
+                        self.key_buf.push(b'"');
+                        self.key_overflow = false;
+                        self.phase = ScannerPhase::Key;
+                    }
+                    b'}' => {
+                        self.depth = 0;
+                        self.phase = ScannerPhase::Closed;
+                    }
+                    _ => self.invalid = true,
+                }
+            }
+            ScannerPhase::ExpectColon => {
+                if b.is_ascii_whitespace() {
+                    return;
+                }
+                if b == b':' {
+                    self.phase = ScannerPhase::Value;
+                } else {
+                    self.invalid = true;
+                }
+            }
+            ScannerPhase::Value => {
+                if self.depth == 1 {
+                    match b {
+                        b'"' => {
+                            self.in_string = true;
+                            if self.current_field == ScannerField::Id {
+                                self.push_id_byte(b);
+                            }
+                        }
+                        b'{' | b'[' => {
+                            if self.current_field == ScannerField::Id {
+                                self.invalid = true;
+                            } else {
+                                self.depth += 1;
+                            }
+                        }
+                        b',' => {
+                            if self.current_field == ScannerField::Id
+                                && self.id_buf.trim_ascii().is_empty()
+                            {
+                                self.invalid = true;
+                            } else {
+                                self.current_field = ScannerField::Other;
+                                self.phase = ScannerPhase::ExpectKeyOrEnd;
+                            }
+                        }
+                        b'}' => {
+                            if self.current_field == ScannerField::Id
+                                && self.id_buf.trim_ascii().is_empty()
+                            {
+                                self.invalid = true;
+                            } else {
+                                self.depth = 0;
+                                self.current_field = ScannerField::Other;
+                                self.phase = ScannerPhase::Closed;
+                            }
+                        }
+                        _ => {
+                            if self.current_field == ScannerField::Id {
+                                self.push_id_byte(b);
+                            }
+                        }
+                    }
+                } else {
+                    match b {
+                        b'"' => self.in_string = true,
+                        b'{' | b'[' => self.depth += 1,
+                        b'}' | b']' => self.depth -= 1,
+                        _ => {}
+                    }
+                }
+            }
+            ScannerPhase::BeforeRoot | ScannerPhase::Key | ScannerPhase::Closed => {}
+        }
+    }
+
+    fn finish_key(&mut self) {
+        if self.key_overflow {
+            self.current_field = ScannerField::Other;
+            self.phase = ScannerPhase::ExpectColon;
+            return;
+        }
+        let Ok(key) = serde_json::from_slice::<String>(&self.key_buf) else {
+            self.invalid = true;
+            return;
+        };
+        match key.as_str() {
+            "id" => {
+                if self.seen_id {
+                    self.invalid = true;
+                    return;
+                }
+                self.seen_id = true;
+                self.current_field = ScannerField::Id;
+            }
+            "method" => {
+                if self.has_response_field {
+                    self.invalid = true;
+                    return;
+                }
+                self.has_method = true;
+                self.current_field = ScannerField::Other;
+            }
+            "result" | "error" => {
+                if self.has_method || self.has_response_field {
+                    self.invalid = true;
+                    return;
+                }
+                self.has_response_field = true;
+                self.current_field = ScannerField::Other;
+            }
+            _ => {
+                self.current_field = ScannerField::Other;
+            }
+        }
+        self.phase = ScannerPhase::ExpectColon;
+    }
+
+    fn push_id_byte(&mut self, b: u8) {
+        if self.id_buf.len() < MAX_OVERSIZED_RESPONSE_ID_BYTES {
+            self.id_buf.push(b);
+        } else {
+            self.invalid = true;
         }
     }
 }
@@ -255,10 +706,10 @@ where
             if let Some(state) = self.pending_error_response.as_mut() {
                 let mut write = self.write.lock().await;
                 let framed = write.as_mut()?;
-                if matches!(state, PendingErrorResponse::Queue) {
+                if let PendingErrorResponse::Queue(id) = state {
                     let response = TxJsonRpcMessage::<Role>::error(
                         ErrorData::invalid_request("Invalid request", None),
-                        None,
+                        id.clone(),
                     );
                     if framed.feed(response).await.is_err() {
                         return None;
@@ -281,11 +732,17 @@ where
             // incoming requests under concurrent response load.
             match self.read_line().await {
                 LineRead::Line => {}
-                LineRead::Oversized => {
-                    tracing::error!(
-                        max_line_length = self.max_line_length,
-                        "Incoming message exceeded the maximum line length, discarding it"
-                    );
+                LineRead::Oversized(Some(OversizedMessage::Request(id))) => {
+                    self.pending_error_response = Some(PendingErrorResponse::Queue(Some(id)));
+                    continue;
+                }
+                LineRead::Oversized(Some(OversizedMessage::Response(id))) => {
+                    return Some(RxJsonRpcMessage::<Role>::error(
+                        ErrorData::oversized_message(self.max_line_length),
+                        Some(id),
+                    ));
+                }
+                LineRead::Oversized(None) => {
                     continue;
                 }
                 // EOF. Any bytes still in `line_buf` are an incomplete trailing
@@ -328,7 +785,7 @@ where
                             // real protocol error rather than unparsable input, so surface it with
                             // an Invalid Request response instead of silently dropping it.
                             tracing::debug!("Protocol error on incoming message: {e}");
-                            self.pending_error_response = Some(PendingErrorResponse::Queue);
+                            self.pending_error_response = Some(PendingErrorResponse::Queue(None));
                         }
                     }
                 }
@@ -342,7 +799,15 @@ where
 
     async fn close(&mut self) -> Result<(), Self::Error> {
         let mut write = self.write.lock().await;
-        drop(write.take());
+        // A send whose future was dropped during its flush (the service loop abandons the progress
+        // write of a request the peer cancelled) leaves the rest of its frame buffered, in the
+        // codec or in the writer below it. Flush it before closing, so that the peer gets the
+        // whole line. This is best effort: bounded by CLOSE_FLUSH_TIMEOUT, so that a peer that
+        // stopped reading cannot hold the shutdown, and a write error or the timeout still leaves
+        // the line partial.
+        if let Some(mut framed) = write.take() {
+            let _ = tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, framed.flush()).await;
+        }
         Ok(())
     }
 }
@@ -624,6 +1089,62 @@ mod test {
     use tokio_util::codec::FramedRead;
 
     use super::*;
+
+    #[rstest::rstest]
+    #[case::malformed_value(br#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{"value":]}"#)]
+    #[case::trailing_data(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}[]"#)]
+    #[case::response_field(br#"{"jsonrpc":"2.0","id":1,"method":"ping","result":{}}"#)]
+    #[case::both_result_and_error(
+        br#"{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":-32603,"message":"x"}}"#
+    )]
+    #[case::duplicate_id(br#"{"jsonrpc":"2.0","id":1,"method":"ping","id":2}"#)]
+    #[case::response_key_at_cutoff(br#"{"id":1,"method":"ping","error""#)]
+    #[case::duplicate_method_at_cutoff(br#"{"id":1,"method":"ping","method""#)]
+    #[case::id_without_delimiter(br#"{"method":"ping","id":1 "#)]
+    #[case::method_without_delimiter(br#"{"id":1,"method":"ping""#)]
+    #[case::response_id_without_delimiter(br#"{"result":{},"id":1 "#)]
+    fn oversized_prefix_rejects_malformed_or_ambiguous_json(#[case] prefix: &[u8]) {
+        assert_eq!(oversized_message_from_prefix(prefix), None);
+    }
+
+    #[rstest::rstest]
+    #[case::id_before_partial_key(br#"{"method":"ping","id":1,"par"#)]
+    #[case::method_before_partial_key(br#"{"id":1,"method":"ping","par"#)]
+    #[case::comma_at_cutoff(br#"{"method":"ping","id":1,  "#)]
+    #[case::closing_brace(br#"{"method":"ping","id":1}"#)]
+    fn oversized_prefix_recovers_request_fields_with_confirmed_delimiters(#[case] prefix: &[u8]) {
+        assert_eq!(
+            oversized_message_from_prefix(prefix),
+            Some(OversizedMessage::Request(RequestId::Number(1)))
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::truncated_result_value(br#"{"jsonrpc":"2.0","id":1,"result":{"text":"xxxx"#)]
+    #[case::truncated_error_value(
+        br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"xxxx"#
+    )]
+    #[case::id_after_small_result(br#"{"jsonrpc":"2.0","result":{"ok":true},"id":1,"extra":"#)]
+    #[case::closing_brace(br#"{"jsonrpc":"2.0","id":1,"result":{}}"#)]
+    fn oversized_prefix_recovers_response_fields_with_confirmed_delimiters(#[case] prefix: &[u8]) {
+        assert_eq!(
+            oversized_message_from_prefix(prefix),
+            Some(OversizedMessage::Response(RequestId::Number(1)))
+        );
+    }
+
+    #[test]
+    fn oversized_prefix_accepts_a_truncated_code_point_but_rejects_invalid_utf8() {
+        let mut prefix = b"{\"id\":1,\"method\":\"ping\",\"params\":\"\xe2".to_vec();
+        assert_eq!(
+            oversized_message_from_prefix(&prefix),
+            Some(OversizedMessage::Request(RequestId::Number(1)))
+        );
+
+        prefix.push(b'a');
+        assert_eq!(oversized_message_from_prefix(&prefix), None);
+    }
+
     fn from_async_read<T: DeserializeOwned, R: AsyncRead>(reader: R) -> impl Stream<Item = T> {
         FramedRead::new(reader, JsonRpcMessageCodec::<T>::default()).filter_map(|result| {
             if let Err(e) = &result {

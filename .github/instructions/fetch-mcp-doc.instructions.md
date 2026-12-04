@@ -2,73 +2,101 @@
 applyTo: '**'
 ---
 
-When you need the information about the Model Context Protocol (MCP) specification, you can fetch the latest document from the official MCP website.
+Replace `{revision}` in each URL with the protocol date in `YYYY-MM-DD` format. Use the negotiated revision for compatibility questions or the stable revision in the SDK README for current behavior. The directory below follows the stable layout. For older revisions, look up the topic under the selected date in the [documentation index](https://modelcontextprotocol.io/llms.txt).
 
 # Overall
-#fetch https://modelcontextprotocol.io/specification/2025-06-18.md
+#fetch https://modelcontextprotocol.io/specification/{revision}/index.md
 
 ## Key Changes
-#fetch https://modelcontextprotocol.io/specification/2025-06-18/changelog.md
+#fetch https://modelcontextprotocol.io/specification/{revision}/changelog.md
+
+## Deprecated Features
+#fetch https://modelcontextprotocol.io/specification/{revision}/deprecated.md
 
 ## Architecture
-#fetch https://modelcontextprotocol.io/specification/2025-06-18/architecture.md
+#fetch https://modelcontextprotocol.io/specification/{revision}/architecture/index.md
 
-# BaseProtocol
+# Base Protocol
 ## Overview
-#fetch https://modelcontextprotocol.io/specification/2025-06-18/basic.md
+#fetch https://modelcontextprotocol.io/specification/{revision}/basic/index.md
 
-## Lifecycle
-#fetch https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle.md
+## Versioning and Compatibility
+#fetch https://modelcontextprotocol.io/specification/{revision}/basic/versioning.md
 
-## Transports
-#fetch https://modelcontextprotocol.io/specification/2025-06-18/basic/transports.md
+## Request Patterns
+#fetch https://modelcontextprotocol.io/specification/{revision}/basic/patterns/index.md
 
-## Authorization
-#fetch https://modelcontextprotocol.io/specification/2025-06-18/basic/authorization.md
+### Multi Round-Trip Requests
+#fetch https://modelcontextprotocol.io/specification/{revision}/basic/patterns/mrtr.md
 
-## Security Best Practices
-#fetch https://modelcontextprotocol.io/specification/2025-06-18/basic/security_best_practices.md
+### Subscriptions
+#fetch https://modelcontextprotocol.io/specification/{revision}/basic/patterns/subscriptions.md
 
-## Utilities
 ### Cancellation
-#fetch https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/cancellation.md
-
-### Ping
-#fetch https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/ping.md
+#fetch https://modelcontextprotocol.io/specification/{revision}/basic/patterns/cancellation.md
 
 ### Progress
-#fetch https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/progress.md
+#fetch https://modelcontextprotocol.io/specification/{revision}/basic/patterns/progress.md
+
+## Transports
+#fetch https://modelcontextprotocol.io/specification/{revision}/basic/transports/index.md
+
+### stdio
+#fetch https://modelcontextprotocol.io/specification/{revision}/basic/transports/stdio.md
+
+### Streamable HTTP
+#fetch https://modelcontextprotocol.io/specification/{revision}/basic/transports/streamable-http.md
+
+## Authorization
+#fetch https://modelcontextprotocol.io/specification/{revision}/basic/authorization/index.md
+
+### Authorization Server Discovery
+#fetch https://modelcontextprotocol.io/specification/{revision}/basic/authorization/authorization-server-discovery.md
+
+### Client Registration
+#fetch https://modelcontextprotocol.io/specification/{revision}/basic/authorization/client-registration.md
+
+### Authorization Security Considerations
+#fetch https://modelcontextprotocol.io/specification/{revision}/basic/authorization/security-considerations.md
 
 # Client Features
 ## Roots
-#fetch https://modelcontextprotocol.io/specification/2025-06-18/client/roots.md
+#fetch https://modelcontextprotocol.io/specification/{revision}/client/roots.md
 
 ## Sampling
-#fetch https://modelcontextprotocol.io/specification/2025-06-18/client/sampling.md
+#fetch https://modelcontextprotocol.io/specification/{revision}/client/sampling.md
 
 ## Elicitation
-#fetch https://modelcontextprotocol.io/specification/2025-06-18/client/elicitation.md
+#fetch https://modelcontextprotocol.io/specification/{revision}/client/elicitation.md
 
 # Server Features
 ## Overview
-#fetch https://modelcontextprotocol.io/specification/2025-06-18/server.md
+#fetch https://modelcontextprotocol.io/specification/{revision}/server/index.md
+
+## Discovery
+#fetch https://modelcontextprotocol.io/specification/{revision}/server/discover.md
 
 ## Prompts
-#fetch https://modelcontextprotocol.io/specification/2025-06-18/server/prompts.md
+#fetch https://modelcontextprotocol.io/specification/{revision}/server/prompts.md
 
 ## Resources
-#fetch https://modelcontextprotocol.io/specification/2025-06-18/server/resources.md
+#fetch https://modelcontextprotocol.io/specification/{revision}/server/resources.md
 
 ## Tools
-#fetch https://modelcontextprotocol.io/specification/2025-06-18/server/tools.md
+#fetch https://modelcontextprotocol.io/specification/{revision}/server/tools.md
 
 ## Utilities
+### Caching
+#fetch https://modelcontextprotocol.io/specification/{revision}/server/utilities/caching.md
+
 ### Completion
-#fetch https://modelcontextprotocol.io/specification/2025-06-18/server/utilities/completion.md
+#fetch https://modelcontextprotocol.io/specification/{revision}/server/utilities/completion.md
+
 ### Logging
-#fetch https://modelcontextprotocol.io/specification/2025-06-18/server/utilities/logging.md
+#fetch https://modelcontextprotocol.io/specification/{revision}/server/utilities/logging.md
+
 ### Pagination
-#fetch https://modelcontextprotocol.io/specification/2025-06-18/server/utilities/pagination.md
+#fetch https://modelcontextprotocol.io/specification/{revision}/server/utilities/pagination.md
 
 # Schema Reference
-#fetch https://modelcontextprotocol.io/specification/2025-06-18/schema.md
+#fetch https://modelcontextprotocol.io/specification/{revision}/schema.md
