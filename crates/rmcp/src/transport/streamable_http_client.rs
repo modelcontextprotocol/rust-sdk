@@ -1717,12 +1717,29 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                                 continue;
                             }
                         };
-                        let (initialize_response, new_session_id) = response
-                            .expect_initialized::<C::Error>()
-                            .await
-                            .map_err(WorkerQuitReason::fatal_context(
-                                "process fallback initialize response",
-                            ))?;
+
+                        // A legacy server creates the session before we parse its
+                        // reply. Record it now so the cleanup after the loop deletes
+                        // it if parsing fails.
+                        session_cleanup_info =
+                            response.session_id().map(|session_id| SessionCleanupInfo {
+                                client: self.client.clone(),
+                                uri: config.uri.clone(),
+                                session_id: Arc::from(session_id),
+                                auth_header: config.auth_header.clone(),
+                                protocol_headers: config.custom_headers.clone(),
+                            });
+                        let (initialize_response, new_session_id) =
+                            match response.expect_initialized::<C::Error>().await {
+                                Ok(initialized) => initialized,
+                                Err(error) => {
+                                    break 'main_loop Err(WorkerQuitReason::fatal(
+                                        error,
+                                        "process fallback initialize response",
+                                    ));
+                                }
+                            };
+
                         session_id = new_session_id.map(Arc::from);
                         if session_id.is_none() && !config.allow_stateless {
                             return Err(WorkerQuitReason::fatal(
