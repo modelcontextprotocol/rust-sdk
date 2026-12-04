@@ -873,7 +873,8 @@ pub struct RequestHandle<R: ServiceRole> {
     pub peer: Peer<R>,
     pub id: RequestId,
     pub progress_token: ProgressToken,
-    progress_reset_rx: Option<mpsc::Receiver<()>>,
+    // The weak sender identifies the original watcher if public fields change.
+    progress_reset_rx: Option<(mpsc::Receiver<()>, mpsc::WeakSender<()>)>,
     registration: SharedRequestRegistration<R>,
 }
 
@@ -897,17 +898,15 @@ impl<R: ServiceRole> RequestHandle<R> {
         let result = match (timeout, max_total_timeout, reset_timeout_on_progress) {
             (Some(timeout), None, false) => match tokio::time::timeout(timeout, &mut self.rx).await
             {
-                Ok(response) => response.unwrap_or(Err(ServiceError::TransportClosed)),
+                Ok(response) => response,
                 Err(_) => {
                     let error = Err(ServiceError::Timeout { timeout });
                     // cancel this request
                     self.send_timeout_cancel_notification(Self::REQUEST_TIMEOUT_REASON);
-                    error
+                    Ok(error)
                 }
             },
-            (None, None, _) => (&mut self.rx)
-                .await
-                .unwrap_or(Err(ServiceError::TransportClosed)),
+            (None, None, _) => (&mut self.rx).await,
             _ => {
                 self.await_response_with_progress_timeout(
                     timeout,
@@ -918,14 +917,37 @@ impl<R: ServiceRole> RequestHandle<R> {
             }
         };
 
-        Self::cleanup_progress_timeout_watcher(
-            &self.peer.progress_timeout_watchers,
-            &progress_token,
-            has_progress_reset_rx,
-        )
-        .await;
-        self.peer.unregister_subscription(&self.id);
-        result
+        // A closed response sender also needs cleanup, but public fields may
+        // now identify an unrelated request. Preserve the existing cleanup
+        // policy for delivered results and timeouts.
+        let cleanup_registration = result.is_ok()
+            || (std::ptr::eq(
+                Arc::as_ptr(&self.peer.state),
+                self.registration.state.as_ptr(),
+            ) && self.id == self.registration.id);
+        if cleanup_registration {
+            if result.is_err() {
+                if let Some((_, original_sender)) = &self.progress_reset_rx {
+                    let mut watchers = self.peer.progress_timeout_watchers.write().await;
+                    if watchers.get(&progress_token).is_some_and(|sender| {
+                        original_sender
+                            .upgrade()
+                            .is_some_and(|original| original.same_channel(sender))
+                    }) {
+                        watchers.remove(&progress_token);
+                    }
+                }
+            } else {
+                Self::cleanup_progress_timeout_watcher(
+                    &self.peer.progress_timeout_watchers,
+                    &progress_token,
+                    has_progress_reset_rx,
+                )
+                .await;
+            }
+            self.peer.unregister_subscription(&self.id);
+        }
+        result.unwrap_or(Err(ServiceError::TransportClosed))
     }
 
     fn send_timeout_cancel_notification(&mut self, reason: &str) {
@@ -953,7 +975,7 @@ impl<R: ServiceRole> RequestHandle<R> {
         timeout: Option<Duration>,
         max_total_timeout: Option<Duration>,
         reset_timeout_on_progress: bool,
-    ) -> Result<R::PeerResp, ServiceError> {
+    ) -> Result<Result<R::PeerResp, ServiceError>, tokio::sync::oneshot::error::RecvError> {
         let mut idle_sleep =
             timeout.map(|timeout| (timeout, Box::pin(tokio::time::sleep(timeout))));
         let mut max_total_sleep =
@@ -964,7 +986,7 @@ impl<R: ServiceRole> RequestHandle<R> {
                 biased;
 
                 response = &mut self.rx => {
-                    return response.map_err(|_e| ServiceError::TransportClosed)?;
+                    return response;
                 }
                 _ = async {
                     if let Some((_, sleep)) = idle_sleep.as_mut() {
@@ -973,7 +995,7 @@ impl<R: ServiceRole> RequestHandle<R> {
                 }, if idle_sleep.is_some() => {
                     if let Some((timeout, _)) = idle_sleep.as_ref() {
                         self.send_timeout_cancel_notification(Self::REQUEST_TIMEOUT_REASON);
-                        return Err(ServiceError::Timeout { timeout: *timeout });
+                        return Ok(Err(ServiceError::Timeout { timeout: *timeout }));
                     }
                 }
                 _ = async {
@@ -983,12 +1005,12 @@ impl<R: ServiceRole> RequestHandle<R> {
                 }, if max_total_sleep.is_some() => {
                     if let Some((timeout, _)) = max_total_sleep.as_ref() {
                         self.send_timeout_cancel_notification(Self::REQUEST_MAX_TOTAL_TIMEOUT_REASON);
-                        return Err(ServiceError::Timeout { timeout: *timeout });
+                        return Ok(Err(ServiceError::Timeout { timeout: *timeout }));
                     }
                 }
                 progress = async {
                     match self.progress_reset_rx.as_mut() {
-                        Some(rx) => rx.recv().await,
+                        Some((rx, _)) => rx.recv().await,
                         None => None,
                     }
                 }, if reset_timeout_on_progress && idle_sleep.is_some() && self.progress_reset_rx.is_some() => {
@@ -1260,11 +1282,12 @@ impl<R: ServiceRole> Peer<R> {
         let (responder, receiver) = tokio::sync::oneshot::channel();
         let progress_reset_rx = if options.reset_timeout_on_progress && options.timeout.is_some() {
             let (sender, receiver) = mpsc::channel(1);
+            let original_sender = sender.downgrade();
             self.progress_timeout_watchers
                 .write()
                 .await
                 .insert(progress_token.clone(), sender);
-            Some(receiver)
+            Some((receiver, original_sender))
         } else {
             None
         };
@@ -2625,6 +2648,134 @@ mod request_timeout_tests {
             );
         }
     }
+    #[cfg(feature = "client")]
+    #[tokio::test(start_paused = true)]
+    async fn closed_response_preserves_retargeted_registrations() {
+        use crate::model::{SubscriptionsListenRequest, SubscriptionsListenRequestParams};
+
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for target in ["peer", "id", "token", "missing-token", "removed-token"] {
+                    for options in [
+                        PeerRequestOptions::no_options(),
+                        PeerRequestOptions::with_timeout(Duration::from_secs(1)),
+                        PeerRequestOptions::with_timeout(Duration::from_secs(1))
+                            .reset_timeout_on_progress(),
+                        PeerRequestOptions::no_options()
+                            .with_max_total_timeout(Duration::from_secs(1)),
+                    ] {
+                        let (peer, mut outbound) = Peer::<RoleClient>::new(
+                            Arc::new(AtomicU32RequestIdProvider::default()),
+                            None,
+                        );
+                        let (other, mut other_outbound) = Peer::<RoleClient>::new(
+                            Arc::new(AtomicU32RequestIdProvider::default()),
+                            None,
+                        );
+                        let request = || {
+                            SubscriptionsListenRequest::new(SubscriptionsListenRequestParams::new(
+                                Default::default(),
+                            ))
+                        };
+                        let progress_options = || {
+                            PeerRequestOptions::with_timeout(Duration::from_millis(20))
+                                .reset_timeout_on_progress()
+                        };
+                        let mut first = peer
+                            .send_request_with_option(
+                                crate::model::ClientRequest::PingRequest(Default::default()),
+                                progress_options(),
+                            )
+                            .await
+                            .unwrap();
+                        // Close only the original response sender, before its timeout.
+                        drop(outbound.recv().await.unwrap());
+                        let (destination, queue) = if target == "peer" {
+                            (&other, &mut other_outbound)
+                        } else {
+                            (&peer, &mut outbound)
+                        };
+                        let (second, mut notifications) = destination
+                            .send_subscription_request(request().into(), progress_options(), 1)
+                            .await
+                            .unwrap();
+                        let PeerSinkMessage::Request { responder, .. } =
+                            queue.recv().await.unwrap()
+                        else {
+                            panic!("expected a request");
+                        };
+                        let id = second.id.clone();
+                        let token = second.progress_token.clone();
+                        first.options = options;
+                        if target == "removed-token" {
+                            peer.progress_timeout_watchers
+                                .write()
+                                .await
+                                .remove(&first.progress_token);
+                        }
+                        if target == "peer" {
+                            first.peer = other.clone();
+                        }
+                        if matches!(target, "peer" | "id") {
+                            first.id = id.clone();
+                        }
+                        if target != "id" {
+                            first.progress_token = if target == "missing-token" {
+                                ProgressToken(NumberOrString::String("missing".into()))
+                            } else {
+                                token.clone()
+                            };
+                        }
+                        assert!(matches!(
+                            first.await_response().await,
+                            Err(ServiceError::TransportClosed)
+                        ));
+                        assert!(
+                            !notifications.is_closed(),
+                            "closed response removed another subscription ({target})"
+                        );
+                        assert!(
+                            destination
+                                .progress_timeout_watchers
+                                .read()
+                                .await
+                                .contains_key(&token),
+                            "closed response removed another progress watcher ({target})"
+                        );
+                        destination
+                            .subscription_sender(&id)
+                            .unwrap()
+                            .0
+                            .try_send(
+                                crate::model::ServerNotification::ToolListChangedNotification(
+                                    Default::default(),
+                                ),
+                            )
+                            .unwrap();
+                        assert!(notifications.recv().await.is_some());
+
+                        let waiter = tokio::task::spawn_local(second.await_response());
+                        tokio::task::yield_now().await;
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        destination.notify_progress_timeout_watcher(&token).await;
+                        tokio::task::yield_now().await;
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        assert!(
+                            !waiter.is_finished(),
+                            "retargeted cleanup prevented the other timeout from resetting"
+                        );
+                        responder
+                            .send(Ok(crate::model::ServerResult::EmptyResult(
+                                crate::model::EmptyObject {},
+                            )))
+                            .unwrap();
+                        assert!(waiter.await.unwrap().is_ok());
+                    }
+                }
+            })
+            .await;
+    }
+
     #[cfg(feature = "client")]
     #[tokio::test(start_paused = true)]
     async fn retargeted_waiter_does_not_keep_original_subscriptions_alive() {
