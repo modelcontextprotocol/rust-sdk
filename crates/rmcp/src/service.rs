@@ -527,7 +527,7 @@ use std::{
     collections::{HashMap, VecDeque},
     ops::Deref,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -613,19 +613,21 @@ struct PendingResponse<T> {
 }
 /// Shared with response waiters so timeout cleanup does not depend on a write.
 #[derive(Debug)]
-struct PendingResponses<T> {
+struct PeerState<T, N> {
     responses: std::sync::Mutex<HashMap<RequestId, PendingResponse<T>>>,
+    subscription_channels: std::sync::RwLock<SubscriptionChannelMap<N>>,
+    timeout_cancellation_semaphore: OnceLock<Arc<Semaphore>>,
 }
 
-impl<T> Default for PendingResponses<T> {
-    fn default() -> Self {
+impl<T, N> PeerState<T, N> {
+    fn new() -> Self {
         Self {
             responses: Default::default(),
+            subscription_channels: Default::default(),
+            timeout_cancellation_semaphore: OnceLock::new(),
         }
     }
-}
 
-impl<T> PendingResponses<T> {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<RequestId, PendingResponse<T>>> {
         match self.responses.lock() {
             Ok(responses) => responses,
@@ -636,20 +638,35 @@ impl<T> PendingResponses<T> {
 
 // Peer clones can outlive the service task, but must not keep its responders or
 // the map's backing allocation alive after shutdown (including task unwinding).
-struct PendingResponsesGuard<T>(Arc<PendingResponses<T>>);
+struct PendingResponsesGuard<T, N>(Arc<PeerState<T, N>>);
 
-impl<T> Drop for PendingResponsesGuard<T> {
+impl<T, N> Drop for PendingResponsesGuard<T, N> {
     fn drop(&mut self) {
         let responses = std::mem::take(&mut *self.0.lock());
         drop(responses);
     }
 }
 
+// RequestHandle's public peer, id and receiver can be replaced or swapped.
+// Keep cleanup tied to the original peer and request; is_closed() checks preserve
+// the original response waiter when its receiver has moved to another handle.
 #[derive(Debug)]
-pub(crate) struct RequestRegistration {
+pub(crate) struct RequestRegistration<T, N> {
     id: RequestId,
     timed_out: AtomicBool,
+    // Follow the original peer without extending its subscriptions' lifetime
+    // when the public handle is retargeted and the original peer shuts down.
+    state: Weak<PeerState<T, N>>,
 }
+
+type SharedPeerState<R> =
+    Arc<PeerState<Result<<R as ServiceRole>::PeerResp, ServiceError>, <R as ServiceRole>::PeerNot>>;
+type SharedRequestRegistration<R> = Arc<
+    RequestRegistration<
+        Result<<R as ServiceRole>::PeerResp, ServiceError>,
+        <R as ServiceRole>::PeerNot,
+    >,
+>;
 
 type ProgressTimeoutWatchers = Arc<tokio::sync::RwLock<HashMap<ProgressToken, mpsc::Sender<()>>>>;
 type SubscriptionChannel<N> = (mpsc::Sender<N>, usize);
@@ -843,7 +860,7 @@ pub struct RequestHandle<R: ServiceRole> {
     pub id: RequestId,
     pub progress_token: ProgressToken,
     progress_reset_rx: Option<mpsc::Receiver<()>>,
-    registration: Arc<RequestRegistration>,
+    registration: SharedRequestRegistration<R>,
 }
 
 impl<R: ServiceRole> RequestHandle<R> {
@@ -897,15 +914,22 @@ impl<R: ServiceRole> RequestHandle<R> {
         result
     }
 
-    fn send_timeout_cancel_notification(&self, reason: &str) {
+    fn send_timeout_cancel_notification(&mut self, reason: &str) {
         // Cancellation is best-effort: a stalled transport must not delay the timeout.
+        self.rx.close();
         // The request may still be queued. Publish expiration before removing
-        // its responder, so the service loop cannot register it again later.
+        // its responder, so the service loop cannot register a closed waiter later.
         self.registration.timed_out.store(true, Ordering::Release);
-        self.peer
-            .pending_responses
-            .lock()
-            .remove(&self.registration.id);
+        if let Some(state) = self.registration.state.upgrade() {
+            let mut responses = state.lock();
+            // The public receiver may have been moved to another waiter.
+            if responses
+                .get(&self.registration.id)
+                .is_some_and(|response| response.responder.is_closed())
+            {
+                responses.remove(&self.registration.id);
+            }
+        }
         self.peer
             .try_timeout_cancel_request(self.id.clone(), Some(reason.to_owned()));
     }
@@ -1005,7 +1029,7 @@ pub(crate) enum PeerSinkMessage<R: ServiceRole> {
         request: R::Req,
         id: RequestId,
         responder: Responder<Result<R::PeerResp, ServiceError>>,
-        registration: Arc<RequestRegistration>,
+        registration: SharedRequestRegistration<R>,
     },
     Notification {
         notification: R::Not,
@@ -1036,9 +1060,7 @@ pub struct Peer<R: ServiceRole> {
     info: Arc<std::sync::RwLock<Option<Arc<R::PeerInfo>>>>,
     client_request_metadata: Arc<OnceLock<ClientRequestMetadata>>,
     inline_protocol_version: Arc<OnceLock<ProtocolVersion>>,
-    subscription_channels: Arc<std::sync::RwLock<SubscriptionChannelMap<R::PeerNot>>>,
-    timeout_cancellation_semaphore: Arc<Semaphore>,
-    pending_responses: Arc<PendingResponses<Result<R::PeerResp, ServiceError>>>,
+    state: SharedPeerState<R>,
     #[cfg(feature = "client")]
     response_cache: client::cache::PeerResponseCache<R>,
 }
@@ -1056,9 +1078,7 @@ where
             info: self.info.clone(),
             client_request_metadata: self.client_request_metadata.clone(),
             inline_protocol_version: self.inline_protocol_version.clone(),
-            subscription_channels: self.subscription_channels.clone(),
-            timeout_cancellation_semaphore: self.timeout_cancellation_semaphore.clone(),
-            pending_responses: self.pending_responses.clone(),
+            state: self.state.clone(),
             #[cfg(feature = "client")]
             response_cache: self.response_cache.clone(),
         }
@@ -1134,12 +1154,7 @@ impl<R: ServiceRole> Peer<R> {
                 info: Arc::new(std::sync::RwLock::new(peer_info.map(Arc::new))),
                 client_request_metadata: Default::default(),
                 inline_protocol_version: Default::default(),
-                subscription_channels: Default::default(),
-                // Include queued and in-flight timeout cancellations in the bound.
-                timeout_cancellation_semaphore: Arc::new(Semaphore::new(
-                    Self::CLIENT_CHANNEL_BUFFER_SIZE,
-                )),
-                pending_responses: Default::default(),
+                state: Arc::new(PeerState::new()),
                 #[cfg(feature = "client")]
                 response_cache: Default::default(),
             },
@@ -1226,6 +1241,7 @@ impl<R: ServiceRole> Peer<R> {
         let registration = Arc::new(RequestRegistration {
             id: id.clone(),
             timed_out: AtomicBool::new(false),
+            state: Arc::downgrade(&self.state),
         });
         let (responder, receiver) = tokio::sync::oneshot::channel();
         let progress_reset_rx = if options.reset_timeout_on_progress && options.timeout.is_some() {
@@ -1302,7 +1318,7 @@ impl<R: ServiceRole> Peer<R> {
     fn subscription_channels_read(
         &self,
     ) -> std::sync::RwLockReadGuard<'_, SubscriptionChannelMap<R::PeerNot>> {
-        match self.subscription_channels.read() {
+        match self.state.subscription_channels.read() {
             Ok(channels) => channels,
             Err(poisoned) => poisoned.into_inner(),
         }
@@ -1311,7 +1327,7 @@ impl<R: ServiceRole> Peer<R> {
     fn subscription_channels_write(
         &self,
     ) -> std::sync::RwLockWriteGuard<'_, SubscriptionChannelMap<R::PeerNot>> {
-        match self.subscription_channels.write() {
+        match self.state.subscription_channels.write() {
             Ok(channels) => channels,
             Err(poisoned) => poisoned.into_inner(),
         }
@@ -1319,7 +1335,9 @@ impl<R: ServiceRole> Peer<R> {
 
     fn try_timeout_cancel_request(&self, id: RequestId, reason: Option<String>) {
         let Ok(permit) = self
+            .state
             .timeout_cancellation_semaphore
+            .get_or_init(|| Arc::new(Semaphore::new(Self::CLIENT_CHANNEL_BUFFER_SIZE)))
             .clone()
             .try_acquire_owned()
         else {
@@ -1734,7 +1752,7 @@ where
         tracing::info!(?peer_info, "Service initialized as server");
     }
 
-    let local_responder_pool = peer.pending_responses.clone();
+    let local_responder_pool = peer.state.clone();
     let mut local_ct_pool = HashMap::<RequestId, CancellationToken>::new();
     let shared_service = Arc::new(service);
     // for return
@@ -1954,8 +1972,9 @@ where
                     {
                         let mut responses = local_responder_pool.lock();
                         // Check under the same lock used by timeout cleanup. A
-                        // queued request must not resurrect a timed-out responder.
-                        if !registration.timed_out.load(Ordering::Acquire) {
+                        // queued request must not resurrect a timed-out responder,
+                        // unless its public receiver was transferred to a live waiter.
+                        if !registration.timed_out.load(Ordering::Acquire) || !responder.is_closed() {
                             responses.insert(id.clone(), PendingResponse {
                                 responder,
                                 is_subscription,
@@ -2516,7 +2535,7 @@ mod request_timeout_tests {
     struct TestServer;
     impl crate::ServerHandler for TestServer {}
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn timeout_does_not_wait_for_outbound_capacity() {
         let (peer, mut outbound) =
             Peer::<RoleServer>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
@@ -2587,106 +2606,160 @@ mod request_timeout_tests {
             );
         }
     }
+    #[cfg(feature = "client")]
+    #[tokio::test(start_paused = true)]
+    async fn retargeted_waiter_does_not_keep_original_subscriptions_alive() {
+        use crate::model::{SubscriptionsListenRequest, SubscriptionsListenRequestParams};
+
+        let (peer, mut outbound) =
+            Peer::<RoleClient>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        let request = SubscriptionsListenRequest::new(SubscriptionsListenRequestParams::new(
+            Default::default(),
+        ));
+        let (mut handle, mut notifications) = peer
+            .send_subscription_request(
+                request.into(),
+                PeerRequestOptions::with_timeout(Duration::from_millis(5)),
+                1,
+            )
+            .await
+            .unwrap();
+        let (other, _other_outbound) =
+            Peer::<RoleClient>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        handle.peer = other;
+        let (_sender, receiver) = tokio::sync::oneshot::channel();
+        handle.rx = receiver;
+        drop(outbound.recv().await.unwrap());
+        drop(outbound);
+        drop(peer);
+
+        // The remaining waiter must not keep the original subscription sender
+        // alive after the original peer and its outbound queue are gone.
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_millis(200), notifications.recv()).await,
+            Ok(None)
+        ));
+        assert!(matches!(
+            handle.await_response().await,
+            Err(ServiceError::Timeout { .. })
+        ));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn timeout_cleanup_does_not_depend_on_cancellation_delivery() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                for queued in [false, true] {
-                    for blocked in ["none", "limit", "full", "closed"] {
-                        // Closing a running service already clears all responders; the
-                        // closed-queue case instead expires before the service starts.
-                        if !queued && blocked == "closed" {
-                            continue;
-                        }
-                        let (peer, outbound) = Peer::<RoleServer>::new(
-                            Arc::new(AtomicU32RequestIdProvider::default()),
-                            None,
-                        );
-                        let mut outbound = Some(outbound);
-                        let mut handle = peer
-                            .send_request_with_option(
-                                crate::model::ServerRequest::PingRequest(Default::default()),
-                                PeerRequestOptions::with_timeout(Duration::from_millis(5))
-                                    .reset_timeout_on_progress(),
-                            )
-                            .await
-                            .unwrap();
-                        let token = handle.progress_token.clone();
-                        let id = handle.id.clone();
-                        // Public handle fields may be changed; cleanup belongs to the
-                        // original registration, not the notification's destination ID.
-                        handle.id = RequestId::Number(9000);
-                        let (io, remote) = tokio::io::duplex(65536);
-                        let mut remote = BufReader::new(remote);
-                        let mut io = Some(io);
-                        let mut running = None;
-                        if !queued {
-                            running = Some(serve_inner(
-                                TestServer,
-                                io.take().unwrap().into_transport(),
-                                peer.clone(),
-                                outbound.take().unwrap(),
-                                Default::default(),
-                                CancellationToken::new(),
-                            ));
-                            let mut line = String::new();
-                            remote.read_line(&mut line).await.unwrap();
-                            assert!(peer.pending_responses.lock().contains_key(&id));
-                        }
-                        let _limit = if blocked == "limit" {
-                            Some(
-                                peer.timeout_cancellation_semaphore
-                                    .clone()
-                                    .try_acquire_many_owned(
-                                        Peer::<RoleServer>::CLIENT_CHANNEL_BUFFER_SIZE as u32,
-                                    )
-                                    .unwrap(),
-                            )
-                        } else {
-                            None
-                        };
-                        let capacity = if blocked == "full" {
-                            Some(peer.tx.reserve_many(peer.tx.capacity()).await.unwrap())
-                        } else {
-                            None
-                        };
-                        if blocked == "closed" {
-                            outbound.as_mut().unwrap().close();
-                        }
-                        assert!(matches!(
-                            handle.await_response().await,
-                            Err(ServiceError::Timeout { .. })
-                        ));
-                        assert!(
-                            peer.pending_responses.lock().is_empty(),
-                            "timeout retained its responder"
-                        );
-                        assert!(
-                            !peer
-                                .progress_timeout_watchers
-                                .read()
-                                .await
-                                .contains_key(&token)
-                        );
-                        drop(capacity);
-                        if queued && blocked != "closed" {
-                            running = Some(serve_inner(
-                                TestServer,
-                                io.take().unwrap().into_transport(),
-                                peer.clone(),
-                                outbound.take().unwrap(),
-                                Default::default(),
-                                CancellationToken::new(),
-                            ));
-                            let mut line = String::new();
-                            remote.read_line(&mut line).await.unwrap();
-                            assert!(
-                                peer.pending_responses.lock().is_empty(),
-                                "queued request resurrected its responder"
+                for initially_untimed in [false, true] {
+                    for queued in [false, true] {
+                        for blocked in ["none", "limit", "full", "closed"] {
+                            // Closing a running service already clears all responders; the
+                            // closed-queue case instead expires before the service starts.
+                            if !queued && blocked == "closed" {
+                                continue;
+                            }
+                            let (peer, outbound) = Peer::<RoleServer>::new(
+                                Arc::new(AtomicU32RequestIdProvider::default()),
+                                None,
                             );
-                        }
-                        if let Some(running) = running {
-                            running.cancel().await.unwrap();
+                            let mut outbound = Some(outbound);
+                            let mut handle = peer
+                                .send_request_with_option(
+                                    crate::model::ServerRequest::PingRequest(Default::default()),
+                                    if initially_untimed {
+                                        PeerRequestOptions::no_options()
+                                    } else {
+                                        PeerRequestOptions::with_timeout(Duration::from_millis(5))
+                                            .reset_timeout_on_progress()
+                                    },
+                                )
+                                .await
+                                .unwrap();
+                            handle.options =
+                                PeerRequestOptions::with_timeout(Duration::from_millis(5))
+                                    .reset_timeout_on_progress();
+                            let token = handle.progress_token.clone();
+                            let id = handle.id.clone();
+                            // Public handle fields may be changed; cleanup belongs to the
+                            // original registration, not the notification's destination ID.
+                            handle.id = RequestId::Number(9000);
+                            let (io, remote) = tokio::io::duplex(65536);
+                            let mut remote = BufReader::new(remote);
+                            let mut io = Some(io);
+                            let mut running = None;
+                            if !queued {
+                                running = Some(serve_inner(
+                                    TestServer,
+                                    io.take().unwrap().into_transport(),
+                                    peer.clone(),
+                                    outbound.take().unwrap(),
+                                    Default::default(),
+                                    CancellationToken::new(),
+                                ));
+                                let mut line = String::new();
+                                remote.read_line(&mut line).await.unwrap();
+                                assert!(peer.state.lock().contains_key(&id));
+                            }
+                            let _limit = if blocked == "limit" {
+                                Some(
+                                    peer.state
+                                        .timeout_cancellation_semaphore
+                                        .get_or_init(|| {
+                                            Arc::new(Semaphore::new(
+                                                Peer::<RoleServer>::CLIENT_CHANNEL_BUFFER_SIZE,
+                                            ))
+                                        })
+                                        .clone()
+                                        .try_acquire_many_owned(
+                                            Peer::<RoleServer>::CLIENT_CHANNEL_BUFFER_SIZE as u32,
+                                        )
+                                        .unwrap(),
+                                )
+                            } else {
+                                None
+                            };
+                            let capacity = if blocked == "full" {
+                                Some(peer.tx.reserve_many(peer.tx.capacity()).await.unwrap())
+                            } else {
+                                None
+                            };
+                            if blocked == "closed" {
+                                outbound.as_mut().unwrap().close();
+                            }
+                            assert!(matches!(
+                                handle.await_response().await,
+                                Err(ServiceError::Timeout { .. })
+                            ));
+                            assert!(
+                                peer.state.lock().is_empty(),
+                                "timeout retained its responder"
+                            );
+                            assert!(
+                                !peer
+                                    .progress_timeout_watchers
+                                    .read()
+                                    .await
+                                    .contains_key(&token)
+                            );
+                            drop(capacity);
+                            if queued && blocked != "closed" {
+                                running = Some(serve_inner(
+                                    TestServer,
+                                    io.take().unwrap().into_transport(),
+                                    peer.clone(),
+                                    outbound.take().unwrap(),
+                                    Default::default(),
+                                    CancellationToken::new(),
+                                ));
+                                let mut line = String::new();
+                                remote.read_line(&mut line).await.unwrap();
+                                assert!(
+                                    peer.state.lock().is_empty(),
+                                    "queued request resurrected its responder"
+                                );
+                            }
+                            if let Some(running) = running {
+                                running.cancel().await.unwrap();
+                            }
                         }
                     }
                 }
@@ -2710,15 +2783,67 @@ mod request_timeout_tests {
                     .unwrap();
                 let mut remote = BufReader::new(remote);
                 remote.read_line(&mut String::new()).await.unwrap();
-                assert_eq!(peer.pending_responses.lock().len(), 1);
+                assert_eq!(peer.state.lock().len(), 1);
                 running.cancel().await.unwrap();
                 assert!(matches!(
                     handle.await_response().await,
                     Err(ServiceError::TransportClosed)
                 ));
-                let responses = peer.pending_responses.lock();
+                let responses = peer.state.lock();
                 assert!(responses.is_empty());
                 assert_eq!(responses.capacity(), 0);
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_preserves_a_transferred_queued_receiver() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                use tokio::io::AsyncWriteExt;
+
+                let (peer, outbound) =
+                    Peer::<RoleServer>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+                let mut handle = peer
+                    .send_request_with_option(
+                        crate::model::ServerRequest::PingRequest(Default::default()),
+                        PeerRequestOptions::with_timeout(Duration::from_millis(5)),
+                    )
+                    .await
+                    .unwrap();
+                let id = handle.id.clone();
+                let (_sender, replacement) = tokio::sync::oneshot::channel();
+                let receiver = std::mem::replace(&mut handle.rx, replacement);
+                handle.id = RequestId::Number(9000);
+                let waiter = tokio::task::spawn_local(handle.await_response());
+                // Expire the wait before the service registers the original request.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let (io, remote) = tokio::io::duplex(4096);
+                let running = serve_inner(
+                    TestServer,
+                    io.into_transport(),
+                    peer,
+                    outbound,
+                    Default::default(),
+                    CancellationToken::new(),
+                );
+                let mut remote = BufReader::new(remote);
+                remote.read_line(&mut String::new()).await.unwrap();
+                assert!(matches!(
+                    tokio::time::timeout(Duration::from_secs(5), waiter).await,
+                    Ok(Ok(Err(ServiceError::Timeout { .. })))
+                ));
+                let response = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {}});
+                remote
+                    .write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
+                let result = tokio::time::timeout(Duration::from_secs(5), receiver).await;
+                assert!(
+                    matches!(result, Ok(Ok(Ok(_)))),
+                    "timeout discarded a transferred queued receiver: {result:?}"
+                );
+                running.cancel().await.unwrap();
             })
             .await;
     }
