@@ -228,6 +228,14 @@ pub enum StreamableHttpError<E: std::error::Error + Send + Sync + 'static> {
     UnexpectedEndOfStream,
     #[error("unexpected server response: {0}")]
     UnexpectedServerResponse(Cow<'static, str>),
+    /// The server answered `initialize` with a session ID but a body the
+    /// client could not parse. The server may already hold that session, so
+    /// the transport deletes it before reporting this error.
+    #[error("unexpected server response: {message}")]
+    UnexpectedInitializeResponse {
+        message: Cow<'static, str>,
+        session_id: String,
+    },
     /// A non-streaming HTTP response exceeded the client's byte limit.
     #[error("HTTP response body exceeded the maximum size of {max_size} bytes")]
     ResponseBodyTooLarge { max_size: usize },
@@ -294,6 +302,30 @@ pub(crate) fn json_rpc_parse_error_message(err: &serde_json::Error, body: &[u8])
         "could not parse JSON response as ServerJsonRpcMessage: {err}: {}",
         json_rpc_body_preview(body)
     )
+}
+
+/// Error for a request-POST JSON body that is not JSON-RPC. A reply to
+/// `initialize` keeps its session ID so the worker can delete the session the
+/// server created before the reply turned out unusable.
+pub(crate) fn unparsable_json_reply_error<E: std::error::Error + Send + Sync + 'static>(
+    request: &ClientJsonRpcMessage,
+    session_id: Option<String>,
+    err: &serde_json::Error,
+    body: &[u8],
+) -> StreamableHttpError<E> {
+    let message = Cow::Owned(json_rpc_parse_error_message(err, body));
+    let is_initialize = matches!(
+        request,
+        ClientJsonRpcMessage::Request(request)
+            if matches!(&request.request, ClientRequest::InitializeRequest(_))
+    );
+    match session_id {
+        Some(session_id) if is_initialize => StreamableHttpError::UnexpectedInitializeResponse {
+            message,
+            session_id,
+        },
+        _ => StreamableHttpError::UnexpectedServerResponse(message),
+    }
 }
 
 impl<E: std::error::Error + Send + Sync + 'static> StreamableHttpError<E> {
@@ -1382,7 +1414,27 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
 
             Err(err) => {
                 let msg = format!("{:?}", err);
+                // A client that parses the body itself reports the session ID
+                // of an unusable initialize reply in the error.
+                let raw_session_id =
+                    match &err {
+                        StreamableHttpError::UnexpectedInitializeResponse {
+                            session_id, ..
+                        } if is_legacy_startup => Some(Arc::from(session_id.as_str())),
+                        _ => None,
+                    };
                 let _ = responder.send(Err(err));
+                if let Some(session_id) = raw_session_id {
+                    SessionCleanupInfo {
+                        client: self.client.clone(),
+                        uri: config.uri.clone(),
+                        session_id,
+                        auth_header: config.auth_header.clone(),
+                        protocol_headers: bootstrap_headers.clone(),
+                    }
+                    .delete()
+                    .await;
+                }
                 return Err(WorkerQuitReason::fatal(
                     StreamableHttpError::TransportChannelClosed,
                     msg,
@@ -1786,7 +1838,27 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                                 response
                             }
                             Err(error) => {
+                                let raw_session_id = match &error {
+                                    StreamableHttpError::UnexpectedInitializeResponse {
+                                        session_id,
+                                        ..
+                                    } => Some(Arc::from(session_id.as_str())),
+                                    _ => None,
+                                };
                                 let _ = responder.send(Err(error));
+                                // The worker keeps running so the handler can retry,
+                                // so delete the session now rather than at exit.
+                                if let Some(session_id) = raw_session_id {
+                                    SessionCleanupInfo {
+                                        client: self.client.clone(),
+                                        uri: config.uri.clone(),
+                                        session_id,
+                                        auth_header: config.auth_header.clone(),
+                                        protocol_headers: config.custom_headers.clone(),
+                                    }
+                                    .delete()
+                                    .await;
+                                }
                                 continue;
                             }
                         };

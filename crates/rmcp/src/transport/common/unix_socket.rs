@@ -405,9 +405,7 @@ impl StreamableHttpClient for UnixSocketHttpClient {
                         );
                         Ok(StreamableHttpPostResponse::Accepted)
                     }
-                    Err(e) => Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
-                        json_rpc_parse_error_message(&e, &body),
-                    ))),
+                    Err(e) => Err(unparsable_json_reply_error(&message, session_id, &e, &body)),
                 }
             }
             // Neither JSON nor SSE. A POST that awaits no response needs nothing
