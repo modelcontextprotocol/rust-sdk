@@ -3,8 +3,11 @@ use std::process::Stdio;
 use futures::future::Future;
 /// The version of `process-wrap` used by the child process transport.
 ///
-/// Use this path to create wrappers accepted by [`TokioChildProcess::builder`]
-/// without adding a separate `process-wrap` dependency.
+/// This is a 3.x compatibility shim. The v4 child process API redesign plans to
+/// remove this re-export along with the `process-wrap` types in the public API.
+///
+/// With the `client` and `transport-child-process` features enabled, use this
+/// path to create wrappers accepted by [`TokioChildProcess::builder`].
 ///
 /// ```
 /// use rmcp::transport::child_process::{TokioChildProcess, process_wrap::tokio::CommandWrap};
