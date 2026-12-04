@@ -200,11 +200,24 @@ async fn failed_initialize_parse_deletes_the_raw_session(
     assert_single_delete(&client.deletes).await;
 }
 
-/// A legacy server whose `initialize` reply is `200 application/json` with a
-/// session ID and an unusable body. The built-in clients parse that body
-/// themselves, so this covers the path the custom client above cannot reach.
-async fn broken_json_initialize_server(
-    body: &'static str,
+/// How a legacy server breaks a startup after it has created a session.
+#[derive(Clone, Copy, Debug)]
+enum BrokenStartup {
+    /// `200 application/json`, session ID, body that is not JSON.
+    MalformedJson,
+    /// `200 application/json`, session ID, empty body.
+    EmptyJson,
+    /// A JSON-RPC error reply that still carries a session ID.
+    JsonRpcError,
+    /// A good reply, but `notifications/initialized` is then rejected.
+    InitializedRejected,
+}
+
+/// A legacy server that creates a session on `initialize` and then breaks the
+/// startup as `startup` describes. The built-in clients parse JSON bodies
+/// themselves, so this covers paths the custom client above cannot reach.
+async fn broken_startup_server(
+    startup: BrokenStartup,
     deletes: Arc<Mutex<Vec<RecordedDelete>>>,
 ) -> (String, tokio::task::JoinHandle<()>) {
     use axum::{
@@ -217,6 +230,17 @@ async fn broken_json_initialize_server(
 
     let post_handler = move |request: Bytes| async move {
         let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+        let json_reply = |body: String| {
+            (
+                StatusCode::OK,
+                [
+                    (CONTENT_TYPE, "application/json"),
+                    (HeaderName::from_static("mcp-session-id"), RAW_SESSION),
+                ],
+                body,
+            )
+                .into_response()
+        };
         match request["method"].as_str() {
             // A legacy server rejects discovery, so `Auto` falls back to initialize.
             Some("server/discover") => (
@@ -229,15 +253,29 @@ async fn broken_json_initialize_server(
                 .to_string(),
             )
                 .into_response(),
-            Some("initialize") => (
-                StatusCode::OK,
-                [
-                    (CONTENT_TYPE, "application/json"),
-                    (HeaderName::from_static("mcp-session-id"), RAW_SESSION),
-                ],
-                body,
-            )
-                .into_response(),
+            Some("initialize") => match startup {
+                BrokenStartup::MalformedJson => json_reply("{not json".to_owned()),
+                BrokenStartup::EmptyJson => json_reply(String::new()),
+                BrokenStartup::JsonRpcError => json_reply(
+                    json!({
+                        "jsonrpc": "2.0", "id": request["id"],
+                        "error": { "code": -32603, "message": "cannot start a session" },
+                    })
+                    .to_string(),
+                ),
+                BrokenStartup::InitializedRejected => json_reply(
+                    json!({
+                        "jsonrpc": "2.0", "id": request["id"],
+                        "result": {
+                            "protocolVersion": request["params"]["protocolVersion"],
+                            "capabilities": {},
+                            "serverInfo": { "name": "broken", "version": "1.0.0" },
+                        },
+                    })
+                    .to_string(),
+                ),
+            },
+            Some("notifications/initialized") => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             other => panic!("unexpected POST after a failed initialize: {other:?}"),
         }
     };
@@ -254,7 +292,13 @@ async fn broken_json_initialize_server(
         }
     };
 
-    let router = Router::new().route("/mcp", post(post_handler).delete(delete_handler));
+    let router = Router::new().route(
+        "/mcp",
+        post(post_handler)
+            .delete(delete_handler)
+            // No standalone SSE stream.
+            .get(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let uri = format!("http://{}/mcp", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
@@ -264,17 +308,21 @@ async fn broken_json_initialize_server(
 }
 
 #[rstest]
-#[case::legacy_malformed(false, "{not json")]
-#[case::legacy_empty(false, "")]
-#[case::discover_fallback_malformed(true, "{not json")]
-#[case::discover_fallback_empty(true, "")]
+#[case::legacy_malformed(false, BrokenStartup::MalformedJson)]
+#[case::legacy_empty(false, BrokenStartup::EmptyJson)]
+#[case::legacy_json_rpc_error(false, BrokenStartup::JsonRpcError)]
+#[case::legacy_initialized_rejected(false, BrokenStartup::InitializedRejected)]
+#[case::discover_fallback_malformed(true, BrokenStartup::MalformedJson)]
+#[case::discover_fallback_empty(true, BrokenStartup::EmptyJson)]
+#[case::discover_fallback_json_rpc_error(true, BrokenStartup::JsonRpcError)]
+#[case::discover_fallback_initialized_rejected(true, BrokenStartup::InitializedRejected)]
 #[tokio::test]
-async fn reqwest_failed_initialize_parse_deletes_the_raw_session(
+async fn reqwest_failed_startup_deletes_the_raw_session(
     #[case] auto: bool,
-    #[case] body: &'static str,
+    #[case] startup: BrokenStartup,
 ) {
     let deletes = Arc::<Mutex<Vec<RecordedDelete>>>::default();
-    let (uri, server) = broken_json_initialize_server(body, deletes.clone()).await;
+    let (uri, server) = broken_startup_server(startup, deletes.clone()).await;
 
     assert_initialize_fails(reqwest::Client::new(), &uri, auto).await;
     assert_single_delete(&deletes).await;
@@ -294,6 +342,9 @@ enum BrokenReinit {
     JsonRpcError,
     /// A good reply, but `notifications/initialized` is then rejected.
     InitializedRejected,
+    /// `200 text/event-stream`, session ID, and no event before the recovery
+    /// timeout drops the re-initialization.
+    NoReply,
 }
 
 /// A server that accepts one session, expires it on the next request, and
@@ -372,6 +423,17 @@ async fn expiring_session_server(
                             .to_string(),
                         ),
                         BrokenReinit::InitializedRejected => json_reply(RAW_SESSION, result),
+                        BrokenReinit::NoReply => (
+                            StatusCode::OK,
+                            [
+                                (CONTENT_TYPE, "text/event-stream"),
+                                (HeaderName::from_static("mcp-session-id"), RAW_SESSION),
+                            ],
+                            axum::body::Body::from_stream(futures::stream::pending::<
+                                Result<Bytes, io::Error>,
+                            >()),
+                        )
+                            .into_response(),
                     }
                 }
                 ("notifications/initialized", Some(RAW_SESSION)) => {
@@ -419,6 +481,7 @@ async fn expiring_session_server(
 #[case::malformed_sse(BrokenReinit::MalformedSse)]
 #[case::json_rpc_error(BrokenReinit::JsonRpcError)]
 #[case::initialized_rejected(BrokenReinit::InitializedRejected)]
+#[case::no_reply_before_timeout(BrokenReinit::NoReply)]
 #[tokio::test]
 async fn failed_reinitialization_deletes_the_replacement_session(#[case] reinit: BrokenReinit) {
     let deletes = Arc::<Mutex<Vec<RecordedDelete>>>::default();
@@ -426,10 +489,13 @@ async fn failed_reinitialization_deletes_the_replacement_session(#[case] reinit:
 
     let transport = StreamableHttpClientTransport::with_client(
         reqwest::Client::new(),
-        StreamableHttpClientTransportConfig::with_uri(uri).custom_headers(HashMap::from([(
-            HeaderName::from_static(MARKER_HEADER),
-            HeaderValue::from_static("from-config"),
-        )])),
+        StreamableHttpClientTransportConfig::with_uri(uri)
+            .custom_headers(HashMap::from([(
+                HeaderName::from_static(MARKER_HEADER),
+                HeaderValue::from_static("from-config"),
+            )]))
+            // Well inside TIMEOUT, so `NoReply` hits the recovery timeout.
+            .session_recovery_timeout(Duration::from_millis(300)),
     );
     let client = tokio::time::timeout(TIMEOUT, ClientConfig::default().serve(transport))
         .await
