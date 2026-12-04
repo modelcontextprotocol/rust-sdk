@@ -32,6 +32,14 @@ use sse_stream::Sse;
 const TIMEOUT: Duration = Duration::from_secs(2);
 const RAW_SESSION: &str = "raw-session";
 const MARKER_HEADER: &str = "x-test-marker";
+/// `max_json_response_size` for the real-client tests; the `Oversized` bodies
+/// exceed it, every other reply fits.
+const JSON_LIMIT: usize = 4096;
+
+/// A JSON body larger than [`JSON_LIMIT`].
+fn oversized_json() -> String {
+    json!({ "jsonrpc": "2.0", "padding": "x".repeat(2 * JSON_LIMIT) }).to_string()
+}
 
 #[derive(Clone, Copy, Debug)]
 enum InitializeBody {
@@ -128,10 +136,12 @@ impl StreamableHttpClient for BrokenInitializeClient {
 async fn assert_initialize_fails<C: StreamableHttpClient>(client: C, uri: &str, auto: bool) {
     let transport = StreamableHttpClientTransport::with_client(
         client,
-        StreamableHttpClientTransportConfig::with_uri(uri).custom_headers(HashMap::from([(
-            HeaderName::from_static(MARKER_HEADER),
-            HeaderValue::from_static("from-config"),
-        )])),
+        StreamableHttpClientTransportConfig::with_uri(uri)
+            .custom_headers(HashMap::from([(
+                HeaderName::from_static(MARKER_HEADER),
+                HeaderValue::from_static("from-config"),
+            )]))
+            .max_json_response_size(JSON_LIMIT),
     );
 
     let result = if auto {
@@ -207,6 +217,10 @@ enum BrokenStartup {
     MalformedJson,
     /// `200 application/json`, session ID, empty body.
     EmptyJson,
+    /// `200 application/json`, session ID, body over `max_json_response_size`.
+    OversizedJson,
+    /// `200 application/json`, session ID, body stream that breaks midway.
+    BrokenBody,
     /// A JSON-RPC error reply that still carries a session ID.
     JsonRpcError,
     /// A good reply, but `notifications/initialized` is then rejected.
@@ -256,6 +270,29 @@ async fn broken_startup_server(
             Some("initialize") => match startup {
                 BrokenStartup::MalformedJson => json_reply("{not json".to_owned()),
                 BrokenStartup::EmptyJson => json_reply(String::new()),
+                BrokenStartup::OversizedJson => json_reply(oversized_json()),
+                BrokenStartup::BrokenBody => (
+                    StatusCode::OK,
+                    [
+                        (CONTENT_TYPE, "application/json"),
+                        (HeaderName::from_static("mcp-session-id"), RAW_SESSION),
+                    ],
+                    // Send the headers and a first chunk before the stream breaks,
+                    // so the client has seen the session ID.
+                    axum::body::Body::from_stream(
+                        futures::stream::iter([
+                            Ok(Bytes::from_static(b"{\"jsonrpc\":")),
+                            Err(io::Error::other("connection lost")),
+                        ])
+                        .then(|chunk| async move {
+                            if chunk.is_err() {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
+                            chunk
+                        }),
+                    ),
+                )
+                    .into_response(),
                 BrokenStartup::JsonRpcError => json_reply(
                     json!({
                         "jsonrpc": "2.0", "id": request["id"],
@@ -310,10 +347,14 @@ async fn broken_startup_server(
 #[rstest]
 #[case::legacy_malformed(false, BrokenStartup::MalformedJson)]
 #[case::legacy_empty(false, BrokenStartup::EmptyJson)]
+#[case::legacy_oversized(false, BrokenStartup::OversizedJson)]
+#[case::legacy_broken_body(false, BrokenStartup::BrokenBody)]
 #[case::legacy_json_rpc_error(false, BrokenStartup::JsonRpcError)]
 #[case::legacy_initialized_rejected(false, BrokenStartup::InitializedRejected)]
 #[case::discover_fallback_malformed(true, BrokenStartup::MalformedJson)]
 #[case::discover_fallback_empty(true, BrokenStartup::EmptyJson)]
+#[case::discover_fallback_oversized(true, BrokenStartup::OversizedJson)]
+#[case::discover_fallback_broken_body(true, BrokenStartup::BrokenBody)]
 #[case::discover_fallback_json_rpc_error(true, BrokenStartup::JsonRpcError)]
 #[case::discover_fallback_initialized_rejected(true, BrokenStartup::InitializedRejected)]
 #[tokio::test]
@@ -336,6 +377,8 @@ const FIRST_SESSION: &str = "first-session";
 enum BrokenReinit {
     /// `200 application/json`, session ID, unparsable body.
     MalformedJson,
+    /// `200 application/json`, session ID, body over `max_json_response_size`.
+    OversizedJson,
     /// `200 text/event-stream`, session ID, an event that is not JSON.
     MalformedSse,
     /// A JSON-RPC error reply that still carries a session ID.
@@ -405,6 +448,7 @@ async fn expiring_session_server(
                         BrokenReinit::MalformedJson => {
                             json_reply(RAW_SESSION, "{not json".to_owned())
                         }
+                        BrokenReinit::OversizedJson => json_reply(RAW_SESSION, oversized_json()),
                         BrokenReinit::MalformedSse => (
                             StatusCode::OK,
                             [
@@ -478,6 +522,7 @@ async fn expiring_session_server(
 
 #[rstest]
 #[case::malformed_json(BrokenReinit::MalformedJson)]
+#[case::oversized_json(BrokenReinit::OversizedJson)]
 #[case::malformed_sse(BrokenReinit::MalformedSse)]
 #[case::json_rpc_error(BrokenReinit::JsonRpcError)]
 #[case::initialized_rejected(BrokenReinit::InitializedRejected)]
@@ -495,7 +540,8 @@ async fn failed_reinitialization_deletes_the_replacement_session(#[case] reinit:
                 HeaderValue::from_static("from-config"),
             )]))
             // Well inside TIMEOUT, so `NoReply` hits the recovery timeout.
-            .session_recovery_timeout(Duration::from_millis(300)),
+            .session_recovery_timeout(Duration::from_millis(300))
+            .max_json_response_size(JSON_LIMIT),
     );
     let client = tokio::time::timeout(TIMEOUT, ClientConfig::default().serve(transport))
         .await

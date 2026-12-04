@@ -178,27 +178,41 @@ pub(super) fn json_rpc_parse_error_message(err: &serde_json::Error, body: &[u8])
     )
 }
 
-/// Error for a request-POST JSON body that is not JSON-RPC. A reply to
-/// `initialize` keeps its session ID so the worker can delete the session the
-/// server created before the reply turned out unusable.
+/// Error for a request-POST JSON body that is not JSON-RPC.
 pub(super) fn unparsable_json_reply_error<E: std::error::Error + Send + Sync + 'static>(
     request: &ClientJsonRpcMessage,
     session_id: Option<String>,
     err: &serde_json::Error,
     body: &[u8],
 ) -> StreamableHttpError<E> {
-    let message = Cow::Owned(json_rpc_parse_error_message(err, body));
+    unusable_reply_error(
+        request,
+        session_id,
+        StreamableHttpError::UnexpectedServerResponse(Cow::Owned(json_rpc_parse_error_message(
+            err, body,
+        ))),
+    )
+}
+
+/// Error for a request-POST whose reply could not be used. A reply to
+/// `initialize` keeps its session ID, so the worker can delete the session the
+/// server created before the reply turned out unusable.
+pub(super) fn unusable_reply_error<E: std::error::Error + Send + Sync + 'static>(
+    request: &ClientJsonRpcMessage,
+    session_id: Option<String>,
+    error: StreamableHttpError<E>,
+) -> StreamableHttpError<E> {
     let is_initialize = matches!(
         request,
         ClientJsonRpcMessage::Request(request)
             if matches!(&request.request, ClientRequest::InitializeRequest(_))
     );
     match session_id {
-        Some(session_id) if is_initialize => StreamableHttpError::UnexpectedInitializeResponse {
-            message,
+        Some(session_id) if is_initialize => StreamableHttpError::UnusableInitializeResponse {
             session_id,
+            error: Box::new(error),
         },
-        _ => StreamableHttpError::UnexpectedServerResponse(message),
+        _ => error,
     }
 }
 

@@ -15,7 +15,7 @@ use crate::{
             client_side_http::{
                 extract_scope_from_header, legacy_discover_response, media_type_is,
                 read_bounded_body, read_truncated_body, unparsable_json_reply_error,
-                validate_custom_header,
+                unusable_reply_error, validate_custom_header,
             },
             client_side_sse::{DEFAULT_MAX_SSE_EVENT_SIZE, bounded_sse_stream},
             http_header::{
@@ -486,7 +486,8 @@ impl StreamableHttpClient for reqwest::Client {
                     content_length,
                     limits.max_json_response_size,
                 )
-                .await?;
+                .await
+                .map_err(|error| unusable_reply_error(&message, session_id.clone(), error))?;
                 match serde_json::from_slice::<ServerJsonRpcMessage>(&body) {
                     Ok(parsed) => Ok(StreamableHttpPostResponse::Json(parsed, session_id)),
                     Err(e) if awaits_no_response => {

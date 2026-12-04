@@ -228,13 +228,19 @@ pub enum StreamableHttpError<E: std::error::Error + Send + Sync + 'static> {
     UnexpectedEndOfStream,
     #[error("unexpected server response: {0}")]
     UnexpectedServerResponse(Cow<'static, str>),
-    /// The server answered `initialize` with a session ID but a body the
-    /// client could not parse. The server may already hold that session, so
-    /// the transport deletes it before reporting this error.
-    #[error("unexpected server response: {message}")]
-    UnexpectedInitializeResponse {
-        message: Cow<'static, str>,
+    /// The server answered `initialize` with a session ID, but the client could
+    /// not use the reply: its body failed to read, was too large, or did not
+    /// parse. The server may already hold that session.
+    ///
+    /// A [`StreamableHttpClient`] returns this so the transport can delete the
+    /// session. The transport then reports `error` itself, so callers of the
+    /// transport never see this variant.
+    // A plain `{error}` makes thiserror bound `Box<Self>: Display`, which
+    // recurses; format through a function instead.
+    #[error(fmt = fmt_unusable_initialize_response)]
+    UnusableInitializeResponse {
         session_id: String,
+        error: Box<StreamableHttpError<E>>,
     },
     /// A non-streaming HTTP response exceeded the client's byte limit.
     #[error("HTTP response body exceeded the maximum size of {max_size} bytes")]
@@ -275,15 +281,25 @@ pub enum StreamableHttpError<E: std::error::Error + Send + Sync + 'static> {
     ControlRequestTimeout,
 }
 
+/// Shows only the inner error: the session ID is cleanup state, not part of
+/// what went wrong.
+fn fmt_unusable_initialize_response<E: std::error::Error + Send + Sync + 'static>(
+    _session_id: &String,
+    error: &StreamableHttpError<E>,
+    f: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    std::fmt::Display::fmt(error, f)
+}
 impl<E: std::error::Error + Send + Sync + 'static> StreamableHttpError<E> {
-    /// Session ID the server issued with an `initialize` reply the client
-    /// could not use. The caller must delete that session.
-    pub(crate) fn unusable_initialize_session_id(&self) -> Option<Arc<str>> {
+    /// Splits off the session ID the server issued with an `initialize` reply
+    /// the client could not use, and returns the error to report. The caller
+    /// must delete that session.
+    pub(crate) fn take_initialize_session(self) -> (Option<Arc<str>>, Self) {
         match self {
-            Self::UnexpectedInitializeResponse { session_id, .. } => {
-                Some(Arc::from(session_id.as_str()))
+            Self::UnusableInitializeResponse { session_id, error } => {
+                (Some(Arc::from(session_id)), *error)
             }
-            _ => None,
+            error => (None, error),
         }
     }
 
@@ -1205,9 +1221,8 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         {
             Ok(response) => response,
             Err(error) => {
-                *issued = error
-                    .unusable_initialize_session_id()
-                    .map(|session_id| issue(session_id, custom_headers.clone()));
+                let (session_id, error) = error.take_initialize_session();
+                *issued = session_id.map(|session_id| issue(session_id, custom_headers.clone()));
                 return Err(error);
             }
         };
@@ -1361,15 +1376,13 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
             }
 
             Err(err) => {
-                let msg = format!("{:?}", err);
-                // A client that parses the body itself reports the session ID
+                // A client that reads the body itself reports the session ID
                 // of an unusable initialize reply in the error. Delete it before
                 // reporting, so a caller that exits on the error cannot cut the
                 // DELETE short.
-                if let Some(session_id) = err
-                    .unusable_initialize_session_id()
-                    .filter(|_| is_legacy_startup)
-                {
+                let (raw_session_id, err) = err.take_initialize_session();
+                let msg = format!("{:?}", err);
+                if let Some(session_id) = raw_session_id.filter(|_| is_legacy_startup) {
                     SessionCleanupInfo {
                         client: self.client.clone(),
                         uri: config.uri.clone(),
@@ -1841,7 +1854,8 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                                 // so delete the session now rather than at exit, and
                                 // before reporting so a caller that exits on the
                                 // error cannot cut the DELETE short.
-                                if let Some(session_id) = error.unusable_initialize_session_id() {
+                                let (raw_session_id, error) = error.take_initialize_session();
+                                if let Some(session_id) = raw_session_id {
                                     SessionCleanupInfo {
                                         client: self.client.clone(),
                                         uri: config.uri.clone(),
