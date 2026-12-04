@@ -1351,10 +1351,35 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
         {
             Ok(res) => {
                 let _ = responder.send(Ok(()));
-                res.expect_initialized::<C::Error>().await.map_err(
-                    WorkerQuitReason::fatal_context("process initialize response"),
-                )?
+                // A legacy server creates the session before we parse its reply,
+                // so an unusable body still leaves a session to delete.
+                let raw_session_id: Option<Arc<str>> = if is_legacy_startup {
+                    res.session_id().map(Arc::from)
+                } else {
+                    None
+                };
+                match res.expect_initialized::<C::Error>().await {
+                    Ok(initialized) => initialized,
+                    Err(error) => {
+                        if let Some(session_id) = raw_session_id {
+                            SessionCleanupInfo {
+                                client: self.client.clone(),
+                                uri: config.uri.clone(),
+                                session_id,
+                                auth_header: config.auth_header.clone(),
+                                protocol_headers: bootstrap_headers.clone(),
+                            }
+                            .delete()
+                            .await;
+                        }
+                        return Err(WorkerQuitReason::fatal(
+                            error,
+                            "process initialize response",
+                        ));
+                    }
+                }
             }
+
             Err(err) => {
                 let msg = format!("{:?}", err);
                 let _ = responder.send(Err(err));
