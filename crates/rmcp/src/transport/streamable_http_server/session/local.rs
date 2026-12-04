@@ -15,6 +15,7 @@ use tokio::{
     time::Instant,
 };
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::instrument;
 
 use crate::{
@@ -393,6 +394,13 @@ pub struct LocalSessionWorker {
     event_rx: Receiver<SessionEvent>,
     session_config: SessionConfig,
     event_store: Option<Arc<dyn EventStore>>,
+    /// Cancelled by [`LocalSessionHandle::close`].
+    closing: CancellationToken,
+    /// Cancelled once initialization is done; see [`LocalSessionHandle::close`].
+    ready: CancellationToken,
+    /// Cancels the handle's `worker_done` when the worker is dropped. Declared last, so it is
+    /// dropped after every response-stream sender above.
+    _done: DropGuard,
 }
 
 impl LocalSessionWorker {
@@ -897,6 +905,10 @@ pub struct LocalSessionHandle {
     id: SessionId,
     // after all event_tx drop, inner task will be terminated
     event_tx: Sender<SessionEvent>,
+    closing: CancellationToken,
+    /// Cancelled by the worker once the session is initialized (it then takes session events).
+    ready: CancellationToken,
+    worker_done: CancellationToken,
 }
 
 impl LocalSessionHandle {
@@ -905,8 +917,16 @@ impl LocalSessionHandle {
         &self.id
     }
 
-    /// Close the session
+    /// Close the session. For an initialized session, returns once the session worker has
+    /// ended and dropped every response stream of the session, so nothing more is written for it
+    /// after the return. Before initialization it does not wait (a pending `initialize` still
+    /// gets its response).
     pub async fn close(&self) -> Result<(), SessionError> {
+        self.closing.cancel();
+        if self.ready.is_cancelled() {
+            self.worker_done.cancelled().await;
+            return Ok(());
+        }
         self.event_tx
             .send(SessionEvent::Close)
             .await
@@ -1152,8 +1172,15 @@ impl Worker for LocalSessionWorker {
             .send(Ok(()))
             .map_err(|_| WorkerQuitReason::HandlerTerminated)?;
         let ct = context.cancellation_token.clone();
+        let closing = self.closing.clone();
+        // Set before the first check below: a `close()` that saw it unset has already
+        // cancelled `closing`, so the check ends the worker before it takes any event.
+        self.ready.cancel();
         let mut idle_deadline = self.next_idle_deadline();
         loop {
+            if closing.is_cancelled() {
+                return Err(WorkerQuitReason::TransportClosed);
+            }
             self.evict_expired_channels();
             let next_eviction = self.next_completed_eviction_deadline();
             let event = tokio::select! {
@@ -1169,6 +1196,9 @@ impl Worker for LocalSessionWorker {
                 }
                 _ = ct.cancelled() => {
                     return Err(WorkerQuitReason::Cancelled)
+                }
+                _ = closing.cancelled() => {
+                    return Err(WorkerQuitReason::TransportClosed)
                 }
                 _ = async {
                     match idle_deadline {
@@ -1212,10 +1242,15 @@ impl Worker for LocalSessionWorker {
                             // no need to unregister resource
                         }
                     };
-                    let handle_result = self
-                        .handle_server_message(message)
-                        .await
-                        .map_err(LocalSessionWorkerError::FailToHandleMessage);
+                    // A send blocked on a full response stream must not hold up a close.
+                    let handle_result = tokio::select! {
+                        result = self.handle_server_message(message) => {
+                            result.map_err(LocalSessionWorkerError::FailToHandleMessage)
+                        }
+                        _ = closing.cancelled() => {
+                            return Err(WorkerQuitReason::TransportClosed)
+                        }
+                    };
                     let _ = responder.send(handle_result).inspect_err(|error| {
                         tracing::warn!(?error, "failed to send message to http service handler");
                     });
@@ -1238,7 +1273,12 @@ impl Worker for LocalSessionWorker {
                         }
                         _ => {}
                     }
-                    context.send_to_handler(json_rpc_message).await?;
+                    tokio::select! {
+                        result = context.send_to_handler(json_rpc_message) => result?,
+                        _ = closing.cancelled() => {
+                            return Err(WorkerQuitReason::TransportClosed)
+                        }
+                    }
                 }
                 InnerEvent::FromHttpService(SessionEvent::EstablishRequestWiseChannel {
                     responder,
@@ -1362,9 +1402,15 @@ fn create_local_session_with_event_store(
     let (common_tx, _) = tokio::sync::mpsc::channel(config.channel_capacity);
     let common = CachedTx::new_common(common_tx, &id, event_store.clone());
     tracing::info!(session_id = ?id, "create new session");
+    let closing = CancellationToken::new();
+    let ready = CancellationToken::new();
+    let worker_done = CancellationToken::new();
     let handle = LocalSessionHandle {
         event_tx,
         id: id.clone(),
+        closing: closing.clone(),
+        ready: ready.clone(),
+        worker_done: worker_done.clone(),
     };
     let session_worker = LocalSessionWorker {
         next_http_request_id: 0,
@@ -1376,6 +1422,9 @@ fn create_local_session_with_event_store(
         event_rx,
         session_config: config.clone(),
         event_store,
+        closing,
+        ready,
+        _done: worker_done.drop_guard(),
     };
     (handle, session_worker)
 }

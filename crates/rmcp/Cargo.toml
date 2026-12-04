@@ -555,3 +555,8 @@ required-features = ["transport-streamable-http-client-reqwest"]
 name = "test_unix_socket_response_limits"
 path = "tests/test_unix_socket_response_limits.rs"
 required-features = ["transport-streamable-http-client-unix-socket"]
+
+[[test]]
+name = "test_session_close_inflight"
+required-features = ["server", "transport-streamable-http-server"]
+path = "tests/test_session_close_inflight.rs"
