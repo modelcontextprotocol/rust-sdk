@@ -645,6 +645,50 @@ struct SessionCleanupInfo<C> {
     protocol_headers: HashMap<HeaderName, HeaderValue>,
 }
 
+impl<C: StreamableHttpClient> SessionCleanupInfo<C> {
+    /// Sends the session DELETE, giving up after `SESSION_CLEANUP_TIMEOUT`.
+    ///
+    /// Failures are only logged: the worker is already shutting down and
+    /// has no caller left to report them to.
+    async fn delete(self) {
+        let session_id = self.session_id.clone();
+        match tokio::time::timeout(
+            SESSION_CLEANUP_TIMEOUT,
+            self.client.delete_session(
+                self.uri,
+                self.session_id,
+                self.auth_header,
+                self.protocol_headers,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {
+                tracing::info!(session_id = session_id.as_ref(), "delete session success")
+            }
+            Ok(Err(StreamableHttpError::ServerDoesNotSupportDeleteSession)) => {
+                tracing::info!(
+                    session_id = session_id.as_ref(),
+                    "server doesn't support delete session"
+                )
+            }
+            Ok(Err(e)) => {
+                tracing::error!(
+                    session_id = session_id.as_ref(),
+                    "fail to delete session: {e}"
+                );
+            }
+            Err(_elapsed) => {
+                tracing::warn!(
+                    session_id = session_id.as_ref(),
+                    "session cleanup timed out after {:?}",
+                    SESSION_CLEANUP_TIMEOUT
+                );
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct StreamableHttpClientWorker<C: StreamableHttpClient> {
@@ -1954,46 +1998,8 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
         streams.abort_all();
 
         // Cleanup session before returning (ensures close() waits for session deletion)
-        // Use a timeout to prevent indefinite hangs if the server is unresponsive
         if let Some(cleanup) = session_cleanup_info {
-            let cleanup_session_id = cleanup.session_id.clone();
-            match tokio::time::timeout(
-                SESSION_CLEANUP_TIMEOUT,
-                cleanup.client.delete_session(
-                    cleanup.uri,
-                    cleanup.session_id,
-                    cleanup.auth_header,
-                    cleanup.protocol_headers,
-                ),
-            )
-            .await
-            {
-                Ok(Ok(_)) => {
-                    tracing::info!(
-                        session_id = cleanup_session_id.as_ref(),
-                        "delete session success"
-                    )
-                }
-                Ok(Err(StreamableHttpError::ServerDoesNotSupportDeleteSession)) => {
-                    tracing::info!(
-                        session_id = cleanup_session_id.as_ref(),
-                        "server doesn't support delete session"
-                    )
-                }
-                Ok(Err(e)) => {
-                    tracing::error!(
-                        session_id = cleanup_session_id.as_ref(),
-                        "fail to delete session: {e}"
-                    );
-                }
-                Err(_elapsed) => {
-                    tracing::warn!(
-                        session_id = cleanup_session_id.as_ref(),
-                        "session cleanup timed out after {:?}",
-                        SESSION_CLEANUP_TIMEOUT
-                    );
-                }
-            }
+            cleanup.delete().await;
         }
 
         loop_result
