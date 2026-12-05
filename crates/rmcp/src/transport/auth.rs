@@ -4278,43 +4278,37 @@ impl OAuthState {
         client_id: &str,
         credentials: OAuthTokenResponse,
     ) -> Result<(), AuthError> {
-        if let OAuthState::Unauthorized(manager) = self {
-            let replacement = AuthorizationManager::new_inner(
-                DEFAULT_EXCHANGE_URL,
-                Arc::clone(&manager.http_client),
-                manager.refresh_redirect_policy,
-            )
-            .await?;
-            let mut manager = std::mem::replace(manager, replacement);
-
-            let granted_scopes: Vec<String> = credentials
-                .scopes()
-                .map(|scopes| scopes.iter().map(|s| s.to_string()).collect())
-                .unwrap_or_default();
-
-            *manager.current_scopes.write().await = granted_scopes.clone();
-
-            let resolution = manager.resolve_metadata().await?;
-            manager.metadata = Some(resolution.metadata);
-
-            let stored = StoredCredentials {
-                client_id: client_id.to_string(),
-                token_response: Some(credentials),
-                granted_scopes,
-                token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-                issuer: manager.metadata_issuer(),
-            };
-            manager.credential_store.save(stored).await?;
-
-            manager.configure_client_id(client_id)?;
-
-            *self = OAuthState::Authorized(manager);
-            Ok(())
-        } else {
-            Err(AuthError::InternalError(
+        let OAuthState::Unauthorized(manager) = self else {
+            return Err(AuthError::InternalError(
                 "Cannot set credentials in this state".to_string(),
-            ))
+            ));
+        };
+
+        let granted_scopes: Vec<String> = credentials
+            .scopes()
+            .map(|scopes| scopes.iter().map(|s| s.to_string()).collect())
+            .unwrap_or_default();
+
+        let resolution = manager.resolve_metadata().await?;
+        manager.metadata = Some(resolution.metadata);
+
+        let stored = StoredCredentials {
+            client_id: client_id.to_string(),
+            token_response: Some(credentials),
+            granted_scopes: granted_scopes.clone(),
+            token_received_at: Some(AuthorizationManager::now_epoch_secs()),
+            issuer: manager.metadata_issuer(),
+        };
+        manager.credential_store.save(stored).await?;
+
+        manager.configure_client_id(client_id)?;
+        *manager.current_scopes.write().await = granted_scopes;
+
+        let placeholder = self.placeholder_state().await?;
+        if let OAuthState::Unauthorized(manager) = std::mem::replace(self, placeholder) {
+            *self = OAuthState::Authorized(manager);
         }
+        Ok(())
     }
 
     /// Start authorization.
@@ -4375,28 +4369,30 @@ impl OAuthState {
 
     /// complete authorization
     pub async fn complete_authorization(&mut self) -> Result<(), AuthError> {
+        if !matches!(self, OAuthState::Session(_)) {
+            return Err(AuthError::InternalError("Not in session state".to_string()));
+        }
         let placeholder = self.placeholder_state().await?;
         if let OAuthState::Session(session) = std::mem::replace(self, placeholder) {
             *self = OAuthState::Authorized(session.auth_manager);
-            Ok(())
-        } else {
-            Err(AuthError::InternalError("Not in session state".to_string()))
         }
+        Ok(())
     }
     /// convert to authorized http client
     pub async fn to_authorized_http_client(&mut self) -> Result<(), AuthError> {
+        if !matches!(self, OAuthState::Authorized(_)) {
+            return Err(AuthError::InternalError(
+                "Not in authorized state".to_string(),
+            ));
+        }
         let placeholder = self.placeholder_state().await?;
         if let OAuthState::Authorized(manager) = std::mem::replace(self, placeholder) {
             *self = OAuthState::AuthorizedHttpClient(AuthorizedHttpClient::new(
                 Arc::new(manager),
                 None,
             ));
-            Ok(())
-        } else {
-            Err(AuthError::InternalError(
-                "Not in authorized state".to_string(),
-            ))
         }
+        Ok(())
     }
 
     /// request scope upgrade (Authorized -> Session); returns auth URL to open
@@ -4537,8 +4533,7 @@ impl OAuthState {
         &mut self,
         config: ClientCredentialsConfig,
     ) -> Result<(), AuthError> {
-        let placeholder = self.placeholder_state().await?;
-        let OAuthState::Unauthorized(mut manager) = std::mem::replace(self, placeholder) else {
+        let OAuthState::Unauthorized(manager) = self else {
             return Err(AuthError::InternalError(
                 "Client credentials flow requires Unauthorized state".to_string(),
             ));
@@ -4557,7 +4552,10 @@ impl OAuthState {
         // Exchange credentials for token
         manager.exchange_client_credentials(&config).await?;
 
-        *self = OAuthState::Authorized(manager);
+        let placeholder = self.placeholder_state().await?;
+        if let OAuthState::Unauthorized(manager) = std::mem::replace(self, placeholder) {
+            *self = OAuthState::Authorized(manager);
+        }
         Ok(())
     }
 }
@@ -9993,6 +9991,158 @@ mod tests {
             !matches!(oauth_client.auth_type(), AuthType::RequestBody),
             "expected HTTP Basic auth when server only supports client_secret_basic"
         );
+    }
+
+    #[tokio::test]
+    async fn oauth_state_restores_manager_after_failed_client_credentials() {
+        let client = Arc::new(RecordingOAuthHttpClient::default());
+        let mut state = super::OAuthState::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            client.clone(),
+        )
+        .await
+        .unwrap();
+        let config = super::ClientCredentialsConfig::ClientSecret {
+            client_id: "m2m-client".to_string(),
+            client_secret: "test-secret".to_string(),
+            scopes: vec![],
+            resource: Some("https://mcp.example.com/mcp".to_string()),
+        };
+
+        assert!(
+            state
+                .authenticate_client_credentials(config.clone())
+                .await
+                .is_err()
+        );
+        assert!(
+            matches!(state, super::OAuthState::Unauthorized(_)),
+            "state should remain Unauthorized after a failed client credentials attempt"
+        );
+
+        let after_first_failure = client.requests().len();
+        let mut retry_responses = preregistered_discovery_responses();
+        retry_responses.push(http_response(
+            200,
+            serde_json::json!({
+                "access_token": "m2m-token",
+                "token_type": "Bearer",
+                "expires_in": 3600
+            }),
+        ));
+        client.responses.lock().unwrap().extend(retry_responses);
+
+        state.authenticate_client_credentials(config).await.unwrap();
+        assert!(matches!(state, super::OAuthState::Authorized(_)));
+
+        let retry: Vec<String> = client.requests()[after_first_failure..]
+            .iter()
+            .map(|r| r.uri.clone())
+            .collect();
+        assert!(
+            retry
+                .first()
+                .is_some_and(|uri| uri.starts_with("https://mcp.example.com")),
+            "retry must start at the original server, got {retry:?}"
+        );
+        assert!(
+            !retry.iter().any(|uri| uri.starts_with("http://localhost")),
+            "retry must not fall back to localhost placeholder, got {retry:?}"
+        );
+        let (_, creds) = state.get_credentials().await.unwrap();
+        assert_eq!(creds.unwrap().access_token().secret(), "m2m-token");
+    }
+
+    #[tokio::test]
+    async fn oauth_state_restores_manager_after_failed_set_credentials() {
+        use oauth2::Scope;
+
+        let client = Arc::new(RecordingOAuthHttpClient::default());
+        let mut state = super::OAuthState::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            client.clone(),
+        )
+        .await
+        .unwrap();
+
+        let mut token = make_token_response("saved-token", Some(3600));
+        token.set_scopes(Some(vec![Scope::new("read".to_string())]));
+
+        assert!(state.set_credentials("id", token.clone()).await.is_err());
+        match &state {
+            super::OAuthState::Unauthorized(manager) => {
+                assert!(
+                    manager.current_scopes.read().await.is_empty(),
+                    "failed set_credentials must not mutate current_scopes"
+                );
+            }
+            _ => panic!("state should remain Unauthorized after failed set_credentials"),
+        }
+
+        let after_first_failure = client.requests().len();
+        client
+            .responses
+            .lock()
+            .unwrap()
+            .extend(preregistered_discovery_responses());
+
+        state.set_credentials("id", token).await.unwrap();
+        assert!(matches!(state, super::OAuthState::Authorized(_)));
+
+        let retry: Vec<String> = client.requests()[after_first_failure..]
+            .iter()
+            .map(|r| r.uri.clone())
+            .collect();
+        assert!(
+            retry
+                .first()
+                .is_some_and(|uri| uri.starts_with("https://mcp.example.com")),
+            "retry must start at the original server, got {retry:?}"
+        );
+        assert!(
+            !retry.iter().any(|uri| uri.starts_with("http://localhost")),
+            "retry must not fall back to localhost placeholder, got {retry:?}"
+        );
+        let (client_id, creds) = state.get_credentials().await.unwrap();
+        assert_eq!(client_id, "id");
+        assert_eq!(creds.unwrap().access_token().secret(), "saved-token");
+    }
+
+    #[tokio::test]
+    async fn oauth_state_preserves_state_on_wrong_state_transitions() {
+        let client = Arc::new(RecordingOAuthHttpClient::with_responses(
+            preregistered_discovery_responses(),
+        ));
+        let mut state = super::OAuthState::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            client.clone(),
+        )
+        .await
+        .unwrap();
+
+        assert!(state.to_authorized_http_client().await.is_err());
+        assert!(matches!(state, super::OAuthState::Unauthorized(_)));
+
+        state
+            .set_credentials("id", make_token_response("saved-token", Some(3600)))
+            .await
+            .unwrap();
+        assert!(matches!(state, super::OAuthState::Authorized(_)));
+
+        assert!(
+            state
+                .authenticate_client_credentials(client_secret_credentials_config())
+                .await
+                .is_err()
+        );
+        assert!(matches!(state, super::OAuthState::Authorized(_)));
+
+        assert!(state.complete_authorization().await.is_err());
+        assert!(matches!(state, super::OAuthState::Authorized(_)));
+
+        let (client_id, creds) = state.get_credentials().await.unwrap();
+        assert_eq!(client_id, "id");
+        assert_eq!(creds.unwrap().access_token().secret(), "saved-token");
     }
 
     #[test]
