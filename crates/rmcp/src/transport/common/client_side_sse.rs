@@ -1043,19 +1043,33 @@ mod tests {
 
     #[tokio::test]
     async fn graceful_close_with_never_retry_transitions_to_terminated() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let polls_clone = polls.clone();
+        // A non-fused inner stream that returns `None` on the first poll and
+        // yields a valid JSON-RPC notification if polled again. Without
+        // transitioning to `Terminated`, a second `poll_next` polls the inner
+        // stream again and surfaces `Some(Ok(_))`.
+        let inner: BoxedSseResponse = futures::stream::poll_fn(move |_cx| {
+            if polls_clone.fetch_add(1, Ordering::Relaxed) == 0 {
+                Poll::Ready(None)
+            } else {
+                let sse = Sse::default()
+                    .data(r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#);
+                Poll::Ready(Some(Ok(sse)))
+            }
+        })
+        .boxed();
+
         let attempts = Arc::new(AtomicUsize::new(0));
         let connector = CountingReconnect {
             attempts: attempts.clone(),
         };
-        let stream = SseAutoReconnectStream::new(
-            futures::stream::empty().boxed(),
-            connector,
-            Arc::new(NeverRetry),
-        );
+        let stream = SseAutoReconnectStream::new(inner, connector, Arc::new(NeverRetry));
         let mut stream = std::pin::pin!(stream);
 
         assert!(stream.next().await.is_none());
         assert!(stream.next().await.is_none());
+        assert_eq!(polls.load(Ordering::Relaxed), 1);
         assert_eq!(attempts.load(Ordering::Relaxed), 0);
     }
 }
