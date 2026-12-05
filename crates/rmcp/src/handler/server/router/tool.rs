@@ -630,7 +630,9 @@ mod tests {
     use crate::{
         RoleServer,
         handler::server::wrapper::Parameters,
-        model::{CallToolRequestParams, ErrorCode, NumberOrString},
+        model::{
+            CallToolRequestParams, ErrorCode, NumberOrString, ProgressToken, RequestMetaObject,
+        },
         service::{AtomicU32RequestIdProvider, Peer, RequestContext},
     };
 
@@ -722,5 +724,59 @@ mod tests {
             .expect_err("disabled tool should reject");
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
         assert_eq!(err.message, "tool not found");
+    }
+
+    fn progress_tokens_seen_by_meta_then_context(
+        meta: RequestMetaObject,
+        context: RequestContext<RoleServer>,
+    ) -> String {
+        format!(
+            "{:?} {:?}",
+            meta.get_progress_token(),
+            context.meta.get_progress_token()
+        )
+    }
+
+    #[tokio::test]
+    async fn test_meta_extractor_leaves_request_context_meta_intact() {
+        let service = DummyService;
+        let router = ToolRouter::new().with_route(ToolRoute::new(
+            crate::model::Tool::new("probe", "probe", Arc::new(Default::default())),
+            progress_tokens_seen_by_meta_then_context,
+        ));
+
+        let id_provider: Arc<dyn crate::service::RequestIdProvider> =
+            Arc::new(AtomicU32RequestIdProvider::default());
+        let (peer, _rx) = Peer::<RoleServer>::new(id_provider, None);
+        let mut request_context = RequestContext::new(NumberOrString::Number(1), peer);
+        let token = ProgressToken(NumberOrString::Number(7));
+        request_context.meta.set_progress_token(token.clone());
+        let ctx = crate::handler::server::tool::ToolCallContext::new(
+            &service,
+            CallToolRequestParams {
+                meta: None,
+                name: Cow::Borrowed("probe"),
+                arguments: None,
+                input_responses: None,
+                request_state: None,
+            },
+            request_context,
+        );
+
+        let result = router.call(ctx).await.expect("probe tool should succeed");
+        let CallToolResponse::Complete(result) = result else {
+            panic!("expected complete CallToolResult");
+        };
+        let text = result
+            .content
+            .first()
+            .and_then(|content| content.as_text())
+            .map(|text| text.text.clone())
+            .expect("probe result should include text");
+        assert_eq!(
+            text,
+            format!("{:?} {:?}", Some(&token), Some(&token)),
+            "a RequestContext extracted after RequestMetaObject must still carry the meta"
+        );
     }
 }
