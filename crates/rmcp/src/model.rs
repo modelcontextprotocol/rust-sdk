@@ -784,7 +784,8 @@ impl ErrorData {
         Self::internal_error(
             format!(
                 "Incoming response exceeded the maximum line length ({max_line_length} bytes); \
-                 raise it with AsyncRwTransport::with_max_line_length"
+                 raise it with AsyncRwTransport::with_max_line_length \
+                 (or TokioChildProcessBuilder::max_line_length for a child process)"
             ),
             Some(Value::Object(data)),
         )

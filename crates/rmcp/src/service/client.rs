@@ -126,7 +126,8 @@ pub enum ClientInitializeError {
 
     #[error(
         "Incoming response exceeded the maximum line length ({max_line_length} bytes); \
-         raise it with AsyncRwTransport::with_max_line_length"
+         raise it with AsyncRwTransport::with_max_line_length \
+         (or TokioChildProcessBuilder::max_line_length for a child process)"
     )]
     ResponseTooLarge { max_line_length: usize },
 }
