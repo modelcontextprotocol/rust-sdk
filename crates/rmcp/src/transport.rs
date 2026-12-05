@@ -172,7 +172,11 @@ where
     /// Receive a message from the transport, this operation is sequential.
     fn receive(&mut self) -> impl Future<Output = Option<RxJsonRpcMessage<R>>> + Send;
 
-    /// Close the transport
+    /// Close the transport.
+    ///
+    /// Before closing, `close` should finish, best effort and within a bound, a message that a
+    /// dropped `send` future left buffered in the transport, so that the peer never sees a partial
+    /// message at the end of the stream (see `send`).
     fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
