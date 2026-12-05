@@ -107,11 +107,19 @@ pub struct StringSchema {
     pub description: Option<Cow<'static, str>>,
 
     /// Minimum string length
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_impl::json_integer::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub min_length: Option<u32>,
 
     /// Maximum string length
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_impl::json_integer::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_length: Option<u32>,
 
     /// String format - limited to: "email", "uri", "date", "date-time"
@@ -374,15 +382,27 @@ pub struct IntegerSchema {
     pub description: Option<Cow<'static, str>>,
 
     /// Minimum value (inclusive)
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_impl::json_integer::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub minimum: Option<i64>,
 
     /// Maximum value (inclusive)
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_impl::json_integer::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub maximum: Option<i64>,
 
     /// Default value
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_impl::json_integer::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub default: Option<i64>,
 }
 
@@ -685,9 +705,17 @@ pub struct UntitledMultiSelectEnumSchema {
     pub title: Option<Cow<'static, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<Cow<'static, str>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_impl::json_integer::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub min_items: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_impl::json_integer::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_items: Option<u64>,
     pub items: UntitledItems,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -706,9 +734,17 @@ pub struct TitledMultiSelectEnumSchema {
     pub title: Option<Cow<'static, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<Cow<'static, str>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_impl::json_integer::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub min_items: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_impl::json_integer::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_items: Option<u64>,
     pub items: TitledItems,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1858,6 +1894,64 @@ mod tests {
 
     fn integer_schema_json() -> serde_json::Value {
         serde_json::to_value(IntegerSchema::new().range(0, 150)).unwrap()
+    }
+
+    #[rstest]
+    #[case::float_form(r#"{"type":"integer","minimum":0.0,"maximum":100.0,"default":5.0}"#)]
+    #[case::exponent_form(r#"{"type":"integer","minimum":0,"maximum":1e2,"default":5}"#)]
+    fn integer_schema_accepts_integers_in_float_form(#[case] raw: &str) {
+        let PrimitiveSchemaDefinition::Integer(schema) = serde_json::from_str(raw).unwrap() else {
+            panic!("expected an integer schema");
+        };
+        assert_eq!(
+            (schema.minimum, schema.maximum, schema.default),
+            (Some(0), Some(100), Some(5))
+        );
+    }
+
+    #[test]
+    fn length_and_item_bounds_accept_integers_in_float_form() {
+        let string: StringSchema =
+            serde_json::from_value(json!({"type": "string", "minLength": 1.0, "maxLength": 1e1}))
+                .unwrap();
+        assert_eq!((string.min_length, string.max_length), (Some(1), Some(10)));
+
+        let multi: UntitledMultiSelectEnumSchema = serde_json::from_value(json!({
+            "type": "array",
+            "minItems": 1.0,
+            "maxItems": 2.0,
+            "items": {"type": "string", "enum": ["a", "b"]}
+        }))
+        .unwrap();
+        assert_eq!((multi.min_items, multi.max_items), (Some(1), Some(2)));
+    }
+
+    #[rstest]
+    #[case::integer(r#"{"type":"integer","minimum":0,"maximum":150.0}"#)]
+    #[case::string(r#"{"type":"string","minLength":1.0,"maxLength":10}"#)]
+    #[case::multi_select(
+        r#"{"type":"array","minItems":1.0,"maxItems":5.0,"items":{"anyOf":[{"const":"a","title":"A"}]}}"#
+    )]
+    fn primitive_schema_reads_float_form_bounds_like_integer_form(#[case] raw: &str) {
+        let float_form: PrimitiveSchemaDefinition = serde_json::from_str(raw).unwrap();
+        let integer_form: PrimitiveSchemaDefinition =
+            serde_json::from_str(&raw.replace(".0", "")).unwrap();
+        assert_eq!(float_form, integer_form);
+    }
+
+    #[rstest]
+    #[case::fractional(json!({"type": "integer", "maximum": 99.5}))]
+    #[case::beyond_exact_float(json!({"type": "integer", "maximum": 1e300}))]
+    #[case::negative_length(json!({"type": "string", "minLength": -1}))]
+    fn non_integral_or_out_of_range_bounds_are_rejected(#[case] value: serde_json::Value) {
+        let result = serde_json::from_value::<PrimitiveSchemaDefinition>(value);
+        assert!(result.is_err(), "{result:?}");
+    }
+
+    #[test]
+    fn integer_schema_without_bounds_still_deserializes() {
+        let schema: IntegerSchema = serde_json::from_value(json!({"type": "integer"})).unwrap();
+        assert_eq!(schema, IntegerSchema::new());
     }
 
     fn boolean_schema_json() -> serde_json::Value {
