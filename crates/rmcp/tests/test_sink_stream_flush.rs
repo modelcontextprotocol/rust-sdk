@@ -391,6 +391,9 @@ async fn holding_sink_body() {
 /// 3. A peer that stops reading: the close's flush is bounded (`CLOSE_FLUSH_TIMEOUT`, 500 ms), so
 /// the server stops within the drain deadline on EOF (5 s) plus 500 ms plus slack, for a byte sink
 /// over a full pipe and for a sink that is never released. Shutdown timing only.
+///
+/// This is a guard, not a regression test: it also passes on the base commit, where `close()`
+/// returned without touching the sink. It exists so that a future flush that can hang is caught.
 #[tokio::test(start_paused = true)]
 async fn close_flush_is_bounded_when_the_peer_stops_reading() {
     in_local_set(bounded_body()).await;
