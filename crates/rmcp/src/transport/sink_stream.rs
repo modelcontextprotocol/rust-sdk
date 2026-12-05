@@ -8,14 +8,24 @@ use crate::service::{RxJsonRpcMessage, ServiceRole, TxJsonRpcMessage};
 
 pub struct SinkStreamTransport<Si, St> {
     stream: St,
-    sink: Arc<Mutex<Si>>,
+    sink: Arc<Mutex<SinkState<Si>>>,
+}
+
+struct SinkState<Si> {
+    sink: Si,
+    /// Set when a `send` returned an error, and never cleared: the sink may then be permanently
+    /// unusable, and `close` does not poll it again.
+    failed: bool,
 }
 
 impl<Si, St> SinkStreamTransport<Si, St> {
     pub fn new(sink: Si, stream: St) -> Self {
         Self {
             stream,
-            sink: Arc::new(Mutex::new(sink)),
+            sink: Arc::new(Mutex::new(SinkState {
+                sink,
+                failed: false,
+            })),
         }
     }
 }
@@ -36,7 +46,13 @@ where
         let lock = self.sink.clone();
         async move {
             let mut write = lock.lock().await;
-            write.send(item).await
+            let result = write.sink.send(item).await;
+            // A send future dropped while pending leaves `failed` unchanged, so without an
+            // earlier failure `close` still flushes what it left buffered.
+            if result.is_err() {
+                write.failed = true;
+            }
+            result
         }
     }
 
@@ -51,10 +67,13 @@ where
         // a request the peer cancelled). Flush it before closing, so that the peer does not get a
         // truncated or missing message. Best effort: once the lock is held, the flush is bounded
         // by CLOSE_FLUSH_TIMEOUT, as in `AsyncRwTransport::close` (a send future that is still
-        // alive holds the lock until it ends or is dropped). The sink itself is not closed, as
-        // before.
+        // alive holds the lock until it ends or is dropped). After a send that returned an error
+        // `close` does not poll the sink: it may be permanently unusable, and a sink may panic when
+        // polled after a failure. The sink itself is not closed, as before.
         let mut write = self.sink.lock().await;
-        super::flush_before_close::<TxJsonRpcMessage<Role>, _>(&mut *write).await;
+        if !write.failed {
+            super::flush_before_close::<TxJsonRpcMessage<Role>, _>(&mut write.sink).await;
+        }
         Ok(())
     }
 }

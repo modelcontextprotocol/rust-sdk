@@ -495,3 +495,78 @@ async fn eof_first_body() {
     assert_eq!(s.events.recv().await, Some("close"), "close after the drop");
     assert_whole_with_progress(&hold.out(), true);
 }
+
+/// A sink that fails once, in `poll_ready` or in `poll_flush`, and panics if any method is called
+/// after that failure (the `Sink` contract lets a sink be permanently unusable after an error).
+struct FailOnce {
+    at_flush: bool,
+    failed: bool,
+}
+
+impl FailOnce {
+    fn fail(&mut self, step: &str) -> Poll<Result<(), std::io::Error>> {
+        self.failed = true;
+        Poll::Ready(Err(std::io::Error::other(format!("{step} failed"))))
+    }
+}
+
+impl Sink<ServerJsonRpcMessage> for FailOnce {
+    type Error = std::io::Error;
+
+    fn poll_ready(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
+        assert!(!self.failed, "poll_ready after the sink failed");
+        if self.at_flush {
+            Poll::Ready(Ok(()))
+        } else {
+            self.fail("poll_ready")
+        }
+    }
+
+    fn start_send(self: Pin<&mut Self>, _item: ServerJsonRpcMessage) -> Result<(), Self::Error> {
+        assert!(!self.failed, "start_send after the sink failed");
+        Ok(())
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
+        assert!(!self.failed, "poll_flush after the sink failed");
+        self.fail("poll_flush")
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        assert!(!self.failed, "poll_close after the sink failed");
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// 5. A send that returned an error leaves the sink alone at close: `close` does not flush a sink
+/// whose `poll_ready` or `poll_flush` has failed, so a sink that panics when polled after a failure
+/// does not turn the send's error into a panic at shutdown.
+#[tokio::test]
+async fn close_does_not_poll_a_sink_after_a_failed_send() {
+    for at_flush in [false, true] {
+        let mut transport = SinkStreamTransport::new(
+            FailOnce {
+                at_flush,
+                failed: false,
+            },
+            futures::stream::empty::<ClientJsonRpcMessage>(),
+        );
+        let progress: ServerJsonRpcMessage = serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": { "progressToken": 1, "progress": 1.0 }
+        }))
+        .unwrap();
+        let sent = Transport::<RoleServer>::send(&mut transport, progress).await;
+        assert!(sent.is_err(), "the send fails (at_flush: {at_flush})");
+        Transport::<RoleServer>::close(&mut transport)
+            .await
+            .unwrap();
+    }
+}
