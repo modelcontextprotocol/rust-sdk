@@ -46,6 +46,15 @@ where
     }
 
     async fn close(&mut self) -> Result<(), Self::Error> {
+        // `send` is `SinkExt::send`, which leaves its message buffered in the sink if its future
+        // is dropped before the flush completes (the service loop abandons the progress write of
+        // a request the peer cancelled). Flush it before closing, so that the peer does not get a
+        // truncated or missing message. Best effort: once the lock is held, the flush is bounded
+        // by CLOSE_FLUSH_TIMEOUT, as in `AsyncRwTransport::close` (a send future that is still
+        // alive holds the lock until it ends or is dropped). The sink itself is not closed, as
+        // before.
+        let mut write = self.sink.lock().await;
+        super::flush_before_close::<TxJsonRpcMessage<Role>, _>(&mut *write).await;
         Ok(())
     }
 }
