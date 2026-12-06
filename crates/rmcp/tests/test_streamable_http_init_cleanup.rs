@@ -6,7 +6,8 @@
 //! A legacy initialize response can carry `Mcp-Session-Id` while the client
 //! cannot use the reply: its body, content type, id or result is wrong. The
 //! server has already created that session, so the client must DELETE it
-//! before reporting the failure (#1357).
+//! before reporting the failure (#1357). The startup cases run against both
+//! built-in clients, reqwest and (on Unix) the Unix-socket client.
 
 use std::{
     collections::HashMap,
@@ -239,10 +240,10 @@ enum BrokenStartup {
 /// A legacy server that creates a session on `initialize` and then breaks the
 /// startup as `startup` describes. The built-in clients parse JSON bodies
 /// themselves, so this covers paths the custom client above cannot reach.
-async fn broken_startup_server(
+fn broken_startup_router(
     startup: BrokenStartup,
     deletes: Arc<Mutex<Vec<RecordedDelete>>>,
-) -> (String, tokio::task::JoinHandle<()>) {
+) -> axum::Router {
     use axum::{
         Router,
         body::Bytes,
@@ -362,13 +363,17 @@ async fn broken_startup_server(
         }
     };
 
-    let router = Router::new().route(
+    Router::new().route(
         "/mcp",
         post(post_handler)
             .delete(delete_handler)
             // No standalone SSE stream.
             .get(|| async { StatusCode::METHOD_NOT_ALLOWED }),
-    );
+    )
+}
+
+/// Serves `router` on a local TCP port and returns its `/mcp` URI.
+async fn serve_tcp(router: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let uri = format!("http://{}/mcp", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
@@ -404,9 +409,70 @@ async fn reqwest_failed_startup_deletes_the_raw_session(
     #[case] startup: BrokenStartup,
 ) {
     let deletes = Arc::<Mutex<Vec<RecordedDelete>>>::default();
-    let (uri, server) = broken_startup_server(startup, deletes.clone()).await;
+    let (uri, server) = serve_tcp(broken_startup_router(startup, deletes.clone())).await;
 
     assert_initialize_fails(reqwest::Client::new(), &uri, auto).await;
+    assert_single_delete(&deletes).await;
+    server.abort();
+}
+
+/// Serves `router` over HTTP/1.1 on a Unix socket. `axum::serve` is not used
+/// because its Unix listener support needs a `LocalSet` on Linux.
+#[cfg(all(unix, feature = "transport-streamable-http-client-unix-socket"))]
+fn serve_unix(
+    listener: tokio::net::UnixListener,
+    router: axum::Router,
+) -> tokio::task::JoinHandle<()> {
+    use hyper_util::rt::TokioIo;
+    use tower_service::Service;
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let router = router.clone();
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(
+                    move |request: hyper::Request<hyper::body::Incoming>| {
+                        router.clone().call(request)
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    })
+}
+
+/// The Unix-socket client parses initialize replies itself, like reqwest, so
+/// it needs the same coverage.
+#[cfg(all(unix, feature = "transport-streamable-http-client-unix-socket"))]
+#[rstest]
+#[tokio::test]
+async fn unix_socket_failed_startup_deletes_the_raw_session(
+    #[values(false, true)] auto: bool,
+    #[values(
+        BrokenStartup::MalformedJson,
+        BrokenStartup::EmptyJson,
+        BrokenStartup::OversizedJson,
+        BrokenStartup::BrokenBody,
+        BrokenStartup::JsonRpcError,
+        BrokenStartup::InitializedRejected,
+        BrokenStartup::NotInitializeResult,
+        BrokenStartup::WrongId,
+        BrokenStartup::NoContentType,
+        BrokenStartup::TextContentType
+    )]
+    startup: BrokenStartup,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("mcp.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let deletes = Arc::<Mutex<Vec<RecordedDelete>>>::default();
+    let server = serve_unix(listener, broken_startup_router(startup, deletes.clone()));
+
+    let uri = "http://localhost/mcp";
+    let client = rmcp::transport::UnixSocketHttpClient::new(socket.to_str().unwrap(), uri);
+    assert_initialize_fails(client, uri, auto).await;
     assert_single_delete(&deletes).await;
     server.abort();
 }
