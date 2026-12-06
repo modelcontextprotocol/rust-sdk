@@ -13,8 +13,8 @@ pub struct SinkStreamTransport<Si, St> {
 
 struct SinkState<Si> {
     sink: Si,
-    /// Set when a `send` returned an error, and never cleared: the sink may then be permanently
-    /// unusable, and `close` does not poll it again.
+    /// Set when a `send` or the close flush returned an error, and never cleared: the sink may
+    /// then be permanently unusable, and `close` does not poll it again.
     failed: bool,
 }
 
@@ -67,12 +67,17 @@ where
         // a request the peer cancelled). Flush it before closing, so that the peer does not get a
         // truncated or missing message. Best effort: once the lock is held, the flush is bounded
         // by CLOSE_FLUSH_TIMEOUT, as in `AsyncRwTransport::close` (a send future that is still
-        // alive holds the lock until it ends or is dropped). After a send that returned an error
-        // `close` does not poll the sink: it may be permanently unusable, and a sink may panic when
-        // polled after a failure. The sink itself is not closed, as before.
+        // alive holds the lock until it ends or is dropped). After a send or an earlier close flush
+        // that returned an error, `close` does not poll the sink: it may be permanently unusable,
+        // and a sink may panic when polled after a failure. A flush that timed out has not failed
+        // (it is still pending), so a later `close` flushes again, bounded again. The sink itself
+        // is not closed, as before.
         let mut write = self.sink.lock().await;
-        if !write.failed {
-            super::flush_before_close::<TxJsonRpcMessage<Role>, _>(&mut write.sink).await;
+        if !write.failed
+            && super::flush_before_close::<TxJsonRpcMessage<Role>, _>(&mut write.sink).await
+                == super::CloseFlush::Failed
+        {
+            write.failed = true;
         }
         Ok(())
     }

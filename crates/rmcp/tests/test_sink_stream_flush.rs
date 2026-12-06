@@ -570,3 +570,72 @@ async fn close_does_not_poll_a_sink_after_a_failed_send() {
             .unwrap();
     }
 }
+
+/// A sink whose first flush stays pending (the send is dropped with its item buffered), whose
+/// second flush (from `close`) fails, and which panics if any method is called after that failure.
+#[derive(Default)]
+struct FailAtCloseFlush {
+    flushes: usize,
+    failed: bool,
+}
+
+impl Sink<ServerJsonRpcMessage> for FailAtCloseFlush {
+    type Error = std::io::Error;
+
+    fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        assert!(!self.failed, "poll_ready after the sink failed");
+        Poll::Ready(Ok(()))
+    }
+
+    fn start_send(self: Pin<&mut Self>, _item: ServerJsonRpcMessage) -> Result<(), Self::Error> {
+        assert!(!self.failed, "start_send after the sink failed");
+        Ok(())
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
+        assert!(!self.failed, "poll_flush after the sink failed");
+        self.flushes += 1;
+        if self.flushes == 1 {
+            return Poll::Pending;
+        }
+        self.failed = true;
+        Poll::Ready(Err(std::io::Error::other("flush at close failed")))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        assert!(!self.failed, "poll_close after the sink failed");
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// 6. A close flush that fails leaves the sink alone afterwards: a send is dropped while its flush
+/// is pending, the flush at the first `close` fails, and a second `close` does not poll the sink
+/// again (a sink that panics when polled after a failure would otherwise panic there).
+#[tokio::test]
+async fn second_close_does_not_poll_a_sink_whose_close_flush_failed() {
+    use futures::FutureExt;
+    let mut transport = SinkStreamTransport::new(
+        FailAtCloseFlush::default(),
+        futures::stream::empty::<ClientJsonRpcMessage>(),
+    );
+    let progress: ServerJsonRpcMessage = serde_json::from_value(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/progress",
+        "params": { "progressToken": 1, "progress": 1.0 }
+    }))
+    .unwrap();
+    let send = Transport::<RoleServer>::send(&mut transport, progress);
+    assert!(
+        send.now_or_never().is_none(),
+        "the send is pending at its flush"
+    );
+    Transport::<RoleServer>::close(&mut transport)
+        .await
+        .unwrap();
+    Transport::<RoleServer>::close(&mut transport)
+        .await
+        .unwrap();
+}

@@ -796,7 +796,8 @@ where
         // stopped reading cannot hold the shutdown, and a write error or the timeout still leaves
         // the line partial.
         if let Some(mut framed) = write.take() {
-            super::flush_before_close::<TxJsonRpcMessage<Role>, _>(&mut framed).await;
+            // Result unused: the writer is taken and dropped here, so nothing polls it again.
+            let _ = super::flush_before_close::<TxJsonRpcMessage<Role>, _>(&mut framed).await;
         }
         Ok(())
     }
