@@ -427,60 +427,108 @@ mod client {
     }
 }
 
+#[cfg(feature = "client")]
 #[tokio::test(start_paused = true)]
 async fn retargeted_handle_preserves_other_waiters() {
+    use rmcp::{
+        RoleClient,
+        model::{ClientRequest, ServerConfig},
+    };
     use tokio::io::AsyncWriteExt;
 
     for swap_receivers in [false, true] {
-        let (io_a, remote_a) = tokio::io::duplex(4096);
-        let (io_b, remote_b) = tokio::io::duplex(4096);
-        let service_a = serve_directly::<RoleServer, _, _, _, _>(TestServer, io_a, None);
-        let service_b = serve_directly::<RoleServer, _, _, _, _>(TestServer, io_b, None);
-        let mut first = service_a
-            .send_request_with_option(
-                ServerRequest::PingRequest(Default::default()),
-                PeerRequestOptions::with_timeout(REQUEST_TIMEOUT),
-            )
+        for options in timeout_options() {
+            let (io_a, remote_a) = tokio::io::duplex(4096);
+            let (io_b, remote_b) = tokio::io::duplex(4096);
+            let service_a = serve_directly::<RoleClient, _, _, _, _>(
+                (),
+                io_a,
+                Some(ServerConfig::default().into()),
+            );
+            let service_b = serve_directly::<RoleClient, _, _, _, _>(
+                (),
+                io_b,
+                Some(ServerConfig::default().into()),
+            );
+            let mut first = service_a
+                .send_request_with_option(ClientRequest::PingRequest(Default::default()), options)
+                .await
+                .unwrap();
+            let mut second = service_b
+                .send_request_with_option(
+                    ClientRequest::PingRequest(Default::default()),
+                    PeerRequestOptions::no_options(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(first.id, second.id);
+            let id = first.id.clone();
+            let mut remote_a = BufReader::new(remote_a);
+            let mut remote_b = BufReader::new(remote_b);
+            remote_a.read_line(&mut String::new()).await.unwrap();
+            remote_b.read_line(&mut String::new()).await.unwrap();
+            first.peer = service_b.peer().clone();
+            first.id = rmcp::model::RequestId::Number(9000);
+            if swap_receivers {
+                std::mem::swap(&mut first.rx, &mut second.rx);
+            }
+            let (ready, waiting) = tokio::sync::oneshot::channel();
+            let survivor = tokio::spawn(async move {
+                ready.send(()).unwrap();
+                second.await_response().await
+            });
+            waiting.await.unwrap();
+            assert!(matches!(
+                tokio::time::timeout(DEADLINE, first.await_response()).await,
+                Ok(Err(ServiceError::Timeout { timeout })) if timeout == REQUEST_TIMEOUT
+            ));
+
+            // Observe the original responder pool before any ping response or
+            // shutdown can remove it. A transferred receiver is still pending.
+            remote_a
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9001,\"method\":\"roots/list\"}\n")
+                .await
+                .unwrap();
+            let reply = tokio::time::timeout(DEADLINE, async {
+                loop {
+                    let mut line = String::new();
+                    remote_a.read_line(&mut line).await.unwrap();
+                    let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    if reply["id"] == 9001 {
+                        break reply;
+                    }
+                }
+            })
             .await
             .unwrap();
-        let mut second = service_b
-            .send_request_with_option(
-                ServerRequest::PingRequest(Default::default()),
-                PeerRequestOptions::no_options(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(first.id, second.id);
-        let id = first.id.clone();
-        let mut remote_a = BufReader::new(remote_a);
-        let mut remote_b = BufReader::new(remote_b);
-        remote_a.read_line(&mut String::new()).await.unwrap();
-        remote_b.read_line(&mut String::new()).await.unwrap();
-        first.peer = service_b.peer().clone();
-        first.id = rmcp::model::RequestId::Number(9000);
-        if swap_receivers {
-            std::mem::swap(&mut first.rx, &mut second.rx);
+            if swap_receivers {
+                assert!(
+                    reply["result"].is_object(),
+                    "retargeted handle lost transferred request association: {reply}"
+                );
+            } else {
+                assert_eq!(
+                    reply["error"]["code"], -32602,
+                    "retargeted handle left original request pending: {reply}"
+                );
+            }
+            let remote = if swap_receivers {
+                &mut remote_a
+            } else {
+                &mut remote_b
+            };
+            let response = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {}});
+            remote
+                .write_all(format!("{response}\n").as_bytes())
+                .await
+                .unwrap();
+            let result = tokio::time::timeout(DEADLINE, survivor).await.unwrap();
+            assert!(
+                matches!(result, Ok(Ok(_))),
+                "retargeted handle closed another live waiter (swapped: {swap_receivers}): {result:?}"
+            );
+            service_a.cancel().await.unwrap();
+            service_b.cancel().await.unwrap();
         }
-        assert!(matches!(
-            tokio::time::timeout(DEADLINE, first.await_response()).await,
-            Ok(Err(ServiceError::Timeout { .. }))
-        ));
-        let remote = if swap_receivers {
-            &mut remote_a
-        } else {
-            &mut remote_b
-        };
-        let response = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {}});
-        remote
-            .write_all(format!("{response}\n").as_bytes())
-            .await
-            .unwrap();
-        let result = tokio::time::timeout(DEADLINE, second.await_response()).await;
-        assert!(
-            matches!(result, Ok(Ok(_))),
-            "retargeted handle closed another live waiter (swapped: {swap_receivers}): {result:?}"
-        );
-        service_a.cancel().await.unwrap();
-        service_b.cancel().await.unwrap();
     }
 }
