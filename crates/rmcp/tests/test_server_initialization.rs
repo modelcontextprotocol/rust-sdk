@@ -803,3 +803,227 @@ async fn cancelling_startup_token_ends_bootstrap_after_pre_init_ping() {
         Err(ServerInitializeError::Cancelled)
     ));
 }
+
+struct PeerUsingInitializeServer {
+    notifications: usize,
+}
+
+impl ServerHandler for PeerUsingInitializeServer {
+    async fn initialize(
+        &self,
+        request: rmcp::model::InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::InitializeResult, ErrorData> {
+        for _ in 0..self.notifications {
+            let notified = context.peer.notify_tool_list_changed().await;
+            assert!(
+                notified.is_ok(),
+                "notification during initialize failed: {notified:?}"
+            );
+        }
+        let ping = context
+            .peer
+            .send_request(rmcp::model::ServerRequest::PingRequest(Default::default()))
+            .await;
+        assert!(
+            matches!(
+                &ping,
+                Err(rmcp::ServiceError::McpError(error))
+                    if error.code == rmcp::model::ErrorCode::INVALID_REQUEST
+            ),
+            "a request before the initialize response cannot get an answer: {ping:?}"
+        );
+        context.peer.set_peer_info(request.clone());
+        self.negotiate_initialize(&request)
+    }
+}
+
+#[tokio::test]
+async fn initialize_handler_using_its_peer_does_not_hang() {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    // A backlog larger than the peer channel's capacity must all arrive.
+    let notifications = 1100;
+    let server = tokio::spawn(async move {
+        PeerUsingInitializeServer { notifications }
+            .serve(server_transport)
+            .await
+    });
+    let mut client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+
+    client.send(init_request()).await.unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), expect_response(&mut client))
+        .await
+        .expect("initialize handler hung on its peer");
+    assert!(matches!(response, ServerResult::InitializeResult(_)));
+    for received in 0..notifications {
+        let notification = tokio::time::timeout(Duration::from_secs(5), client.receive())
+            .await
+            .unwrap_or_else(|_| panic!("only {received} of {notifications} notifications arrived"));
+        assert!(matches!(
+            notification,
+            Some(ServerJsonRpcMessage::Notification(_))
+        ));
+    }
+    server.await.unwrap().unwrap().cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn queued_notifications_do_not_block_a_client_that_writes_before_reading() {
+    let (server_transport, client_transport) = tokio::io::duplex(16);
+    let notifications = 3;
+    let server = tokio::spawn(async move {
+        PeerUsingInitializeServer { notifications }
+            .serve(server_transport)
+            .await
+    });
+    let mut client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+
+    let handshake = async {
+        client.send(init_request()).await.unwrap();
+        let response = expect_response(&mut client).await;
+        assert!(matches!(response, ServerResult::InitializeResult(_)));
+        client.send(initialized_notification()).await.unwrap();
+        for _ in 0..notifications {
+            assert!(matches!(
+                client.receive().await,
+                Some(ServerJsonRpcMessage::Notification(_))
+            ));
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), handshake)
+        .await
+        .expect("server stopped reading while writing queued notifications");
+    server.await.unwrap().unwrap().cancel().await.unwrap();
+}
+
+const SEQUENCE_METHOD: &str = "notifications/test/sequence";
+const SEQUENCE_LENGTH: u64 = 40;
+
+struct BackgroundSequenceServer;
+
+impl ServerHandler for BackgroundSequenceServer {
+    async fn initialize(
+        &self,
+        request: rmcp::model::InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::InitializeResult, ErrorData> {
+        let peer = context.peer.clone();
+        tokio::spawn(async move {
+            for number in 0..SEQUENCE_LENGTH {
+                let notification = rmcp::model::CustomNotification::new(
+                    SEQUENCE_METHOD,
+                    Some(serde_json::json!({ "number": number })),
+                );
+                if peer
+                    .send_notification(rmcp::model::ServerNotification::CustomNotification(
+                        notification,
+                    ))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        // Return while the task is partway through its sequence.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        context.peer.set_peer_info(request.clone());
+        self.negotiate_initialize(&request)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn notifications_from_a_task_spawned_in_initialize_stay_in_order() {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server =
+        tokio::spawn(async move { BackgroundSequenceServer.serve(server_transport).await });
+    let mut client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+
+    client.send(init_request()).await.unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), expect_response(&mut client))
+        .await
+        .expect("initialize handler hung");
+    assert!(matches!(response, ServerResult::InitializeResult(_)));
+
+    let mut received = Vec::new();
+    while received.len() < SEQUENCE_LENGTH as usize {
+        let message = tokio::time::timeout(Duration::from_secs(5), client.receive())
+            .await
+            .unwrap_or_else(|_| panic!("sequence stopped after {received:?}"));
+        let Some(ServerJsonRpcMessage::Notification(message)) = message else {
+            panic!("expected a notification, got {message:?}");
+        };
+        let rmcp::model::ServerNotification::CustomNotification(notification) =
+            message.notification
+        else {
+            panic!("expected a sequence notification");
+        };
+        assert_eq!(notification.method, SEQUENCE_METHOD);
+        received.push(notification.params.unwrap()["number"].as_u64().unwrap());
+    }
+    assert_eq!(received, (0..SEQUENCE_LENGTH).collect::<Vec<_>>());
+    server.await.unwrap().unwrap().cancel().await.unwrap();
+}
+
+#[cfg(all(
+    feature = "transport-streamable-http-server",
+    feature = "transport-streamable-http-client-reqwest"
+))]
+struct ToolListWatcher(tokio::sync::mpsc::UnboundedSender<()>);
+
+#[cfg(all(
+    feature = "transport-streamable-http-server",
+    feature = "transport-streamable-http-client-reqwest"
+))]
+impl rmcp::ClientHandler for ToolListWatcher {
+    async fn on_tool_list_changed(&self, _: rmcp::service::NotificationContext<rmcp::RoleClient>) {
+        let _ = self.0.send(());
+    }
+
+    fn get_info(&self) -> rmcp::model::ClientConfig {
+        rmcp::model::ClientConfig::default()
+            .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
+    }
+}
+
+#[cfg(all(
+    feature = "transport-streamable-http-server",
+    feature = "transport-streamable-http-client-reqwest"
+))]
+#[tokio::test]
+async fn initialize_handler_using_its_peer_completes_an_http_session() {
+    use rmcp::transport::{
+        StreamableHttpClientTransport,
+        streamable_http_server::{
+            StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+        },
+    };
+
+    let service: StreamableHttpService<PeerUsingInitializeServer, LocalSessionManager> =
+        StreamableHttpService::new(
+            || Ok(PeerUsingInitializeServer { notifications: 1 }),
+            Default::default(),
+            StreamableHttpServerConfig::default().with_sse_keep_alive(None),
+        );
+    let router = axum::Router::new().route_service("/mcp", service);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let (tool_list_changed, mut tool_list_changes) = tokio::sync::mpsc::unbounded_channel();
+    let client = tokio::time::timeout(
+        Duration::from_secs(5),
+        ToolListWatcher(tool_list_changed).serve(StreamableHttpClientTransport::from_uri(format!(
+            "http://{address}/mcp"
+        ))),
+    )
+    .await
+    .expect("initialize handler hung on its peer")
+    .expect("initialize over a streamable HTTP session failed");
+    tokio::time::timeout(Duration::from_secs(5), tool_list_changes.recv())
+        .await
+        .expect("notification sent during initialize never arrived");
+    client.cancel().await.unwrap();
+    server.abort();
+}
