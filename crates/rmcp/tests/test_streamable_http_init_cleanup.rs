@@ -4,9 +4,9 @@
     not(feature = "local")
 ))]
 //! A legacy initialize response can carry `Mcp-Session-Id` while the client
-//! cannot use the reply: its body, id or result is wrong. The server has
-//! already created that session, so the client must DELETE it before
-//! reporting the failure (#1357).
+//! cannot use the reply: its body, content type, id or result is wrong. The
+//! server has already created that session, so the client must DELETE it
+//! before reporting the failure (#1357).
 
 use std::{
     collections::HashMap,
@@ -230,6 +230,10 @@ enum BrokenStartup {
     NotInitializeResult,
     /// An `InitializeResult` answering a different request id.
     WrongId,
+    /// `200` with a session ID and a JSON body, but no `Content-Type`.
+    NoContentType,
+    /// `200` with a session ID and a JSON body, labelled `text/plain`.
+    TextContentType,
 }
 
 /// A legacy server that creates a session on `initialize` and then breaks the
@@ -324,6 +328,22 @@ async fn broken_startup_server(
                 BrokenStartup::WrongId => {
                     json_reply(initialize_result(&json!("not-the-initialize-id")).to_string())
                 }
+                BrokenStartup::NoContentType => (
+                    StatusCode::OK,
+                    [(HeaderName::from_static("mcp-session-id"), RAW_SESSION)],
+                    // A `Body`, unlike a `String`, gets no `Content-Type`.
+                    axum::body::Body::from(initialize_result(&request["id"]).to_string()),
+                )
+                    .into_response(),
+                BrokenStartup::TextContentType => (
+                    StatusCode::OK,
+                    [
+                        (CONTENT_TYPE, "text/plain"),
+                        (HeaderName::from_static("mcp-session-id"), RAW_SESSION),
+                    ],
+                    initialize_result(&request["id"]).to_string(),
+                )
+                    .into_response(),
             },
             Some("notifications/initialized") => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             other => panic!("unexpected POST after a failed initialize: {other:?}"),
@@ -366,6 +386,8 @@ async fn broken_startup_server(
 #[case::legacy_initialized_rejected(false, BrokenStartup::InitializedRejected)]
 #[case::legacy_not_initialize_result(false, BrokenStartup::NotInitializeResult)]
 #[case::legacy_wrong_id(false, BrokenStartup::WrongId)]
+#[case::legacy_no_content_type(false, BrokenStartup::NoContentType)]
+#[case::legacy_text_content_type(false, BrokenStartup::TextContentType)]
 #[case::discover_fallback_malformed(true, BrokenStartup::MalformedJson)]
 #[case::discover_fallback_empty(true, BrokenStartup::EmptyJson)]
 #[case::discover_fallback_oversized(true, BrokenStartup::OversizedJson)]
@@ -374,6 +396,8 @@ async fn broken_startup_server(
 #[case::discover_fallback_initialized_rejected(true, BrokenStartup::InitializedRejected)]
 #[case::discover_fallback_not_initialize_result(true, BrokenStartup::NotInitializeResult)]
 #[case::discover_fallback_wrong_id(true, BrokenStartup::WrongId)]
+#[case::discover_fallback_no_content_type(true, BrokenStartup::NoContentType)]
+#[case::discover_fallback_text_content_type(true, BrokenStartup::TextContentType)]
 #[tokio::test]
 async fn reqwest_failed_startup_deletes_the_raw_session(
     #[case] auto: bool,
@@ -402,6 +426,8 @@ enum BrokenReinit {
     JsonRpcError,
     /// A good reply, but `notifications/initialized` is then rejected.
     InitializedRejected,
+    /// `200` with a session ID and a JSON body, labelled `text/plain`.
+    TextContentType,
     /// `200 text/event-stream`, session ID, and no event before the recovery
     /// timeout drops the re-initialization.
     NoReply,
@@ -484,6 +510,15 @@ async fn expiring_session_server(
                             .to_string(),
                         ),
                         BrokenReinit::InitializedRejected => json_reply(RAW_SESSION, result),
+                        BrokenReinit::TextContentType => (
+                            StatusCode::OK,
+                            [
+                                (CONTENT_TYPE, "text/plain"),
+                                (HeaderName::from_static("mcp-session-id"), RAW_SESSION),
+                            ],
+                            result,
+                        )
+                            .into_response(),
                         BrokenReinit::NoReply => (
                             StatusCode::OK,
                             [
@@ -543,6 +578,7 @@ async fn expiring_session_server(
 #[case::malformed_sse(BrokenReinit::MalformedSse)]
 #[case::json_rpc_error(BrokenReinit::JsonRpcError)]
 #[case::initialized_rejected(BrokenReinit::InitializedRejected)]
+#[case::text_content_type(BrokenReinit::TextContentType)]
 #[case::no_reply_before_timeout(BrokenReinit::NoReply)]
 #[tokio::test]
 async fn failed_reinitialization_deletes_the_replacement_session(#[case] reinit: BrokenReinit) {

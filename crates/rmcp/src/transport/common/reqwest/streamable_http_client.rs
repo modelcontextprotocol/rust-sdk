@@ -514,7 +514,11 @@ impl StreamableHttpClient for reqwest::Client {
             _ => {
                 // unexpected content type
                 tracing::error!("unexpected content type: {:?}", content_type);
-                Err(StreamableHttpError::UnexpectedContentType(content_type))
+                Err(unusable_reply_error(
+                    &message,
+                    session_id,
+                    StreamableHttpError::UnexpectedContentType(content_type),
+                ))
             }
         }
     }

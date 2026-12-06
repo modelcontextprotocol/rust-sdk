@@ -230,7 +230,8 @@ pub enum StreamableHttpError<E: std::error::Error + Send + Sync + 'static> {
     UnexpectedServerResponse(Cow<'static, str>),
     /// The server answered `initialize` with a session ID, but the client could
     /// not use the reply: its body failed to read, was too large, or did not
-    /// parse. The server may already hold that session.
+    /// parse, or its content type was neither JSON nor SSE. The server may
+    /// already hold that session.
     ///
     /// A [`StreamableHttpClient`] returns this so the transport can delete the
     /// session. The transport then reports `error` itself, so callers of the

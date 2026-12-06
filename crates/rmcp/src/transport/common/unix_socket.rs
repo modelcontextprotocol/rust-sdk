@@ -422,8 +422,12 @@ impl StreamableHttpClient for UnixSocketHttpClient {
                 );
                 Ok(StreamableHttpPostResponse::Accepted)
             }
-            _ => Err(StreamableHttpError::UnexpectedContentType(
-                content_type.map(|ct| String::from_utf8_lossy(ct.as_bytes()).into_owned()),
+            _ => Err(unusable_reply_error(
+                &message,
+                session_id,
+                StreamableHttpError::UnexpectedContentType(
+                    content_type.map(|ct| String::from_utf8_lossy(ct.as_bytes()).into_owned()),
+                ),
             )),
         }
     }
