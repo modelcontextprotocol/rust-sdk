@@ -6,6 +6,12 @@ use tokio::sync::Mutex;
 use super::{IntoTransport, Transport};
 use crate::service::{RxJsonRpcMessage, ServiceRole, TxJsonRpcMessage};
 
+/// A transport over a [`Sink`] for outgoing and a [`Stream`] for incoming messages.
+///
+/// After `send` returns an error, or after the flush in `close` fails, the sink may be permanently
+/// unusable: the transport must not be used again except for `close`, which then does not poll the
+/// sink. `send` itself is not guarded: a `send` after a failed one reaches the sink again, and a
+/// sink may panic when polled after a failure.
 pub struct SinkStreamTransport<Si, St> {
     stream: St,
     sink: Arc<Mutex<SinkState<Si>>>,
@@ -14,7 +20,8 @@ pub struct SinkStreamTransport<Si, St> {
 struct SinkState<Si> {
     sink: Si,
     /// Set when a `send` or the close flush returned an error, and never cleared: the sink may
-    /// then be permanently unusable, and `close` does not poll it again.
+    /// then be permanently unusable, and `close` does not poll it again. Only `close` consults
+    /// this: a later `send` still reaches the sink (see the type docs).
     failed: bool,
 }
 
