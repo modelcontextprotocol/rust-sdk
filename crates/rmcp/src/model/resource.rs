@@ -24,7 +24,11 @@ pub struct Resource {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mime_type: Option<String>,
     /// The size of the raw resource content in bytes (before base64/tokenization), if known.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::serde_impl::json_int::option_u64"
+    )]
     pub size: Option<u64>,
     /// Optional set of icons the client may display for this resource.
     #[serde(skip_serializing_if = "Option::is_none")]

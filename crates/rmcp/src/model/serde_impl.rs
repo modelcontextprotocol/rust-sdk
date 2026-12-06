@@ -55,6 +55,47 @@ pub(crate) mod json_float {
     }
 }
 
+/// Unsigned integer deserializers that also accept an integer written in float
+/// form (`1024.0`, `6e4`), which JSON does not distinguish from `1024`.
+/// Fractional, negative and out-of-range numbers are still rejected.
+pub(crate) mod json_int {
+    use serde::{Deserialize, Deserializer, de::Error};
+    use serde_json::Number;
+
+    fn to_u64<E: Error>(number: Number) -> Result<u64, E> {
+        if let Some(n) = number.as_u64() {
+            return Ok(n);
+        }
+        // Only integers below 2^53 survive the trip through `f64` exactly.
+        const MAX_EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
+        match number.as_f64() {
+            Some(f) if f.fract() == 0.0 && (0.0..MAX_EXACT).contains(&f) => Ok(f as u64),
+            _ => Err(E::custom(format_args!(
+                "invalid value: {number}, expected a non-negative integer"
+            ))),
+        }
+    }
+
+    pub(crate) fn option_u64<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u64>, D::Error> {
+        Option::<Number>::deserialize(deserializer)?
+            .map(to_u64)
+            .transpose()
+    }
+
+    pub(crate) fn option_u32<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u32>, D::Error> {
+        option_u64(deserializer)?
+            .map(|n| {
+                u32::try_from(n)
+                    .map_err(|_| D::Error::custom(format_args!("number out of range: {n}")))
+            })
+            .transpose()
+    }
+}
+
 /// Wire-side view of `params`: the `_meta` map plus the remaining fields.
 ///
 /// All metadata types are transparent wrappers over [`JsonObject`], so the
@@ -1119,6 +1160,112 @@ mod test {
                     rejects::<ModelPreferences>(&format!(r#"{{"{key}":{n}}}"#));
                 }
             }
+        }
+    }
+
+    /// The integer fields read through [`super::json_int`].
+    mod json_int {
+        use std::fmt::Debug;
+
+        use rstest::rstest;
+        use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+        use crate::model::{CompletionInfo, Resource, ServerResult, Task};
+
+        /// Untagged, so serde buffers the input before `T` reads it, as it
+        /// does for every JSON-RPC message.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Buffered<T> {
+            Inner(T),
+        }
+
+        fn decode<T>(text: &str) -> T
+        where
+            T: DeserializeOwned + Serialize + PartialEq + Debug,
+        {
+            let direct: T = serde_json::from_str(text).unwrap();
+            let Buffered::Inner(buffered) = serde_json::from_str(text).unwrap();
+            assert_eq!(direct, buffered, "{text}");
+            let encoded = serde_json::to_string(&direct).unwrap();
+            assert_eq!(
+                serde_json::from_str::<T>(&encoded).unwrap(),
+                direct,
+                "{encoded}"
+            );
+            direct
+        }
+
+        fn rejects<T: DeserializeOwned>(text: &str) {
+            assert!(serde_json::from_str::<T>(text).is_err(), "{text}");
+            assert!(serde_json::from_str::<Buffered<T>>(text).is_err(), "{text}");
+        }
+
+        fn task_json(fields: &str) -> String {
+            format!(
+                r#"{{"taskId":"t","status":"working","createdAt":"c","lastUpdatedAt":"u"{fields}}}"#
+            )
+        }
+
+        #[rstest]
+        #[case::integer("3")]
+        #[case::integral_decimal("3.0")]
+        #[case::exponent("3e0")]
+        #[case::trailing_zeros("3.000")]
+        fn fields_read_every_spelling(#[case] n: &str) {
+            let resource: Resource = decode(&format!(r#"{{"uri":"a","name":"b","size":{n}}}"#));
+            assert_eq!(resource.size, Some(3));
+
+            let task: Task = decode(&task_json(&format!(r#","ttlMs":{n},"pollIntervalMs":{n}"#)));
+            assert_eq!(task.ttl_ms, Some(3));
+            assert_eq!(task.poll_interval_ms, Some(3));
+
+            let completion: CompletionInfo = decode(&format!(r#"{{"values":[],"total":{n}}}"#));
+            assert_eq!(completion.total, Some(3));
+        }
+
+        #[test]
+        fn optional_fields_read_absent_and_null_as_none() {
+            let resource: Resource = decode(r#"{"uri":"a","name":"b"}"#);
+            assert_eq!(resource.size, None);
+
+            let task: Task = decode(&task_json(""));
+            assert_eq!((task.ttl_ms, task.poll_interval_ms), (None, None));
+            let task: Task = decode(&task_json(r#","ttlMs":null,"pollIntervalMs":null"#));
+            assert_eq!((task.ttl_ms, task.poll_interval_ms), (None, None));
+
+            let completion: CompletionInfo = decode(r#"{"values":[]}"#);
+            assert_eq!(completion.total, None);
+        }
+
+        #[test]
+        fn float_form_size_keeps_the_list_resources_result() {
+            let result: ServerResult =
+                serde_json::from_str(r#"{"resources":[{"uri":"a","name":"b","size":1024.0}]}"#)
+                    .unwrap();
+            let ServerResult::ListResourcesResult(list) = result else {
+                panic!("expected ListResourcesResult, got {result:?}");
+            };
+            assert_eq!(list.resources[0].size, Some(1024));
+        }
+
+        #[rstest]
+        #[case::fraction("1.5")]
+        #[case::negative("-1")]
+        #[case::negative_float("-1.0")]
+        #[case::beyond_exact_f64("1e300")]
+        #[case::string(r#""3""#)]
+        fn fields_reject_anything_but_a_non_negative_integer(#[case] n: &str) {
+            rejects::<Resource>(&format!(r#"{{"uri":"a","name":"b","size":{n}}}"#));
+            rejects::<Task>(&task_json(&format!(r#","ttlMs":{n}"#)));
+            rejects::<Task>(&task_json(&format!(r#","pollIntervalMs":{n}"#)));
+            rejects::<CompletionInfo>(&format!(r#"{{"values":[],"total":{n}}}"#));
+        }
+
+        #[test]
+        fn u32_field_rejects_a_number_beyond_u32() {
+            rejects::<CompletionInfo>(r#"{"values":[],"total":4294967296}"#);
+            rejects::<CompletionInfo>(r#"{"values":[],"total":4294967296.0}"#);
         }
     }
 }

@@ -674,6 +674,7 @@
             "null"
           ],
           "format": "uint64",
+          "default": null,
           "minimum": 0
         }
       },
@@ -1297,6 +1298,7 @@
             "null"
           ],
           "format": "uint64",
+          "default": null,
           "minimum": 0
         }
       },
@@ -3822,6 +3824,7 @@
             "null"
           ],
           "format": "uint64",
+          "default": null,
           "minimum": 0
         }
       },

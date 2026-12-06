@@ -3690,7 +3690,11 @@ pub type CompleteRequest = Request<CompleteRequestMethod, CompleteRequestParams>
 #[non_exhaustive]
 pub struct CompletionInfo {
     pub values: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "serde_impl::json_int::option_u32"
+    )]
     pub total: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub has_more: Option<bool>,
