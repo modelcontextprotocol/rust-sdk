@@ -30,15 +30,13 @@ impl<H: ClientHandler> Service<RoleClient> for H {
                 .map(ClientResult::ListRootsResult),
             ServerRequest::ElicitRequest(request) => {
                 // Spec 2025-11-25: a mode the client did not declare gets -32602.
-                // An empty `elicitation` object means form mode only.
                 let declared = self.get_info().capabilities.elicitation;
                 let (supported, mode) = match &request.params {
-                    ElicitRequestParams::FormElicitationParams { .. } => (
-                        declared.is_some_and(|c| c.form.is_some() || c.url.is_none()),
-                        "form",
-                    ),
+                    ElicitRequestParams::FormElicitationParams { .. } => {
+                        (declared.is_some_and(|c| c.supports_form()), "form")
+                    }
                     ElicitRequestParams::UrlElicitationParams { .. } => {
-                        (declared.is_some_and(|c| c.url.is_some()), "url")
+                        (declared.is_some_and(|c| c.supports_url()), "URL")
                     }
                 };
                 if !supported {
@@ -147,16 +145,19 @@ macro_rules! client_handler_methods {
         /// (from `get_info()`) are rejected with `-32602` before this method is called.
         ///
         /// # Default Behavior
-        /// The default implementation automatically declines all elicitation requests.
-        /// Real clients should override this to provide user interaction.
+        /// The default `get_info()` declares no elicitation modes, so requests are rejected
+        /// with `-32602` before reaching this method. If the modes are declared but this
+        /// method is not overridden, it declines every request.
+        /// Real clients should declare their modes and override this to provide user interaction.
         ///
         /// # Example
         /// ```rust,no_run
         /// use rmcp::{
         ///     ClientHandler,
         ///     model::{
-        ///         ElicitRequestParams, ElicitResult, ElicitationAction, ElicitationSchema,
-        ///         ErrorData as McpError,
+        ///         ClientConfig, ElicitRequestParams, ElicitResult, ElicitationAction,
+        ///         ElicitationCapability, ElicitationSchema, ErrorData as McpError,
+        ///         FormElicitationCapability, UrlElicitationCapability,
         ///     },
         ///     service::{RequestContext, RoleClient},
         /// };
@@ -175,6 +176,16 @@ macro_rules! client_handler_methods {
         /// # }
         /// #
         /// impl ClientHandler for MyClient {
+        ///     fn get_info(&self) -> ClientConfig {
+        ///         let mut info = ClientConfig::default();
+        ///         info.capabilities.elicitation = Some(
+        ///             ElicitationCapability::new()
+        ///                 .with_form(FormElicitationCapability::new())
+        ///                 .with_url(UrlElicitationCapability::new()),
+        ///         );
+        ///         info
+        ///     }
+        ///
         ///     async fn create_elicitation(
         ///         &self,
         ///         request: ElicitRequestParams,

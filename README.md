@@ -844,6 +844,16 @@ with `-32602` before your handler runs.
 use rmcp::{ClientHandler, model::*, service::{RequestContext, RoleClient}};
 
 impl ClientHandler for MyClient {
+    fn get_info(&self) -> ClientConfig {
+        let mut info = ClientConfig::default();
+        info.capabilities.elicitation = Some(
+            ElicitationCapability::new()
+                .with_form(FormElicitationCapability::new())
+                .with_url(UrlElicitationCapability::new()),
+        );
+        info
+    }
+
     async fn create_elicitation(
         &self,
         request: ElicitRequestParams,

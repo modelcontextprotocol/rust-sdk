@@ -301,6 +301,10 @@ impl ServerHandler for MrtrServer {
     }
 }
 
+/// URL-mode elicitations that reached `MrtrClient`'s handler. Only
+/// `undeclared_url_elicitation_input_request_is_rejected` sends one.
+static URL_ELICITATIONS: AtomicUsize = AtomicUsize::new(0);
+
 /// A client that fulfills every kind of MRTR input request. Elicitation fails
 /// deliberately when the prompt message is `"FAIL"`.
 #[derive(Clone, Default)]
@@ -316,6 +320,9 @@ impl ClientHandler for MrtrClient {
         request: ElicitRequestParams,
         _context: RequestContext<RoleClient>,
     ) -> Result<ElicitResult, ErrorData> {
+        if matches!(request, ElicitRequestParams::UrlElicitationParams { .. }) {
+            URL_ELICITATIONS.fetch_add(1, Ordering::SeqCst);
+        }
         if let ElicitRequestParams::FormElicitationParams { message, .. } = &request
             && message == "FAIL"
         {
@@ -550,6 +557,7 @@ async fn undeclared_url_elicitation_input_request_is_rejected() -> anyhow::Resul
             panic!("expected an MCP error, got {err:?}");
         };
         assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+        assert_eq!(URL_ELICITATIONS.load(Ordering::SeqCst), 0);
         Ok(())
     })
     .await
