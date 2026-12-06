@@ -44,6 +44,14 @@ impl ServiceRole for RoleServer {
     type InitializeError = ServerInitializeError;
     const IS_CLIENT: bool = false;
 
+    fn peer_request_method(peer_request: &Self::PeerReq) -> Option<&str> {
+        Some(peer_request.method())
+    }
+
+    fn peer_notification_method(peer_notification: &Self::PeerNot) -> Option<&str> {
+        Some(peer_notification.method())
+    }
+
     fn peer_cancelled_params(notification: &Self::PeerNot) -> Option<&CancelledNotificationParam> {
         match notification {
             ClientNotification::CancelledNotification(notification) => Some(&notification.params),
