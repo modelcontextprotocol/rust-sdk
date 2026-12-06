@@ -726,15 +726,11 @@ mod tests {
         assert_eq!(err.message, "tool not found");
     }
 
-    fn progress_tokens_seen_by_meta_then_context(
+    fn metas_seen_by_meta_then_context(
         meta: RequestMetaObject,
         context: RequestContext<RoleServer>,
     ) -> String {
-        format!(
-            "{:?} {:?}",
-            meta.get_progress_token(),
-            context.meta.get_progress_token()
-        )
+        serde_json::json!([meta, context.meta]).to_string()
     }
 
     #[tokio::test]
@@ -742,15 +738,20 @@ mod tests {
         let service = DummyService;
         let router = ToolRouter::new().with_route(ToolRoute::new(
             crate::model::Tool::new("probe", "probe", Arc::new(Default::default())),
-            progress_tokens_seen_by_meta_then_context,
+            metas_seen_by_meta_then_context,
         ));
 
         let id_provider: Arc<dyn crate::service::RequestIdProvider> =
             Arc::new(AtomicU32RequestIdProvider::default());
         let (peer, _rx) = Peer::<RoleServer>::new(id_provider, None);
         let mut request_context = RequestContext::new(NumberOrString::Number(1), peer);
-        let token = ProgressToken(NumberOrString::Number(7));
-        request_context.meta.set_progress_token(token.clone());
+        let mut meta = RequestMetaObject::with_client_context(
+            crate::model::ProtocolVersion::V_2026_07_28,
+            crate::model::Implementation::new("probe-client", "1.0"),
+            crate::model::ClientCapabilities::default(),
+        );
+        meta.set_progress_token(ProgressToken(NumberOrString::Number(7)));
+        request_context.meta = meta.clone();
         let ctx = crate::handler::server::tool::ToolCallContext::new(
             &service,
             CallToolRequestParams {
@@ -775,8 +776,9 @@ mod tests {
             .expect("probe result should include text");
         assert_eq!(
             text,
-            format!("{:?} {:?}", Some(&token), Some(&token)),
+            serde_json::json!([meta, meta]).to_string(),
             "a RequestContext extracted after RequestMetaObject must still carry the meta"
         );
+        assert!(meta.client_info().is_some() && meta.client_capabilities().is_some());
     }
 }
