@@ -290,6 +290,25 @@ fn fmt_unusable_initialize_response<E: std::error::Error + Send + Sync + 'static
 ) -> std::fmt::Result {
     std::fmt::Display::fmt(error, f)
 }
+
+/// Whether the client's handshake accepts `reply` as the answer to the
+/// `initialize` request `request`: a success with the same id whose result is
+/// an `InitializeResult`. The handshake stops on any other reply, so the worker
+/// must delete the session the server issued before it forwards that reply.
+fn is_accepted_initialize_reply(
+    request: Option<&ClientJsonRpcMessage>,
+    reply: &ServerJsonRpcMessage,
+) -> bool {
+    let Some(ClientJsonRpcMessage::Request(request)) = request else {
+        return false;
+    };
+    matches!(
+        reply,
+        ServerJsonRpcMessage::Response(response)
+            if request.id.matches_response_id(&response.id)
+                && matches!(response.result, ServerResult::InitializeResult(_))
+    )
+}
 impl<E: std::error::Error + Send + Sync + 'static> StreamableHttpError<E> {
     /// Splits off the session ID the server issued with an `initialize` reply
     /// the client could not use, and returns the error to report. The caller
@@ -1434,10 +1453,12 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
 
         // Until the main loop starts, every exit must delete the session itself:
         // the cleanup after the loop is not reached from here.
-        if is_legacy_startup && matches!(message, ServerJsonRpcMessage::Error(_)) {
-            // A JSON-RPC error ends startup, but the server may still have
-            // created a session. Delete it before reporting, so a caller that
-            // exits on the error cannot cut the DELETE short.
+        if is_legacy_startup && !is_accepted_initialize_reply(saved_init_request.as_ref(), &message)
+        {
+            // A JSON-RPC error, a reply with the wrong id, or a result that is
+            // not an `InitializeResult` ends startup, but the server may still
+            // have created a session. Delete it before reporting, so a caller
+            // that exits on the error cannot cut the DELETE short.
             if let Some(cleanup) = session_cleanup_info.take() {
                 cleanup.delete().await;
             }
@@ -1893,10 +1914,15 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                                 }
                             };
 
-                        // A JSON-RPC error ends startup, but the server may still
-                        // have created a session. Delete it before reporting, so
-                        // a caller that exits on the error cannot cut it short.
-                        if matches!(initialize_response, ServerJsonRpcMessage::Error(_)) {
+                        // A JSON-RPC error, a reply with the wrong id, or a result
+                        // that is not an `InitializeResult` ends startup, but the
+                        // server may still have created a session. Delete it
+                        // before reporting, so a caller that exits on the error
+                        // cannot cut it short.
+                        if !is_accepted_initialize_reply(
+                            saved_init_request.as_ref(),
+                            &initialize_response,
+                        ) {
                             if let Some(cleanup) = session_cleanup_info.take() {
                                 cleanup.delete().await;
                             }

@@ -3,9 +3,10 @@
     feature = "transport-streamable-http-client-reqwest",
     not(feature = "local")
 ))]
-//! A legacy initialize response can carry `Mcp-Session-Id` while its payload
-//! is unusable. The server has already created that session, so the client
-//! must DELETE it before reporting the parse failure (#1357).
+//! A legacy initialize response can carry `Mcp-Session-Id` while the client
+//! cannot use the reply: its body, id or result is wrong. The server has
+//! already created that session, so the client must DELETE it before
+//! reporting the failure (#1357).
 
 use std::{
     collections::HashMap,
@@ -225,6 +226,10 @@ enum BrokenStartup {
     JsonRpcError,
     /// A good reply, but `notifications/initialized` is then rejected.
     InitializedRejected,
+    /// A success whose result is not an `InitializeResult`: `{"result":{}}`.
+    NotInitializeResult,
+    /// An `InitializeResult` answering a different request id.
+    WrongId,
 }
 
 /// A legacy server that creates a session on `initialize` and then breaks the
@@ -244,6 +249,16 @@ async fn broken_startup_server(
 
     let post_handler = move |request: Bytes| async move {
         let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+        let initialize_result = |id: &serde_json::Value| {
+            json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": {
+                    "protocolVersion": request["params"]["protocolVersion"],
+                    "capabilities": {},
+                    "serverInfo": { "name": "broken", "version": "1.0.0" },
+                },
+            })
+        };
         let json_reply = |body: String| {
             (
                 StatusCode::OK,
@@ -300,17 +315,15 @@ async fn broken_startup_server(
                     })
                     .to_string(),
                 ),
-                BrokenStartup::InitializedRejected => json_reply(
-                    json!({
-                        "jsonrpc": "2.0", "id": request["id"],
-                        "result": {
-                            "protocolVersion": request["params"]["protocolVersion"],
-                            "capabilities": {},
-                            "serverInfo": { "name": "broken", "version": "1.0.0" },
-                        },
-                    })
-                    .to_string(),
+                BrokenStartup::InitializedRejected => {
+                    json_reply(initialize_result(&request["id"]).to_string())
+                }
+                BrokenStartup::NotInitializeResult => json_reply(
+                    json!({ "jsonrpc": "2.0", "id": request["id"], "result": {} }).to_string(),
                 ),
+                BrokenStartup::WrongId => {
+                    json_reply(initialize_result(&json!("not-the-initialize-id")).to_string())
+                }
             },
             Some("notifications/initialized") => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             other => panic!("unexpected POST after a failed initialize: {other:?}"),
@@ -351,12 +364,16 @@ async fn broken_startup_server(
 #[case::legacy_broken_body(false, BrokenStartup::BrokenBody)]
 #[case::legacy_json_rpc_error(false, BrokenStartup::JsonRpcError)]
 #[case::legacy_initialized_rejected(false, BrokenStartup::InitializedRejected)]
+#[case::legacy_not_initialize_result(false, BrokenStartup::NotInitializeResult)]
+#[case::legacy_wrong_id(false, BrokenStartup::WrongId)]
 #[case::discover_fallback_malformed(true, BrokenStartup::MalformedJson)]
 #[case::discover_fallback_empty(true, BrokenStartup::EmptyJson)]
 #[case::discover_fallback_oversized(true, BrokenStartup::OversizedJson)]
 #[case::discover_fallback_broken_body(true, BrokenStartup::BrokenBody)]
 #[case::discover_fallback_json_rpc_error(true, BrokenStartup::JsonRpcError)]
 #[case::discover_fallback_initialized_rejected(true, BrokenStartup::InitializedRejected)]
+#[case::discover_fallback_not_initialize_result(true, BrokenStartup::NotInitializeResult)]
+#[case::discover_fallback_wrong_id(true, BrokenStartup::WrongId)]
 #[tokio::test]
 async fn reqwest_failed_startup_deletes_the_raw_session(
     #[case] auto: bool,
