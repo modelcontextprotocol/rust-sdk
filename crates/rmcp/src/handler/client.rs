@@ -28,10 +28,29 @@ impl<H: ClientHandler> Service<RoleClient> for H {
                 .list_roots(context)
                 .await
                 .map(ClientResult::ListRootsResult),
-            ServerRequest::ElicitRequest(request) => self
-                .create_elicitation(request.params, context)
-                .await
-                .map(ClientResult::ElicitResult),
+            ServerRequest::ElicitRequest(request) => {
+                // Spec 2025-11-25: a mode the client did not declare gets -32602.
+                // An empty `elicitation` object means form mode only.
+                let declared = self.get_info().capabilities.elicitation;
+                let (supported, mode) = match &request.params {
+                    ElicitRequestParams::FormElicitationParams { .. } => (
+                        declared.is_some_and(|c| c.form.is_some() || c.url.is_none()),
+                        "form",
+                    ),
+                    ElicitRequestParams::UrlElicitationParams { .. } => {
+                        (declared.is_some_and(|c| c.url.is_some()), "url")
+                    }
+                };
+                if !supported {
+                    return Err(McpError::invalid_params(
+                        format!("client does not support {mode}-mode elicitation requests"),
+                        None,
+                    ));
+                }
+                self.create_elicitation(request.params, context)
+                    .await
+                    .map(ClientResult::ElicitResult)
+            }
             ServerRequest::CustomRequest(request) => self
                 .on_custom_request(request, context)
                 .await
@@ -123,6 +142,9 @@ macro_rules! client_handler_methods {
         ///
         /// # Returns
         /// The user's response including action (accept/decline/cancel) and optional data
+        ///
+        /// Requests for a mode not declared in [`ClientCapabilities::elicitation`]
+        /// (from `get_info()`) are rejected with `-32602` before this method is called.
         ///
         /// # Default Behavior
         /// The default implementation automatically declines all elicitation requests.

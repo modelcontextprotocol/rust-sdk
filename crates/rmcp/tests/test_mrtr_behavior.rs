@@ -198,6 +198,25 @@ impl MrtrServer {
                 requests.insert("answer".to_string(), elicitation_request("FAIL"));
                 Ok(InputRequiredResult::new(Some(requests), Some("state".into())).into())
             }
+            // URL-mode elicitation, which `MrtrClient` does not declare.
+            "url_elicitation" => match responses {
+                None => {
+                    let mut requests = InputRequests::new();
+                    requests.insert(
+                        "answer".to_string(),
+                        InputRequest::Elicitation(ElicitRequest::new(
+                            ElicitRequestParams::UrlElicitationParams {
+                                meta: None,
+                                message: "Sign in".into(),
+                                url: "https://example.com/login".into(),
+                                elicitation_id: String::new(),
+                            },
+                        )),
+                    );
+                    Ok(InputRequiredResult::new(Some(requests), Some("url".into())).into())
+                }
+                Some(_) => Ok(CallToolResult::success(vec![ContentBlock::text("url-done")]).into()),
+            },
             // Verifies the client echoes `request_state` byte-for-byte.
             "echo_state" => match responses {
                 None => {
@@ -288,6 +307,10 @@ impl ServerHandler for MrtrServer {
 struct MrtrClient;
 
 impl ClientHandler for MrtrClient {
+    fn get_info(&self) -> ClientConfig {
+        client_info(ProtocolVersion::default())
+    }
+
     async fn create_elicitation(
         &self,
         request: ElicitRequestParams,
@@ -510,6 +533,23 @@ async fn client_handler_error_propagates() -> anyhow::Result<()> {
             .await
             .expect_err("a failing input handler must fail the whole call");
         assert!(matches!(err, ServiceError::McpError(_)));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn undeclared_url_elicitation_input_request_is_rejected() -> anyhow::Result<()> {
+    let server = MrtrServer::default();
+    with_pair(server, ProtocolVersion::V_2026_07_28, |client| async move {
+        let err = client
+            .call_tool(CallToolRequestParams::new("url_elicitation"))
+            .await
+            .expect_err("a form-only client must not fulfill a URL-mode elicitation");
+        let ServiceError::McpError(error) = err else {
+            panic!("expected an MCP error, got {err:?}");
+        };
+        assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
         Ok(())
     })
     .await
