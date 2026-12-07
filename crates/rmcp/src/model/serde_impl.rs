@@ -78,6 +78,14 @@ impl<P: Serialize> Serialize for WithMeta<'_, P> {
         let mut rest_value =
             serde_json::to_value(&self._rest).map_err(serde::ser::Error::custom)?;
 
+        // CustomRequest and CustomNotification keep params as a raw Value.
+        // MCP params are objects, and the deserializer only accepts object
+        // params; a non-object payload cannot carry _meta either. Fail instead
+        // of silently sending an empty object the peer cannot read back.
+        if !rest_value.is_object() && !rest_value.is_null() {
+            return Err(serde::ser::Error::custom("params must be an object"));
+        }
+
         // Extract _meta from the serialized params (if it's an object containing one)
         let params_meta: Option<JsonObject> = rest_value
             .as_object_mut()
@@ -809,6 +817,39 @@ mod test {
         assert_eq!(
             serde_json::to_value(&req).unwrap(),
             json!({ "method": "custom/empty", "params": {} })
+        );
+    }
+
+    #[test]
+    fn test_custom_request_rejects_non_object_params() {
+        // Non-object params cannot be read back by the deserializer, so they
+        // must not be silently replaced with an empty object.
+        let req = CustomRequest::new("custom/echo", Some(json!([1, 2, 3])));
+        let err = serde_json::to_value(&req).unwrap_err();
+        assert!(err.to_string().contains("params must be an object"));
+
+        let notification = CustomNotification::new("notifications/custom", Some(json!("payload")));
+        assert!(serde_json::to_value(&notification).is_err());
+
+        // Object params, with and without _meta, keep the existing wire shape.
+        let req = CustomRequest::new("custom/echo", Some(json!({ "foo": "bar" })));
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            json!({ "method": "custom/echo", "params": { "foo": "bar" } })
+        );
+        let req = CustomRequest::new(
+            "custom/echo",
+            Some(json!({ "_meta": { "progressToken": 99 }, "foo": "bar" })),
+        );
+        assert_eq!(
+            serde_json::to_value(&req).unwrap()["params"]["_meta"]["progressToken"],
+            json!(99)
+        );
+
+        let req = CustomRequest::new("custom/no-params", None);
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            json!({ "method": "custom/no-params" })
         );
     }
 
