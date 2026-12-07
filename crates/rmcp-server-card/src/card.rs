@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use rmcp::model::Icon;
+use rmcp::model::{Icon, Implementation};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -84,6 +84,25 @@ impl ServerCard {
             icons: Vec::new(),
             remotes: Vec::new(),
             meta: None,
+        }
+    }
+
+    /// Creates a card from the identity a server already declares in its
+    /// `serverInfo`, so the two stay consistent.
+    ///
+    /// `name` is passed separately because a card's name must be reverse-DNS,
+    /// while `serverInfo.name` is free-form. A missing description is left
+    /// empty, which [`ServerCard::validate`] rejects.
+    pub fn from_implementation(name: impl Into<String>, implementation: &Implementation) -> Self {
+        Self {
+            title: implementation.title.clone(),
+            website_url: implementation.website_url.clone(),
+            icons: implementation.icons.clone().unwrap_or_default(),
+            ..Self::new(
+                name,
+                implementation.version.clone(),
+                implementation.description.clone().unwrap_or_default(),
+            )
         }
     }
 
