@@ -16,15 +16,16 @@
 
 mod address_policy;
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use reqwest::{StatusCode, header};
+use serde_json::{Map, Value};
 use url::Url;
 
 use self::address_policy::{AddressPolicy, is_loopback_url};
 use crate::{
-    SERVER_CARD_MEDIA_TYPE, ServerCard, ServerCardError, ValidationErrors,
+    ResolvedRemote, SERVER_CARD_MEDIA_TYPE, ServerCard, ServerCardError, ValidationErrors,
     catalog::{AI_CATALOG_MEDIA_TYPE, AI_CATALOG_WELL_KNOWN_PATH, AiCatalog},
 };
 
@@ -116,6 +117,28 @@ pub struct FetchedServerCard {
     pub card: ServerCard,
     /// Where it was read from.
     pub source: CardSource,
+}
+
+impl FetchedServerCard {
+    /// Returns the `extensionsInfo` of `remote` only when the spec allows
+    /// relying on it for a security decision, such as trusting a webhook
+    /// signing key: the card was fetched over HTTPS from the same origin as
+    /// the remote's resolved URL. This client never follows a redirect to
+    /// another origin, so the fetched URL's origin is the one that served it.
+    /// Inline catalog cards never qualify.
+    pub fn trusted_extensions_info<'a>(
+        &self,
+        remote: &'a ResolvedRemote,
+    ) -> Option<&'a BTreeMap<String, Map<String, Value>>> {
+        match &self.source {
+            CardSource::Hosted(url)
+                if url.scheme() == "https" && url.origin() == remote.url.origin() =>
+            {
+                Some(&remote.extensions_info)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The outcome for one Server Card entry of a catalog.
@@ -390,4 +413,61 @@ fn inline_card(
         card,
         source: CardSource::Inline(catalog_url.clone()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::Remote;
+
+    fn resolved(url: &str) -> ResolvedRemote {
+        let info = json!({ "webhooks": { "egressIpRanges": ["203.0.113.0/24"] } });
+        Remote::streamable_http(url)
+            .with_extension_info(
+                "io.modelcontextprotocol/events",
+                info.as_object().unwrap().clone(),
+            )
+            .resolve(&BTreeMap::new())
+            .unwrap()
+    }
+
+    fn fetched(source: CardSource) -> FetchedServerCard {
+        FetchedServerCard {
+            card: ServerCard::new("com.example/weather", "1.0.0", "Forecasts"),
+            source,
+        }
+    }
+
+    #[test]
+    fn extension_info_is_trusted_only_from_the_remote_origin_over_https() {
+        let at = |url: &str| Url::parse(url).unwrap();
+        let remote = resolved("https://mcp.example.com/mcp");
+
+        let same_origin = fetched(CardSource::Hosted(at(
+            "https://mcp.example.com/mcp/server-card",
+        )));
+        assert!(same_origin.trusted_extensions_info(&remote).is_some());
+
+        for untrusted in [
+            CardSource::Hosted(at("https://cards.example.com/weather")),
+            CardSource::Hosted(at("https://mcp.example.com:8443/mcp/server-card")),
+            CardSource::Inline(at("https://mcp.example.com/.well-known/ai-catalog.json")),
+        ] {
+            assert!(
+                fetched(untrusted)
+                    .trusted_extensions_info(&remote)
+                    .is_none()
+            );
+        }
+
+        let plain_http = resolved("http://localhost:8080/mcp");
+        let local = fetched(CardSource::Hosted(at(
+            "http://localhost:8080/mcp/server-card",
+        )));
+        assert!(local.trusted_extensions_info(&plain_http).is_none());
+    }
 }
