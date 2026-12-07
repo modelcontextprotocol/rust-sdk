@@ -192,6 +192,7 @@ impl MrtrServer {
             },
             // Never completes: used to exercise the max-rounds cap.
             "loops" => Ok(single_elicitation("loop").into()),
+            "malformed" => Ok(InputRequiredResult::new(None, None).into()),
             // Triggers a failure inside the client's elicitation handler.
             "handler_error" => {
                 let mut requests = InputRequests::new();
@@ -284,8 +285,10 @@ impl ServerHandler for MrtrServer {
 
 /// A client that fulfills every kind of MRTR input request. Elicitation fails
 /// deliberately when the prompt message is `"FAIL"`.
-#[derive(Clone, Default)]
-struct MrtrClient;
+#[derive(Default)]
+struct MrtrClient {
+    elicitation_calls: AtomicUsize,
+}
 
 impl ClientHandler for MrtrClient {
     async fn create_elicitation(
@@ -293,6 +296,7 @@ impl ClientHandler for MrtrClient {
         request: ElicitRequestParams,
         _context: RequestContext<RoleClient>,
     ) -> Result<ElicitResult, ErrorData> {
+        self.elicitation_calls.fetch_add(1, Ordering::SeqCst);
         if let ElicitRequestParams::FormElicitationParams { message, .. } = &request
             && message == "FAIL"
         {
@@ -370,7 +374,7 @@ where
             });
 
             let client = serve_directly::<RoleClient, _, _, _, _>(
-                MrtrClient,
+                MrtrClient::default(),
                 client_transport,
                 Some(client_peer_info.into()),
             );
@@ -441,7 +445,7 @@ async fn multi_round_input_required_completes() -> anyhow::Result<()> {
     let calls = server.calls.clone();
     with_pair(server, ProtocolVersion::V_2026_07_28, |client| async move {
         let result = client
-            .call_tool(CallToolRequestParams::new("multi_round"))
+            .call_tool_with_mrtr_max_rounds(CallToolRequestParams::new("multi_round"), 3)
             .await?;
         assert_eq!(result.content[0].as_text().unwrap().text, "multi-done");
         // round 0 + two retries = 3 server calls.
@@ -482,6 +486,28 @@ async fn state_only_input_required_completes() -> anyhow::Result<()> {
     .await
 }
 
+#[tokio::test(start_paused = true)]
+async fn final_state_only_round_skips_backoff() -> anyhow::Result<()> {
+    with_pair(
+        MrtrServer::default(),
+        ProtocolVersion::V_2026_07_28,
+        |client| async move {
+            let start = tokio::time::Instant::now();
+            let err = client
+                .call_tool_with_mrtr_max_rounds(CallToolRequestParams::new("state_only"), 1)
+                .await
+                .expect_err("state-only response exhausts the round cap");
+            assert!(matches!(
+                err,
+                ServiceError::InputRequiredRoundsExceeded { max_rounds: 1 }
+            ));
+            assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+            Ok(())
+        },
+    )
+    .await
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn max_rounds_exceeded_returns_error() -> anyhow::Result<()> {
     let server = MrtrServer::default();
@@ -496,6 +522,130 @@ async fn max_rounds_exceeded_returns_error() -> anyhow::Result<()> {
             ServiceError::InputRequiredRoundsExceeded { max_rounds: 3 }
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(client.service().elicitation_calls.load(Ordering::SeqCst), 2);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn zero_max_rounds_sends_no_request() -> anyhow::Result<()> {
+    let server = MrtrServer::default();
+    let calls = server.calls.clone();
+    with_pair(server, ProtocolVersion::V_2026_07_28, |client| async move {
+        let err = client
+            .call_tool_with_mrtr_max_rounds(CallToolRequestParams::new("single"), 0)
+            .await
+            .expect_err("a zero round cap must stop before the first request");
+        assert!(matches!(
+            err,
+            ServiceError::InputRequiredRoundsExceeded { max_rounds: 0 }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn final_tool_round_skips_elicitation() -> anyhow::Result<()> {
+    let server = MrtrServer::default();
+    with_pair(server, ProtocolVersion::V_2026_07_28, |client| async move {
+        let err = client
+            .call_tool_with_mrtr_max_rounds(CallToolRequestParams::new("single"), 1)
+            .await
+            .expect_err("input-required tool response exhausts the round cap");
+        assert!(matches!(
+            err,
+            ServiceError::InputRequiredRoundsExceeded { max_rounds: 1 }
+        ));
+        assert_eq!(client.service().elicitation_calls.load(Ordering::SeqCst), 0);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn final_prompt_round_skips_elicitation() -> anyhow::Result<()> {
+    let server = MrtrServer::default();
+    with_pair(server, ProtocolVersion::V_2026_07_28, |client| async move {
+        let err = client
+            .get_prompt_with_mrtr_max_rounds(GetPromptRequestParams::new("p"), 1)
+            .await
+            .expect_err("input-required prompt response exhausts the round cap");
+        assert!(matches!(
+            err,
+            ServiceError::InputRequiredRoundsExceeded { max_rounds: 1 }
+        ));
+        assert_eq!(client.service().elicitation_calls.load(Ordering::SeqCst), 0);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn final_resource_round_skips_elicitation() -> anyhow::Result<()> {
+    let server = MrtrServer::default();
+    with_pair(server, ProtocolVersion::V_2026_07_28, |client| async move {
+        let err = client
+            .read_resource_with_mrtr_max_rounds(ReadResourceRequestParams::new("res://x"), 1)
+            .await
+            .expect_err("input-required resource response exhausts the round cap");
+        assert!(matches!(
+            err,
+            ServiceError::InputRequiredRoundsExceeded { max_rounds: 1 }
+        ));
+        assert_eq!(client.service().elicitation_calls.load(Ordering::SeqCst), 0);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn malformed_input_required_on_final_round_returns_unexpected_response() -> anyhow::Result<()>
+{
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            // A typed transport delivers the malformed result that the wire decoder rejects.
+            let (client_tx, server_rx) = futures::channel::mpsc::channel(1);
+            let (server_tx, client_rx) = futures::channel::mpsc::channel(1);
+            let protocol = ProtocolVersion::V_2026_07_28;
+            let _server = serve_directly::<RoleServer, _, _, _, _>(
+                MrtrServer::default(),
+                (server_tx, server_rx),
+                Some(client_info(protocol.clone())),
+            );
+            let client = serve_directly::<RoleClient, _, _, _, _>(
+                MrtrClient::default(),
+                (client_tx, client_rx),
+                Some(server_info(protocol).into()),
+            );
+            let err = client
+                .call_tool_with_mrtr_max_rounds(CallToolRequestParams::new("malformed"), 1)
+                .await
+                .expect_err("malformed input-required response must fail validation");
+            assert!(matches!(err, ServiceError::UnexpectedResponse), "{err:?}");
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn final_round_skips_failing_input_handler() -> anyhow::Result<()> {
+    let server = MrtrServer::default();
+    with_pair(server, ProtocolVersion::V_2026_07_28, |client| async move {
+        let err = client
+            .call_tool_with_mrtr_max_rounds(CallToolRequestParams::new("handler_error"), 1)
+            .await
+            .expect_err("input-required response exhausts the round cap");
+        assert!(
+            matches!(
+                err,
+                ServiceError::InputRequiredRoundsExceeded { max_rounds: 1 }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(client.service().elicitation_calls.load(Ordering::SeqCst), 0);
         Ok(())
     })
     .await
@@ -506,10 +656,11 @@ async fn client_handler_error_propagates() -> anyhow::Result<()> {
     let server = MrtrServer::default();
     with_pair(server, ProtocolVersion::V_2026_07_28, |client| async move {
         let err = client
-            .call_tool(CallToolRequestParams::new("handler_error"))
+            .call_tool_with_mrtr_max_rounds(CallToolRequestParams::new("handler_error"), 2)
             .await
             .expect_err("a failing input handler must fail the whole call");
         assert!(matches!(err, ServiceError::McpError(_)));
+        assert_eq!(client.service().elicitation_calls.load(Ordering::SeqCst), 1);
         Ok(())
     })
     .await
@@ -655,7 +806,7 @@ async fn request_state_codec_seals_and_verifies_through_the_loop() -> anyhow::Re
             });
 
             let client = serve_directly::<RoleClient, _, _, _, _>(
-                MrtrClient,
+                MrtrClient::default(),
                 client_transport,
                 Some(server_info(ProtocolVersion::V_2026_07_28).into()),
             );
