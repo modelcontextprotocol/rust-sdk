@@ -24,6 +24,12 @@ rustdoc-args = ["--cfg", "docsrs"]
 default = []
 # Serve Server Cards and AI Catalogs as tower services.
 server = ["dep:bytes", "dep:http", "dep:http-body-util", "dep:sha2", "dep:tower-service"]
+# Fetch Server Cards and discover them through AI Catalogs.
+client = ["dep:bytes", "dep:reqwest", "dep:tokio"]
+# HTTPS for the client through rustls.
+rustls = ["client", "reqwest?/rustls"]
+# HTTPS for the client through the platform's TLS.
+native-tls = ["client", "reqwest?/native-tls"]
 
 [dependencies]
 rmcp = { version = "3.12.1", path = "../rmcp", default-features = false }
@@ -38,6 +44,9 @@ http-body-util = { version = "0.1", optional = true }
 sha2 = { version = "0.11", optional = true }
 tower-service = { version = "0.3", optional = true }
 
+reqwest = { version = "0.13.2", default-features = false, optional = true }
+tokio = { version = "1", features = ["net"], optional = true }
+
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 tokio = { version = "1", features = ["full"] }
@@ -46,3 +55,8 @@ tokio = { version = "1", features = ["full"] }
 name = "test_server"
 required-features = ["server"]
 path = "tests/test_server.rs"
+
+[[test]]
+name = "test_client"
+required-features = ["client", "server"]
+path = "tests/test_client.rs"
