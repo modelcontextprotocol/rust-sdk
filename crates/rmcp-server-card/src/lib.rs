@@ -3,6 +3,9 @@
 
 mod card;
 pub mod catalog;
+#[cfg(feature = "server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "server")))]
+pub mod server;
 mod validate;
 
 pub use card::{

@@ -22,6 +22,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = []
+# Serve Server Cards and AI Catalogs as tower services.
+server = ["dep:bytes", "dep:http", "dep:http-body-util", "dep:sha2", "dep:tower-service"]
 
 [dependencies]
 rmcp = { version = "3.12.1", path = "../rmcp", default-features = false }
@@ -29,3 +31,18 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2"
 url = "2.4"
+
+bytes = { version = "1", optional = true }
+http = { version = "1", optional = true }
+http-body-util = { version = "0.1", optional = true }
+sha2 = { version = "0.11", optional = true }
+tower-service = { version = "0.3", optional = true }
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { version = "1", features = ["full"] }
+
+[[test]]
+name = "test_server"
+required-features = ["server"]
+path = "tests/test_server.rs"
