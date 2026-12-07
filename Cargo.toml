@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/rmcp", "crates/rmcp-macros", "examples/*", "conformance"]
-default-members = ["crates/rmcp", "crates/rmcp-macros"]
+members = ["crates/rmcp", "crates/rmcp-macros", "crates/rmcp-server-card", "examples/*", "conformance"]
+default-members = ["crates/rmcp", "crates/rmcp-macros", "crates/rmcp-server-card"]
 # Virtual workspaces default to resolver 1 regardless of members' edition.
 resolver = "3"
 

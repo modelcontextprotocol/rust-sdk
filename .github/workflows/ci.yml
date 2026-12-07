@@ -300,7 +300,7 @@ jobs:
 
       - name: Check published crates ship LICENSE
         run: |
-          for crate in rmcp rmcp-macros; do
+          for crate in rmcp rmcp-macros rmcp-server-card; do
             cargo package --list -p "$crate" | grep -qx LICENSE
           done
 

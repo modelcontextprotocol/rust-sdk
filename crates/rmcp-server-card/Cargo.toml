@@ -1,0 +1,31 @@
+[package]
+name = "rmcp-server-card"
+version = "0.1.0"
+license = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+readme = "README.md"
+description = "Experimental MCP Server Cards (SEP-2127) and AI Catalog discovery for rmcp"
+documentation = "https://docs.rs/rmcp-server-card"
+keywords = ["mcp", "sdk", "server-card", "discovery", "modelcontextprotocol"]
+categories = ["network-programming", "asynchronous"]
+
+[lints.clippy]
+exhaustive_structs = "warn"
+exhaustive_enums = "warn"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = []
+
+[dependencies]
+rmcp = { version = "3.12.1", path = "../rmcp", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2"
+url = "2.4"
