@@ -1402,3 +1402,102 @@ mod origin_validation {
         assert_eq!(response.status(), http::StatusCode::FORBIDDEN);
     }
 }
+
+#[tokio::test]
+async fn accept_language_mirrors_each_requests_wire_metadata() -> anyhow::Result<()> {
+    use axum::{Router, body::Bytes, routing::post};
+    use http::{HeaderMap, StatusCode, header::ACCEPT_LANGUAGE};
+    use rmcp::{
+        model::{
+            ClientJsonRpcMessage, ClientRequest, GetMeta, ListToolsRequest, PaginatedRequestParams,
+            RequestId, RequestParamsMeta,
+        },
+        transport::streamable_http_client::StreamableHttpClient,
+    };
+    use serde_json::Value;
+
+    const KEY: &str = "io.modelcontextprotocol/acceptLanguage";
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/",
+        post(move |headers: HeaderMap, bytes: Bytes| {
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            let fields: Vec<_> = headers.get_all(ACCEPT_LANGUAGE).iter().cloned().collect();
+            sent.send((fields, body["params"]["_meta"].get(KEY).cloned()))
+                .unwrap();
+            async { StatusCode::ACCEPTED }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let uri: std::sync::Arc<str> = format!("http://{}/", listener.local_addr()?).into();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let client = reqwest::Client::new();
+
+    for (params_language, envelope_language, configured) in [
+        (Some("fr-CA, fr;q=0.800"), None, Some("en")),
+        (Some("en"), Some("ja"), None),
+        (None, None, None),
+        (None, None, Some("de")),
+    ] {
+        let mut params = PaginatedRequestParams::default();
+        if let Some(language) = params_language {
+            params
+                .meta_or_default()
+                .insert(KEY.into(), Value::from(language));
+        }
+        let mut request = ClientRequest::ListToolsRequest(ListToolsRequest::with_param(params));
+        if let Some(language) = envelope_language {
+            request
+                .get_meta_mut()
+                .insert(KEY.into(), Value::from(language));
+        }
+        let preference = envelope_language.or(params_language);
+        let mut custom = HashMap::new();
+        if let Some(configured) = configured {
+            custom.insert(ACCEPT_LANGUAGE, HeaderValue::from_static(configured));
+        }
+        let message = ClientJsonRpcMessage::request(request, RequestId::Number(1));
+        client
+            .post_message(uri.clone(), message, None, None, custom)
+            .await?;
+        let (fields, metadata) = received.recv().await.unwrap();
+        assert_eq!(metadata, preference.map(Value::from));
+        assert_eq!(
+            fields,
+            preference
+                .or(configured)
+                .into_iter()
+                .map(HeaderValue::from_static)
+                .collect::<Vec<_>>()
+        );
+    }
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_accept_language_is_rejected_before_posting() {
+    use rmcp::transport::streamable_http_client::{StreamableHttpClient, StreamableHttpError};
+    use serde_json::json;
+
+    for invalid in [json!(42), json!(" en"), json!("en\r\n"), json!("日本語")] {
+        let message = serde_json::from_value(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "ping",
+            "params": {"_meta": {"io.modelcontextprotocol/acceptLanguage": invalid}}
+        }))
+        .unwrap();
+        let result = reqwest::Client::new()
+            .post_message(
+                "http://127.0.0.1:0/".into(),
+                message,
+                None,
+                None,
+                HashMap::new(),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(StreamableHttpError::InvalidAcceptLanguage)
+        ));
+    }
+}

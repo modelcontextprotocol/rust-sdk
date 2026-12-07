@@ -13,7 +13,9 @@ use crate::{
     model::{ClientJsonRpcMessage, JsonRpcMessage, ServerJsonRpcMessage},
     transport::{
         common::{
-            client_side_http::{media_type_is, read_bounded_body, read_truncated_body},
+            client_side_http::{
+                encode_post_body, media_type_is, read_bounded_body, read_truncated_body,
+            },
             client_side_sse::{DEFAULT_MAX_SSE_EVENT_SIZE, bounded_sse_stream},
             http_header::{
                 EVENT_STREAM_MIME_TYPE, HEADER_LAST_EVENT_ID, HEADER_SESSION_ID, JSON_MIME_TYPE,
@@ -219,11 +221,10 @@ impl StreamableHttpClient for UnixSocketHttpClient {
         message: ClientJsonRpcMessage,
         session_id: Option<Arc<str>>,
         auth_token: Option<String>,
-        custom_headers: HashMap<HeaderName, HeaderValue>,
+        mut custom_headers: HashMap<HeaderName, HeaderValue>,
         limits: StreamableHttpResponseLimits,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
-        let json_body = serde_json::to_string(&message)
-            .map_err(|e| StreamableHttpError::Client(UnixSocketError::Json(e)))?;
+        let json_body = encode_post_body(&message, &mut custom_headers)?;
 
         let mut builder = Request::builder()
             .method(Method::POST)
