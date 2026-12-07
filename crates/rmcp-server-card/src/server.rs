@@ -1,16 +1,10 @@
 //! Serving Server Cards and AI Catalogs over HTTP.
 //!
 //! [`DiscoveryService`] is a tower service, so it mounts on any tower-based
-//! router next to rmcp's streamable HTTP service:
-//!
-//! ```rust,ignore
-//! let card = ServerCard::from_implementation("com.example/weather", &server_info)
-//!     .with_remote(Remote::streamable_http("https://mcp.example.com/mcp"));
-//! let router = axum::Router::new()
-//!     .nest_service("/mcp", mcp_service)
-//!     .route_service("/mcp/server-card", DiscoveryService::server_card(&card)?)
-//!     .route_service(AI_CATALOG_WELL_KNOWN_PATH, DiscoveryService::ai_catalog(&catalog)?);
-//! ```
+//! router next to rmcp's streamable HTTP service. The
+//! [`server_card_streamhttp`](https://github.com/modelcontextprotocol/rust-sdk/blob/main/examples/servers/src/server_card_streamhttp.rs)
+//! example serves an MCP endpoint, its Server Card and an AI Catalog from one
+//! axum router.
 
 use std::{
     convert::Infallible,

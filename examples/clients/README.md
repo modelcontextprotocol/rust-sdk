@@ -17,6 +17,14 @@ A client that communicates with a Git-related MCP server using standard input/ou
 A client that communicates with an MCP server using HTTP streaming transport.
 - Connects to an MCP server running at `http://localhost:8000`
 
+### Server Card Discovery Client (`server_card_discovery.rs`)
+
+Discovers the servers a host advertises in its AI Catalog, connects to the first
+one, and checks its Server Card against the live server.
+
+- Start the `servers_server_card_streamhttp` example first
+- Run with `cargo run -p mcp-client-examples --example clients_server_card_discovery`
+
 ### Modern Subscription Client (`subscriptions_streamhttp.rs`)
 
 Uses modern discovery and `subscriptions/listen`, prints the accepted filter,

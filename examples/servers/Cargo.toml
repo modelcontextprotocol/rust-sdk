@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+rmcp-server-card = { workspace = true, features = ["server"] }
 rmcp = { workspace = true, features = [
     "server",
     "macros",
@@ -64,6 +65,10 @@ path = "src/memory_stdio.rs"
 [[example]]
 name = "servers_counter_streamhttp"
 path = "src/counter_streamhttp.rs"
+
+[[example]]
+name = "servers_server_card_streamhttp"
+path = "src/server_card_streamhttp.rs"
 
 [[example]]
 name = "servers_prompt_stdio"

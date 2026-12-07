@@ -12,6 +12,7 @@ This repository contains the following crates:
 
 - [rmcp](crates/rmcp): The core crate providing the RMCP protocol implementation - see [rmcp](crates/rmcp/README.md)
 - [rmcp-macros](crates/rmcp-macros): A procedural macro crate for generating RMCP tool implementations - see [rmcp-macros](crates/rmcp-macros/README.md)
+- [rmcp-server-card](crates/rmcp-server-card): Experimental MCP Server Cards (SEP-2127) and AI Catalog discovery - see [rmcp-server-card](crates/rmcp-server-card/README.md)
 
 This SDK implements the stable MCP **`2026-07-28`** specification while
 remaining fully compatible with the **`2025-11-25`** release and earlier

@@ -14,6 +14,24 @@ advertises its cards in an AI Catalog at `/.well-known/ai-catalog.json`.
 > still marked experimental. This crate is `0.x` so the API can follow it; expect breaking
 > changes in minor releases.
 
+## Features
+
+| Feature | Adds |
+| --- | --- |
+| *(none)* | Card and catalog types, validation, `Remote::resolve`, `ServerCard::reconcile` |
+| `server` | `server::DiscoveryService`, a tower service that serves a card or catalog |
+| `client` | `client::DiscoveryClient`, which fetches cards and discovers them through catalogs |
+| `rustls` / `native-tls` | HTTPS for the client |
+
+The client treats catalog and card URLs as untrusted: HTTPS only (plain HTTP to
+loopback for development), no private or link-local addresses unless allowed, no
+cross-origin redirects, and size and time limits.
+
+See the `server_card_streamhttp` server example and the `server_card_discovery`
+client example for a complete round trip.
+
+## Example
+
 ```rust
 use rmcp_server_card::{Input, KeyValueInput, Remote, ServerCard};
 
