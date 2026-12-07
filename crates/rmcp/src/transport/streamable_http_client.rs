@@ -704,14 +704,40 @@ struct SessionCleanupInfo<C> {
 }
 
 impl<C: StreamableHttpClient> SessionCleanupInfo<C> {
+    /// Builds the cleanup state for any session the server issues in reply
+    /// to a request sent with these credentials and headers.
+    ///
+    /// The result owns its captures: `C` need not be `Sync`, so a borrowing
+    /// closure held across an await would make the worker future `!Send`.
+    fn issuer(
+        client: C,
+        uri: Arc<str>,
+        auth_header: Option<String>,
+        protocol_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> impl Fn(Arc<str>) -> Self {
+        move |session_id| Self {
+            client: client.clone(),
+            uri: uri.clone(),
+            session_id,
+            auth_header: auth_header.clone(),
+            protocol_headers: protocol_headers.clone(),
+        }
+    }
+
     /// Sends the session DELETE, giving up after `SESSION_CLEANUP_TIMEOUT`.
     ///
     /// Failures are only logged: the worker is already shutting down and
     /// has no caller left to report them to.
     async fn delete(self) {
+        self.delete_by(tokio::time::Instant::now() + SESSION_CLEANUP_TIMEOUT)
+            .await
+    }
+
+    /// Sends the session DELETE, giving up at `deadline`.
+    async fn delete_by(self, deadline: tokio::time::Instant) {
         let session_id = self.session_id.clone();
-        match tokio::time::timeout(
-            SESSION_CLEANUP_TIMEOUT,
+        match tokio::time::timeout_at(
+            deadline,
             self.client.delete_session(
                 self.uri,
                 self.session_id,
@@ -739,11 +765,44 @@ impl<C: StreamableHttpClient> SessionCleanupInfo<C> {
             Err(_elapsed) => {
                 tracing::warn!(
                     session_id = session_id.as_ref(),
-                    "session cleanup timed out after {:?}",
-                    SESSION_CLEANUP_TIMEOUT
+                    "session cleanup timed out"
                 );
             }
         }
+    }
+}
+
+/// The session the server issued with its reply to an `initialize` POST,
+/// whether or not the client can use that reply.
+fn issued_initialize_session<E: std::error::Error + Send + Sync + 'static>(
+    result: &Result<StreamableHttpPostResponse, StreamableHttpError<E>>,
+) -> Option<Arc<str>> {
+    match result {
+        Ok(response) => response.session_id().map(Arc::from),
+        Err(StreamableHttpError::UnusableInitializeResponse { session_id, .. }) => {
+            Some(Arc::from(session_id.as_str()))
+        }
+        Err(_) => None,
+    }
+}
+
+/// Finishes an `initialize` POST that the worker stopped waiting for because
+/// it was cancelled. The server may already have created a session whose ID
+/// is still in the unread response, so the POST may run on until `deadline`.
+/// Any session its response issued is then deleted by the same deadline. The
+/// whole cleanup stays within one `SESSION_CLEANUP_TIMEOUT`, as `close()`
+/// already does.
+async fn abandon_initialize_post<C: StreamableHttpClient>(
+    post: impl Future<Output = Result<StreamableHttpPostResponse, StreamableHttpError<C::Error>>>,
+    deadline: tokio::time::Instant,
+    cleanup: impl FnOnce(Arc<str>) -> SessionCleanupInfo<C>,
+) {
+    let Ok(result) = tokio::time::timeout_at(deadline, post).await else {
+        tracing::warn!("initialize response did not arrive before the cleanup deadline");
+        return;
+    };
+    if let Some(session_id) = issued_initialize_session(&result) {
+        cleanup(session_id).delete_by(deadline).await;
     }
 }
 
@@ -1355,18 +1414,38 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                 &empty_tool_cache,
             )
         };
-        let (message, session_id) = match self
-            .client
-            .post_message_with_response_limits(
-                config.uri.clone(),
-                startup_request,
-                None,
-                config.auth_header.clone(),
-                bootstrap_headers.clone(),
-                config.response_limits(),
-            )
-            .await
-        {
+        let startup_cleanup = SessionCleanupInfo::issuer(
+            self.client.clone(),
+            config.uri.clone(),
+            config.auth_header.clone(),
+            bootstrap_headers.clone(),
+        );
+        let mut startup_post = std::pin::pin!(self.client.post_message_with_response_limits(
+            config.uri.clone(),
+            startup_request,
+            None,
+            config.auth_header.clone(),
+            bootstrap_headers.clone(),
+            config.response_limits(),
+        ));
+        // Nothing waits on a cancelled startup, but a legacy server may already
+        // have created a session, so let the POST finish within the cleanup
+        // budget and delete whatever it issued.
+        let startup_result = tokio::select! {
+            result = startup_post.as_mut() => result,
+            _ = transport_task_ct.cancelled() => {
+                if is_legacy_startup {
+                    abandon_initialize_post(
+                        startup_post,
+                        tokio::time::Instant::now() + SESSION_CLEANUP_TIMEOUT,
+                        startup_cleanup,
+                    )
+                    .await;
+                }
+                return Err(WorkerQuitReason::Cancelled);
+            }
+        };
+        let (message, session_id) = match startup_result {
             Ok(res) => {
                 let _ = responder.send(Ok(()));
                 // A legacy server creates the session before we parse its reply,
@@ -1376,19 +1455,22 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                 } else {
                     None
                 };
-                match res.expect_initialized::<C::Error>().await {
+                let initialized = tokio::select! {
+                    initialized = res.expect_initialized::<C::Error>() => initialized,
+                    // An SSE reply may never send the result; stop waiting when
+                    // the transport is dropped or cancelled.
+                    _ = transport_task_ct.cancelled() => {
+                        if let Some(session_id) = raw_session_id {
+                            startup_cleanup(session_id).delete().await;
+                        }
+                        return Err(WorkerQuitReason::Cancelled);
+                    }
+                };
+                match initialized {
                     Ok(initialized) => initialized,
                     Err(error) => {
                         if let Some(session_id) = raw_session_id {
-                            SessionCleanupInfo {
-                                client: self.client.clone(),
-                                uri: config.uri.clone(),
-                                session_id,
-                                auth_header: config.auth_header.clone(),
-                                protocol_headers: bootstrap_headers.clone(),
-                            }
-                            .delete()
-                            .await;
+                            startup_cleanup(session_id).delete().await;
                         }
                         return Err(WorkerQuitReason::fatal(
                             error,
@@ -1406,15 +1488,7 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                 let (raw_session_id, err) = err.take_initialize_session();
                 let msg = format!("{:?}", err);
                 if let Some(session_id) = raw_session_id.filter(|_| is_legacy_startup) {
-                    SessionCleanupInfo {
-                        client: self.client.clone(),
-                        uri: config.uri.clone(),
-                        session_id,
-                        auth_header: config.auth_header.clone(),
-                        protocol_headers: bootstrap_headers.clone(),
-                    }
-                    .delete()
-                    .await;
+                    startup_cleanup(session_id).delete().await;
                 }
                 let _ = responder.send(Err(err));
                 return Err(WorkerQuitReason::fatal(
@@ -1490,25 +1564,28 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                 &tool_header_cache,
                 &negotiated_version,
             );
-            let initialized = match self
-                .client
-                .post_message_with_response_limits(
-                    config.uri.clone(),
-                    initialized_notification.message,
-                    session_id.clone(),
-                    config.auth_header.clone(),
-                    initialized_headers,
-                    config.response_limits(),
-                )
-                .await
-            {
-                Ok(response) => response.expect_accepted_or_json::<C::Error>().map_err(
-                    WorkerQuitReason::fatal_context("process initialized notification response"),
-                ),
-                Err(error) => Err(WorkerQuitReason::fatal(
-                    error,
-                    "send initialized notification",
-                )),
+            let initialized_post = self.client.post_message_with_response_limits(
+                config.uri.clone(),
+                initialized_notification.message,
+                session_id.clone(),
+                config.auth_header.clone(),
+                initialized_headers,
+                config.response_limits(),
+            );
+            let initialized = tokio::select! {
+                response = initialized_post => match response {
+                    Ok(response) => response.expect_accepted_or_json::<C::Error>().map_err(
+                        WorkerQuitReason::fatal_context(
+                            "process initialized notification response",
+                        ),
+                    ),
+                    Err(error) => Err(WorkerQuitReason::fatal(
+                        error,
+                        "send initialized notification",
+                    )),
+                },
+                // The session ID is already known, so the POST need not finish.
+                _ = transport_task_ct.cancelled() => Err(WorkerQuitReason::Cancelled),
             };
             if let Err(quit) = initialized {
                 // The handler is still waiting on this notification's responder,
@@ -1858,17 +1935,36 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                         );
                         uses_modern_http = false;
 
-                        let response = self
-                            .client
-                            .post_message_with_response_limits(
+                        let fallback_cleanup = SessionCleanupInfo::issuer(
+                            self.client.clone(),
+                            config.uri.clone(),
+                            config.auth_header.clone(),
+                            config.custom_headers.clone(),
+                        );
+                        let mut fallback_post =
+                            std::pin::pin!(self.client.post_message_with_response_limits(
                                 config.uri.clone(),
                                 message,
                                 None,
                                 config.auth_header.clone(),
                                 config.custom_headers.clone(),
                                 config.response_limits(),
-                            )
-                            .await;
+                            ));
+                        // As on legacy startup: a cancelled fallback may still
+                        // have created a session, so let the POST finish within
+                        // the cleanup budget and delete whatever it issued.
+                        let response = tokio::select! {
+                            response = fallback_post.as_mut() => response,
+                            _ = transport_task_ct.cancelled() => {
+                                abandon_initialize_post(
+                                    fallback_post,
+                                    tokio::time::Instant::now() + SESSION_CLEANUP_TIMEOUT,
+                                    fallback_cleanup,
+                                )
+                                .await;
+                                break 'main_loop Err(WorkerQuitReason::Cancelled);
+                            }
+                        };
                         let response = match response {
                             Ok(response) => {
                                 let _ = responder.send(Ok(()));
@@ -1881,15 +1977,7 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                                 // error cannot cut the DELETE short.
                                 let (raw_session_id, error) = error.take_initialize_session();
                                 if let Some(session_id) = raw_session_id {
-                                    SessionCleanupInfo {
-                                        client: self.client.clone(),
-                                        uri: config.uri.clone(),
-                                        session_id,
-                                        auth_header: config.auth_header.clone(),
-                                        protocol_headers: config.custom_headers.clone(),
-                                    }
-                                    .delete()
-                                    .await;
+                                    fallback_cleanup(session_id).delete().await;
                                 }
                                 let _ = responder.send(Err(error));
                                 continue;
@@ -1898,25 +1986,26 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
 
                         // A legacy server creates the session before we parse its
                         // reply. Record it now so the cleanup after the loop deletes
-                        // it if parsing fails.
-                        session_cleanup_info =
-                            response.session_id().map(|session_id| SessionCleanupInfo {
-                                client: self.client.clone(),
-                                uri: config.uri.clone(),
-                                session_id: Arc::from(session_id),
-                                auth_header: config.auth_header.clone(),
-                                protocol_headers: config.custom_headers.clone(),
-                            });
-                        let (initialize_response, new_session_id) =
-                            match response.expect_initialized::<C::Error>().await {
-                                Ok(initialized) => initialized,
-                                Err(error) => {
-                                    break 'main_loop Err(WorkerQuitReason::fatal(
-                                        error,
-                                        "process fallback initialize response",
-                                    ));
-                                }
-                            };
+                        // it if parsing fails or the worker is cancelled.
+                        session_cleanup_info = response
+                            .session_id()
+                            .map(|session_id| fallback_cleanup(Arc::from(session_id)));
+                        let initialized = tokio::select! {
+                            initialized = response.expect_initialized::<C::Error>() => initialized,
+                            // An SSE reply may never send the result.
+                            _ = transport_task_ct.cancelled() => {
+                                break 'main_loop Err(WorkerQuitReason::Cancelled);
+                            }
+                        };
+                        let (initialize_response, new_session_id) = match initialized {
+                            Ok(initialized) => initialized,
+                            Err(error) => {
+                                break 'main_loop Err(WorkerQuitReason::fatal(
+                                    error,
+                                    "process fallback initialize response",
+                                ));
+                            }
+                        };
 
                         // A JSON-RPC error, a reply with the wrong id, or a result
                         // that is not an `InitializeResult` ends startup, but the

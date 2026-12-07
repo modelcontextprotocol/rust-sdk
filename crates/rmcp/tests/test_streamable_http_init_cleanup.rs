@@ -4,15 +4,21 @@
     not(feature = "local")
 ))]
 //! A legacy initialize response can carry `Mcp-Session-Id` while the client
-//! cannot use the reply: its body, content type, id or result is wrong. The
-//! server has already created that session, so the client must DELETE it
-//! before reporting the failure (#1357). The startup cases run against both
-//! built-in clients, reqwest and (on Unix) the Unix-socket client.
+//! cannot use the reply: its body, content type, id or result is wrong, or
+//! its status is 202/204 or a non-2xx error. The server has already created
+//! that session, so the client must DELETE it before reporting the failure
+//! (#1357). A startup the caller cancels or drops while waiting on such a
+//! reply must still DELETE the session, within the cleanup budget, and the
+//! worker must exit rather than wait forever. The startup cases run against
+//! both built-in clients, reqwest and (on Unix) the Unix-socket client.
 
 use std::{
     collections::HashMap,
     io,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -133,10 +139,13 @@ impl StreamableHttpClient for BrokenInitializeClient {
     }
 }
 
-/// Starts a client that must fail to initialize, with a marker header so the
-/// DELETE can be checked against the headers sent with initialize.
-async fn assert_initialize_fails<C: StreamableHttpClient>(client: C, uri: &str, auto: bool) {
-    let transport = StreamableHttpClientTransport::with_client(
+/// A transport with a marker header, so the DELETE can be checked against the
+/// headers sent with initialize.
+fn marked_transport<C: StreamableHttpClient>(
+    client: C,
+    uri: &str,
+) -> StreamableHttpClientTransport<C> {
+    StreamableHttpClientTransport::with_client(
         client,
         StreamableHttpClientTransportConfig::with_uri(uri)
             .custom_headers(HashMap::from([(
@@ -144,23 +153,29 @@ async fn assert_initialize_fails<C: StreamableHttpClient>(client: C, uri: &str, 
                 HeaderValue::from_static("from-config"),
             )]))
             .max_json_response_size(JSON_LIMIT),
-    );
+    )
+}
 
-    let result = if auto {
-        tokio::time::timeout(
-            TIMEOUT,
-            ClientConfig::default().serve_with_lifecycle(
-                transport,
-                ClientLifecycleMode::Auto {
-                    preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-                    legacy_version: Some(ProtocolVersion::V_2025_11_25),
-                },
-            ),
-        )
-        .await
+/// Legacy `initialize`, or `Auto` discovery that falls back to it.
+fn lifecycle(auto: bool) -> ClientLifecycleMode {
+    if auto {
+        ClientLifecycleMode::Auto {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            legacy_version: Some(ProtocolVersion::V_2025_11_25),
+        }
     } else {
-        tokio::time::timeout(TIMEOUT, ClientConfig::default().serve(transport)).await
-    };
+        ClientLifecycleMode::Initialize
+    }
+}
+
+/// Starts a client that must fail to initialize.
+async fn assert_initialize_fails<C: StreamableHttpClient>(client: C, uri: &str, auto: bool) {
+    let transport = marked_transport(client, uri);
+    let result = tokio::time::timeout(
+        TIMEOUT,
+        ClientConfig::default().serve_with_lifecycle(transport, lifecycle(auto)),
+    )
+    .await;
     assert!(
         matches!(result, Ok(Err(_))),
         "initialize must fail, not succeed or hang"
@@ -900,5 +915,312 @@ async fn unix_socket_initialize_reply_contract() {
         "http://localhost/mcp",
     );
     assert_adapter_contract(client, base).await;
+    server.abort();
+}
+
+/// When a cancellation test stops waiting for startup.
+const CANCEL_AFTER: Duration = Duration::from_millis(150);
+/// The worker's whole cleanup budget after a cancellation, plus a margin.
+const CLEANUP_BUDGET: Duration = Duration::from_secs(7);
+
+/// Sets its flag when dropped: the server's response body, or the handler
+/// holding a request open, was released because the client let go.
+struct ReleaseGuard(Arc<AtomicBool>);
+
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// How a legacy server keeps startup waiting after it created a session.
+#[derive(Clone, Copy, Debug)]
+enum Hang {
+    /// `initialize`: `200 text/event-stream` with a session ID and no event.
+    SseReply,
+    /// `initialize`: `200 application/json` with a session ID. The unusable
+    /// body finishes only after the client has been cancelled. This guards the
+    /// grace period: a worker that dropped the POST on cancellation would
+    /// never see the session ID.
+    SlowJsonBody,
+    /// `initialize`: `200 application/json` with a session ID. The body never
+    /// finishes, so the session ID never leaves the client's body read.
+    StalledJsonBody,
+    /// `initialize` succeeds, and `notifications/initialized` gets no answer.
+    InitializedNotification,
+}
+
+/// How the caller stops waiting for startup.
+#[derive(Clone, Copy, Debug)]
+enum Cancel {
+    /// `serve` runs under a timeout that drops it.
+    DropServe,
+    /// `serve` is given a cancellation token that is then cancelled.
+    Token,
+}
+
+fn hanging_startup_router(
+    hang: Hang,
+    deletes: Arc<Mutex<Vec<RecordedDelete>>>,
+    released: Arc<AtomicBool>,
+) -> axum::Router {
+    use axum::{
+        Router,
+        body::{Body, Bytes},
+        http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
+        response::IntoResponse,
+        routing::post,
+    };
+
+    let post_handler = move |request: Bytes| {
+        let released = released.clone();
+        async move {
+            let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+            // Only a response or request the server holds open carries one.
+            let guard = || ReleaseGuard(released.clone());
+            // Yields `chunks`, then waits forever, holding `guard` until the
+            // client drops the response.
+            let held_body = |chunks: Vec<Result<Bytes, io::Error>>, guard: ReleaseGuard| {
+                Body::from_stream(
+                    futures::stream::iter(chunks)
+                        .chain(futures::stream::pending())
+                        .map(move |chunk| {
+                            let _ = &guard;
+                            chunk
+                        }),
+                )
+            };
+            let headers = |content_type: &'static str| {
+                [
+                    (CONTENT_TYPE, content_type),
+                    (HeaderName::from_static("mcp-session-id"), RAW_SESSION),
+                ]
+            };
+            match (request["method"].as_str(), hang) {
+                // A legacy server rejects discovery, so `Auto` falls back.
+                (Some("server/discover"), _) => (
+                    StatusCode::OK,
+                    [(CONTENT_TYPE, "application/json")],
+                    json!({
+                        "jsonrpc": "2.0", "id": request["id"],
+                        "error": { "code": -32601, "message": "legacy server" },
+                    })
+                    .to_string(),
+                )
+                    .into_response(),
+                (Some("initialize"), Hang::SseReply) => (
+                    StatusCode::OK,
+                    headers("text/event-stream"),
+                    held_body(vec![], guard()),
+                )
+                    .into_response(),
+                (Some("initialize"), Hang::SlowJsonBody) => {
+                    let guard = guard();
+                    let slow = futures::stream::iter([
+                        Bytes::from_static(b"{\"jsonrpc\":"),
+                        Bytes::from_static(b"not json"),
+                    ])
+                    .then(|chunk| async move {
+                        if chunk.starts_with(b"not") {
+                            tokio::time::sleep(CANCEL_AFTER * 3).await;
+                        }
+                        Ok::<_, io::Error>(chunk)
+                    })
+                    .map(move |chunk| {
+                        let _ = &guard;
+                        chunk
+                    });
+                    (
+                        StatusCode::OK,
+                        headers("application/json"),
+                        Body::from_stream(slow),
+                    )
+                        .into_response()
+                }
+                (Some("initialize"), Hang::StalledJsonBody) => (
+                    StatusCode::OK,
+                    headers("application/json"),
+                    held_body(vec![Ok(Bytes::from_static(b"{\"jsonrpc\":"))], guard()),
+                )
+                    .into_response(),
+                (Some("initialize"), Hang::InitializedNotification) => (
+                    StatusCode::OK,
+                    headers("application/json"),
+                    json!({
+                        "jsonrpc": "2.0", "id": request["id"],
+                        "result": {
+                            "protocolVersion": request["params"]["protocolVersion"],
+                            "capabilities": {},
+                            "serverInfo": { "name": "hanging", "version": "1.0.0" },
+                        },
+                    })
+                    .to_string(),
+                )
+                    .into_response(),
+                (Some("notifications/initialized"), Hang::InitializedNotification) => {
+                    // Hold the request open until the client gives up on it.
+                    let _guard = guard();
+                    futures::future::pending::<()>().await;
+                    unreachable!()
+                }
+                other => panic!("unexpected POST: {other:?}"),
+            }
+        }
+    };
+    let delete_handler = move |headers: HeaderMap| {
+        let deletes = deletes.clone();
+        async move {
+            deletes.lock().unwrap().push(RecordedDelete {
+                session_id: headers["mcp-session-id"].to_str().unwrap().to_owned(),
+                marker: headers
+                    .get(MARKER_HEADER)
+                    .map(|value| value.to_str().unwrap().to_owned()),
+            });
+            StatusCode::OK
+        }
+    };
+
+    Router::new().route(
+        "/mcp",
+        post(post_handler)
+            .delete(delete_handler)
+            .get(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+    )
+}
+
+/// Starts a client and stops waiting for it partway through startup.
+async fn cancel_startup<C: StreamableHttpClient>(client: C, uri: &str, auto: bool, how: Cancel) {
+    let transport = marked_transport(client, uri);
+    match how {
+        Cancel::DropServe => {
+            let result = tokio::time::timeout(
+                CANCEL_AFTER,
+                ClientConfig::default().serve_with_lifecycle(transport, lifecycle(auto)),
+            )
+            .await;
+            assert!(
+                result.is_err(),
+                "startup must still be waiting, got {result:?}"
+            );
+        }
+        Cancel::Token => {
+            let ct = tokio_util::sync::CancellationToken::new();
+            let serve = rmcp::service::serve_client_with_lifecycle_and_ct(
+                ClientConfig::default(),
+                transport,
+                lifecycle(auto),
+                ct.clone(),
+            );
+            let cancel = async {
+                tokio::time::sleep(CANCEL_AFTER).await;
+                ct.cancel();
+            };
+            let (result, ()) = tokio::join!(tokio::time::timeout(TIMEOUT, serve), cancel);
+            assert!(
+                matches!(result, Ok(Err(_))),
+                "a cancelled startup must fail, not succeed or hang"
+            );
+        }
+    }
+}
+
+/// Waits up to `within` for `condition`.
+async fn eventually(within: Duration, condition: impl Fn() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + within;
+    while tokio::time::Instant::now() < deadline {
+        if condition() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    condition()
+}
+
+/// A startup cancelled while the server holds it open still deletes the
+/// session the server issued, and the worker exits instead of waiting forever.
+/// There is no caller left to report to, so the DELETE is only required to
+/// happen within the cleanup budget.
+#[rstest]
+#[tokio::test]
+async fn cancelled_startup_deletes_the_raw_session(
+    #[values(false, true)] auto: bool,
+    #[values(Cancel::DropServe, Cancel::Token)] how: Cancel,
+    #[values(Hang::SseReply, Hang::SlowJsonBody, Hang::InitializedNotification)] hang: Hang,
+) {
+    let deletes = Arc::<Mutex<Vec<RecordedDelete>>>::default();
+    let released = Arc::new(AtomicBool::new(false));
+    let (uri, server) = serve_tcp(hanging_startup_router(
+        hang,
+        deletes.clone(),
+        released.clone(),
+    ))
+    .await;
+
+    cancel_startup(reqwest::Client::new(), &uri, auto, how).await;
+    assert!(
+        eventually(TIMEOUT, || !deletes.lock().unwrap().is_empty()).await,
+        "the cancelled startup must delete the session"
+    );
+    assert_single_delete(&deletes).await;
+    assert!(
+        eventually(TIMEOUT, || released.load(Ordering::SeqCst)).await,
+        "the worker must let go of the response it was waiting on"
+    );
+    server.abort();
+}
+
+/// The session ID of a JSON reply is read with its body, so a body that never
+/// finishes keeps it out of reach. The worker gives up within its cleanup
+/// budget rather than waiting forever, and has no session to delete.
+#[rstest]
+#[tokio::test]
+async fn cancelled_startup_gives_up_on_a_stalled_body(#[values(false, true)] auto: bool) {
+    let deletes = Arc::<Mutex<Vec<RecordedDelete>>>::default();
+    let released = Arc::new(AtomicBool::new(false));
+    let (uri, server) = serve_tcp(hanging_startup_router(
+        Hang::StalledJsonBody,
+        deletes.clone(),
+        released.clone(),
+    ))
+    .await;
+
+    cancel_startup(reqwest::Client::new(), &uri, auto, Cancel::DropServe).await;
+    assert!(
+        eventually(CLEANUP_BUDGET, || released.load(Ordering::SeqCst)).await,
+        "the worker must give up on the body within its cleanup budget"
+    );
+    assert!(deletes.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[cfg(all(unix, feature = "transport-streamable-http-client-unix-socket"))]
+#[rstest]
+#[tokio::test]
+async fn unix_socket_cancelled_startup_deletes_the_raw_session(
+    #[values(false, true)] auto: bool,
+    #[values(Hang::SseReply, Hang::SlowJsonBody, Hang::InitializedNotification)] hang: Hang,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("mcp.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let deletes = Arc::<Mutex<Vec<RecordedDelete>>>::default();
+    let released = Arc::new(AtomicBool::new(false));
+    let server = serve_unix(
+        listener,
+        hanging_startup_router(hang, deletes.clone(), released.clone()),
+    );
+
+    let uri = "http://localhost/mcp";
+    let client = rmcp::transport::UnixSocketHttpClient::new(socket.to_str().unwrap(), uri);
+    cancel_startup(client, uri, auto, Cancel::DropServe).await;
+    assert!(
+        eventually(TIMEOUT, || !deletes.lock().unwrap().is_empty()).await,
+        "the cancelled startup must delete the session"
+    );
+    assert_single_delete(&deletes).await;
+    assert!(
+        eventually(TIMEOUT, || released.load(Ordering::SeqCst)).await,
+        "the worker must let go of the response it was waiting on"
+    );
     server.abort();
 }
