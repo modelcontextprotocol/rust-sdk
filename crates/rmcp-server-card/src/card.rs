@@ -32,7 +32,7 @@ pub fn server_card_url(streamable_http_url: &str) -> String {
 ///
 /// A card describes identity and remote connectivity only. It never lists
 /// tools, resources or prompts, and its runtime-related fields are advisory:
-/// the live connection is authoritative (see [`crate::reconcile`]).
+/// the live connection is authoritative (see [`ServerCard::reconcile`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -239,8 +239,9 @@ pub struct Remote {
     pub supported_protocol_versions: Vec<String>,
     /// Per-extension information a client may need before connecting, keyed
     /// by extension identifier. An entry does not mean the server supports
-    /// the extension; see [`crate::FetchedServerCard::trusted_extensions_info`]
-    /// before relying on it for a security decision.
+    /// the extension. Use it for a security decision only through
+    /// `FetchedServerCard::trusted_extensions_info` (`client` feature), which
+    /// applies the spec's same-origin rule.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extensions_info: BTreeMap<String, Map<String, Value>>,
 }
