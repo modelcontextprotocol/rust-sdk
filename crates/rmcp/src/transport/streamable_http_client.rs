@@ -254,6 +254,11 @@ pub enum StreamableHttpError<E: std::error::Error + Send + Sync + 'static> {
     InsufficientScope(#[source] InsufficientScopeError),
     #[error("Header name '{0}' is reserved and conflicts with default headers")]
     ReservedHeaderConflict(String),
+    /// The request's language preference cannot be mirrored exactly in an HTTP field.
+    #[error(
+        "request acceptLanguage must be a string representable as an ASCII HTTP field value without surrounding whitespace"
+    )]
+    InvalidAcceptLanguage,
     #[error("Session expired (HTTP 404)")]
     SessionExpired,
     /// Session recovery timed out. The server may have processed an interrupted POST.
@@ -498,6 +503,10 @@ impl Default for StreamableHttpResponseLimits {
 /// failures retain HTTP status metadata), while non-JSON error bodies retain at
 /// most the diagnostic prefix so legacy discovery fallback still succeeds.
 /// These are size limits, not timeouts for servers that stop sending data.
+///
+/// On request POSTs, mirror `params._meta["io.modelcontextprotocol/acceptLanguage"]`
+/// into a single `Accept-Language` field (SEP-2792). Its exact value takes precedence
+/// over a configured header for that request.
 ///
 /// Custom implementations that parse SSE responses must override
 /// [`Self::post_message_with_max_sse_event_size`] and

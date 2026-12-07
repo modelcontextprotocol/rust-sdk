@@ -1,9 +1,35 @@
-//! Bounded collection of non-streaming HTTP responses.
+//! Request encoding and bounded response handling for the built-in HTTP clients.
+
+use std::collections::HashMap;
 
 use bytes::Bytes;
 use futures::{Stream, TryStreamExt};
+use http::{HeaderName, HeaderValue, header::ACCEPT_LANGUAGE};
 
-use crate::transport::streamable_http_client::StreamableHttpError;
+use crate::{model::ClientJsonRpcMessage, transport::streamable_http_client::StreamableHttpError};
+
+/// Derive the SEP-2792 mirror from the same merged metadata that goes on the wire.
+pub(super) fn encode_post_body<E>(
+    message: &ClientJsonRpcMessage,
+    headers: &mut HashMap<HeaderName, HeaderValue>,
+) -> Result<Vec<u8>, StreamableHttpError<E>>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    if !matches!(message, ClientJsonRpcMessage::Request(_)) {
+        return Ok(serde_json::to_vec(message)?);
+    }
+    let body = serde_json::to_value(message)?;
+    if let Some(language) = body["params"]["_meta"].get("io.modelcontextprotocol/acceptLanguage") {
+        let value = language
+            .as_str()
+            .filter(|s| s.is_ascii() && !s.starts_with([' ', '\t']) && !s.ends_with([' ', '\t']))
+            .and_then(|s| HeaderValue::from_str(s).ok())
+            .ok_or(StreamableHttpError::InvalidAcceptLanguage)?;
+        headers.insert(ACCEPT_LANGUAGE, value);
+    }
+    Ok(serde_json::to_vec(&body)?)
+}
 
 /// Compare the media-type essence of a `Content-Type` value against `expected`.
 ///
