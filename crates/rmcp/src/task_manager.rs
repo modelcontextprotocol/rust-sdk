@@ -92,6 +92,11 @@ impl TaskContext {
             entry.pending_inputs.insert(key.clone(), (request, tx));
             entry.touch();
         }
+        let _withdraw_on_drop = PendingInputGuard {
+            inner: self.inner.clone(),
+            task_id: self.task_id.clone(),
+            key,
+        };
         // The sender is dropped when `tasks/cancel` clears pending inputs.
         rx.await.map_err(|_| TaskExit::Cancelled)
     }
@@ -142,6 +147,25 @@ impl TaskContext {
             if rx.changed().await.is_err() {
                 return;
             }
+        }
+    }
+}
+
+struct PendingInputGuard {
+    inner: Arc<Mutex<TaskManagerInner>>,
+    task_id: String,
+    key: String,
+}
+
+impl Drop for PendingInputGuard {
+    fn drop(&mut self) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        if let Some(entry) = inner.tasks.get_mut(&self.task_id)
+            && entry.pending_inputs.remove(&self.key).is_some()
+        {
+            entry.touch();
         }
     }
 }
@@ -750,6 +774,61 @@ mod tests {
             manager.get_task(&task.task_id).unwrap().status(),
             TaskStatus::Cancelled
         );
+    }
+
+    #[tokio::test]
+    async fn abandoned_input_request_is_withdrawn() {
+        let manager = TaskManager::new();
+        let (gave_up_tx, gave_up_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let task = manager.spawn(TaskOptions::default(), |ctx| {
+            Box::pin(async move {
+                let request: InputRequest = serde_json::from_value(serde_json::json!({
+                    "method": "elicitation/create",
+                    "params": {
+                        "message": "Still there?",
+                        "requestedSchema": {"type": "object", "properties": {}}
+                    }
+                }))
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                let asked = ctx.request_input("ask-0", request);
+                let timed_out =
+                    tokio::time::timeout(std::time::Duration::from_millis(20), asked).await;
+                assert!(timed_out.is_err());
+                let _ = gave_up_tx.send(());
+                let _ = release_rx.await;
+                Ok(ok_result("done without an answer"))
+            })
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), gave_up_rx)
+            .await
+            .expect("operation should give up on the input request")
+            .expect("operation should signal that it gave up");
+
+        let detailed = manager.get_task(&task.task_id).unwrap();
+        assert_eq!(detailed.status(), TaskStatus::Working);
+        assert!(matches!(detailed.payload, TaskPayload::Working));
+
+        manager
+            .update_task(
+                &task.task_id,
+                [("ask-0".to_string(), serde_json::json!({"action": "accept"}))],
+            )
+            .unwrap();
+        assert_eq!(
+            manager.get_task(&task.task_id).unwrap().status(),
+            TaskStatus::Working
+        );
+
+        let _ = release_tx.send(());
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            if manager.get_task(&task.task_id).unwrap().status() == TaskStatus::Completed {
+                return;
+            }
+        }
+        panic!("task did not complete after giving up on its input request");
     }
 
     #[tokio::test]
