@@ -235,6 +235,14 @@ enum BrokenStartup {
     NoContentType,
     /// `200` with a session ID and a JSON body, labelled `text/plain`.
     TextContentType,
+    /// `202 Accepted` with a session ID and no body.
+    Accepted,
+    /// `204 No Content` with a session ID.
+    NoContent,
+    /// `500 text/plain` with a session ID.
+    ServerError,
+    /// `429 Too Many Requests` with a session ID and `Retry-After`.
+    TooManyRequests,
 }
 
 /// A legacy server that creates a session on `initialize` and then breaks the
@@ -345,6 +353,33 @@ fn broken_startup_router(
                     initialize_result(&request["id"]).to_string(),
                 )
                     .into_response(),
+                BrokenStartup::Accepted => (
+                    StatusCode::ACCEPTED,
+                    [(HeaderName::from_static("mcp-session-id"), RAW_SESSION)],
+                )
+                    .into_response(),
+                BrokenStartup::NoContent => (
+                    StatusCode::NO_CONTENT,
+                    [(HeaderName::from_static("mcp-session-id"), RAW_SESSION)],
+                )
+                    .into_response(),
+                BrokenStartup::ServerError => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    [
+                        (CONTENT_TYPE, "text/plain"),
+                        (HeaderName::from_static("mcp-session-id"), RAW_SESSION),
+                    ],
+                    "session store unavailable",
+                )
+                    .into_response(),
+                BrokenStartup::TooManyRequests => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [
+                        (HeaderName::from_static("retry-after"), "1"),
+                        (HeaderName::from_static("mcp-session-id"), RAW_SESSION),
+                    ],
+                )
+                    .into_response(),
             },
             Some("notifications/initialized") => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             other => panic!("unexpected POST after a failed initialize: {other:?}"),
@@ -393,6 +428,10 @@ async fn serve_tcp(router: axum::Router) -> (String, tokio::task::JoinHandle<()>
 #[case::legacy_wrong_id(false, BrokenStartup::WrongId)]
 #[case::legacy_no_content_type(false, BrokenStartup::NoContentType)]
 #[case::legacy_text_content_type(false, BrokenStartup::TextContentType)]
+#[case::legacy_accepted(false, BrokenStartup::Accepted)]
+#[case::legacy_no_content(false, BrokenStartup::NoContent)]
+#[case::legacy_server_error(false, BrokenStartup::ServerError)]
+#[case::legacy_too_many_requests(false, BrokenStartup::TooManyRequests)]
 #[case::discover_fallback_malformed(true, BrokenStartup::MalformedJson)]
 #[case::discover_fallback_empty(true, BrokenStartup::EmptyJson)]
 #[case::discover_fallback_oversized(true, BrokenStartup::OversizedJson)]
@@ -403,6 +442,10 @@ async fn serve_tcp(router: axum::Router) -> (String, tokio::task::JoinHandle<()>
 #[case::discover_fallback_wrong_id(true, BrokenStartup::WrongId)]
 #[case::discover_fallback_no_content_type(true, BrokenStartup::NoContentType)]
 #[case::discover_fallback_text_content_type(true, BrokenStartup::TextContentType)]
+#[case::discover_fallback_accepted(true, BrokenStartup::Accepted)]
+#[case::discover_fallback_no_content(true, BrokenStartup::NoContent)]
+#[case::discover_fallback_server_error(true, BrokenStartup::ServerError)]
+#[case::discover_fallback_too_many_requests(true, BrokenStartup::TooManyRequests)]
 #[tokio::test]
 async fn reqwest_failed_startup_deletes_the_raw_session(
     #[case] auto: bool,
@@ -460,7 +503,11 @@ async fn unix_socket_failed_startup_deletes_the_raw_session(
         BrokenStartup::NotInitializeResult,
         BrokenStartup::WrongId,
         BrokenStartup::NoContentType,
-        BrokenStartup::TextContentType
+        BrokenStartup::TextContentType,
+        BrokenStartup::Accepted,
+        BrokenStartup::NoContent,
+        BrokenStartup::ServerError,
+        BrokenStartup::TooManyRequests
     )]
     startup: BrokenStartup,
 ) {
@@ -497,6 +544,16 @@ enum BrokenReinit {
     /// `200 text/event-stream`, session ID, and no event before the recovery
     /// timeout drops the re-initialization.
     NoReply,
+    /// `200 application/json`, session ID, empty body.
+    EmptyJson,
+    /// `200 application/json`, session ID, body stream that breaks midway.
+    BrokenBody,
+    /// `200` with a session ID and a JSON body, but no `Content-Type`.
+    NoContentType,
+    /// `202 Accepted` with a session ID and no body.
+    Accepted,
+    /// `500 text/plain` with a session ID.
+    ServerError,
 }
 
 /// A server that accepts one session, expires it on the next request, and
@@ -596,6 +653,47 @@ async fn expiring_session_server(
                             >()),
                         )
                             .into_response(),
+                        BrokenReinit::EmptyJson => json_reply(RAW_SESSION, String::new()),
+                        BrokenReinit::BrokenBody => (
+                            StatusCode::OK,
+                            [
+                                (CONTENT_TYPE, "application/json"),
+                                (HeaderName::from_static("mcp-session-id"), RAW_SESSION),
+                            ],
+                            axum::body::Body::from_stream(
+                                futures::stream::iter([
+                                    Ok(Bytes::from_static(b"{\"jsonrpc\":")),
+                                    Err(io::Error::other("connection lost")),
+                                ])
+                                .then(|chunk| async move {
+                                    if chunk.is_err() {
+                                        tokio::time::sleep(Duration::from_millis(50)).await;
+                                    }
+                                    chunk
+                                }),
+                            ),
+                        )
+                            .into_response(),
+                        BrokenReinit::NoContentType => (
+                            StatusCode::OK,
+                            [(HeaderName::from_static("mcp-session-id"), RAW_SESSION)],
+                            axum::body::Body::from(result),
+                        )
+                            .into_response(),
+                        BrokenReinit::Accepted => (
+                            StatusCode::ACCEPTED,
+                            [(HeaderName::from_static("mcp-session-id"), RAW_SESSION)],
+                        )
+                            .into_response(),
+                        BrokenReinit::ServerError => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            [
+                                (CONTENT_TYPE, "text/plain"),
+                                (HeaderName::from_static("mcp-session-id"), RAW_SESSION),
+                            ],
+                            "session store unavailable",
+                        )
+                            .into_response(),
                     }
                 }
                 ("notifications/initialized", Some(RAW_SESSION)) => {
@@ -646,6 +744,11 @@ async fn expiring_session_server(
 #[case::initialized_rejected(BrokenReinit::InitializedRejected)]
 #[case::text_content_type(BrokenReinit::TextContentType)]
 #[case::no_reply_before_timeout(BrokenReinit::NoReply)]
+#[case::empty_json(BrokenReinit::EmptyJson)]
+#[case::broken_body(BrokenReinit::BrokenBody)]
+#[case::no_content_type(BrokenReinit::NoContentType)]
+#[case::accepted(BrokenReinit::Accepted)]
+#[case::server_error(BrokenReinit::ServerError)]
 #[tokio::test]
 async fn failed_reinitialization_deletes_the_replacement_session(#[case] reinit: BrokenReinit) {
     let deletes = Arc::<Mutex<Vec<RecordedDelete>>>::default();
@@ -684,5 +787,118 @@ async fn failed_reinitialization_deletes_the_replacement_session(#[case] reinit:
     assert_single_delete(&replacement_deletes).await;
 
     drop(client);
+    server.abort();
+}
+
+/// A server for the adapter contract tests. `/accepted` answers `202` with a
+/// session ID. `/challenge` answers `401` with a `WWW-Authenticate` challenge
+/// and a session ID.
+fn contract_router() -> axum::Router {
+    use axum::{Router, http::StatusCode, response::IntoResponse, routing::post};
+
+    let session = || (HeaderName::from_static("mcp-session-id"), RAW_SESSION);
+    Router::new()
+        .route(
+            "/accepted",
+            post(move || async move { (StatusCode::ACCEPTED, [session()]).into_response() }),
+        )
+        .route(
+            "/challenge",
+            post(move || async move {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    [
+                        (
+                            HeaderName::from_static("www-authenticate"),
+                            r#"Bearer resource_metadata="http://127.0.0.1/meta""#,
+                        ),
+                        session(),
+                    ],
+                )
+                    .into_response()
+            }),
+        )
+}
+
+fn client_request(method: &str) -> ClientJsonRpcMessage {
+    let params = match method {
+        "initialize" => json!({
+            "protocolVersion": ProtocolVersion::V_2025_11_25,
+            "capabilities": {},
+            "clientInfo": { "name": "contract", "version": "1.0.0" },
+        }),
+        _ => json!({}),
+    };
+    serde_json::from_value(json!({
+        "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+    }))
+    .unwrap()
+}
+
+/// What a built-in client must return so the worker can clean up: an
+/// `initialize` reply it cannot use keeps the session ID, an auth challenge
+/// stays unwrapped for `AuthClient`, and other requests are unaffected.
+async fn assert_adapter_contract<C: StreamableHttpClient>(client: C, base: &str) {
+    let post = |path: &str, method: &str| {
+        client.post_message_with_response_limits(
+            format!("{base}{path}").into(),
+            client_request(method),
+            None,
+            None,
+            HashMap::new(),
+            Default::default(),
+        )
+    };
+
+    match post("/accepted", "initialize").await {
+        Err(StreamableHttpError::UnusableInitializeResponse { session_id, error }) => {
+            assert_eq!(session_id, RAW_SESSION);
+            assert!(
+                matches!(*error, StreamableHttpError::UnexpectedServerResponse(_)),
+                "unexpected inner error: {error:?}"
+            );
+        }
+        other => panic!("a 202 initialize must keep its session ID, got {other:?}"),
+    }
+    assert!(
+        matches!(
+            post("/challenge", "initialize").await,
+            Err(StreamableHttpError::AuthRequired(_))
+        ),
+        "an auth challenge must reach AuthClient unwrapped"
+    );
+    assert!(
+        matches!(
+            post("/accepted", "tools/list").await,
+            Ok(StreamableHttpPostResponse::Accepted)
+        ),
+        "only initialize replies are wrapped"
+    );
+}
+
+#[tokio::test]
+async fn reqwest_initialize_reply_contract() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, contract_router()).await.unwrap();
+    });
+    assert_adapter_contract(reqwest::Client::new(), &base).await;
+    server.abort();
+}
+
+#[cfg(all(unix, feature = "transport-streamable-http-client-unix-socket"))]
+#[tokio::test]
+async fn unix_socket_initialize_reply_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("mcp.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let server = serve_unix(listener, contract_router());
+    let base = "http://localhost";
+    let client = rmcp::transport::UnixSocketHttpClient::new(
+        socket.to_str().unwrap(),
+        "http://localhost/mcp",
+    );
+    assert_adapter_contract(client, base).await;
     server.abort();
 }

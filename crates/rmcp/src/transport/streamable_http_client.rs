@@ -229,9 +229,12 @@ pub enum StreamableHttpError<E: std::error::Error + Send + Sync + 'static> {
     #[error("unexpected server response: {0}")]
     UnexpectedServerResponse(Cow<'static, str>),
     /// The server answered `initialize` with a session ID, but the client could
-    /// not use the reply: its body failed to read, was too large, or did not
-    /// parse, or its content type was neither JSON nor SSE. The server may
-    /// already hold that session.
+    /// not use the reply: it was a 202 or 204, an error status, a body that
+    /// failed to read, was too large, or did not parse, or a content type that
+    /// was neither JSON nor SSE. The server may already hold that session.
+    /// A 401 or 403 with a `WWW-Authenticate` challenge is not wrapped, so an
+    /// auth layer still sees [`AuthRequired`](Self::AuthRequired) and
+    /// [`InsufficientScope`](Self::InsufficientScope) directly.
     ///
     /// A [`StreamableHttpClient`] returns this so the transport can delete the
     /// session. The transport then reports `error` itself, so callers of the

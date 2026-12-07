@@ -14,9 +14,9 @@ use crate::{
     transport::{
         common::{
             client_side_http::{
-                extract_scope_from_header, legacy_discover_response, media_type_is,
-                read_bounded_body, read_truncated_body, unparsable_json_reply_error,
-                unusable_reply_error, validate_custom_header,
+                extract_scope_from_header, initialize_session_id, json_rpc_parse_error_message,
+                keep_initialize_session, legacy_discover_response, media_type_is,
+                read_bounded_body, read_truncated_body, validate_custom_header,
             },
             client_side_sse::{DEFAULT_MAX_SSE_EVENT_SIZE, bounded_sse_stream},
             http_header::{
@@ -292,144 +292,14 @@ impl StreamableHttpClient for UnixSocketHttpClient {
             ));
         }
 
-        if matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT) {
-            return Ok(StreamableHttpPostResponse::Accepted);
-        }
-
-        if status == StatusCode::NOT_FOUND && session_was_attached {
-            return Err(StreamableHttpError::SessionExpired);
-        }
-
-        let content_length = response
-            .headers()
-            .get(http::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok());
-        let content_type = response.headers().get(http::header::CONTENT_TYPE).cloned();
-        let session_id = response
-            .headers()
-            .get(HEADER_SESSION_ID)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-
-        if !status.is_success() {
-            let is_json = content_type
-                .as_ref()
-                .is_some_and(|ct| media_type_is(ct.as_bytes(), JSON_MIME_TYPE));
-            // Match reqwest: preserve 401/403 status without buffering a full
-            // JSON body, and re-correlate discover rejections before returning
-            // a complete JSON-RPC error.
-            let is_auth_failure =
-                matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN);
-            let stream = response
-                .into_body()
-                .into_data_stream()
-                .map_err(UnixSocketError::Hyper);
-            let body = if is_json && !is_auth_failure {
-                read_bounded_body(stream, content_length, limits.max_json_response_size).await
-            } else {
-                read_truncated_body(stream, limits.max_error_response_size).await
-            };
-            let body = match body {
-                Ok(body) => body,
-                Err(StreamableHttpError::Client(_)) => {
-                    truncated_read_failure(limits.max_error_response_size)
-                }
-                Err(error) => return Err(error),
-            };
-            if !is_auth_failure && is_json {
-                let full_body = String::from_utf8_lossy(&body);
-                match serde_json::from_str::<ServerJsonRpcMessage>(&full_body) {
-                    Ok(error_message @ JsonRpcMessage::Error(_)) => {
-                        if let Some(response) = legacy_discover_response(
-                            &message,
-                            session_was_attached,
-                            status,
-                            &full_body,
-                        ) {
-                            return Ok(response);
-                        }
-                        return Ok(StreamableHttpPostResponse::Json(error_message, session_id));
-                    }
-                    _ => tracing::warn!(
-                        "HTTP {status}: could not parse JSON body as a JSON-RPC error"
-                    ),
-                }
-            }
-            let body =
-                String::from_utf8_lossy(&body[..body.len().min(limits.max_error_response_size)]);
-            if let Some(response) =
-                legacy_discover_response(&message, session_was_attached, status, &body)
-            {
-                return Ok(response);
-            }
-            return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
-                format!("HTTP {status}: {body}"),
-            )));
-        }
-
-        // A POST carrying only notifications/responses/errors leaves no request
-        // outstanding, so nothing in the response is load-bearing for us.
-        let awaits_no_response = matches!(
-            message,
-            ClientJsonRpcMessage::Notification(_)
-                | ClientJsonRpcMessage::Response(_)
-                | ClientJsonRpcMessage::Error(_)
-        );
-        // Spec requires 202 Accepted for these, but some servers return an empty 200.
-        // Treat empty success responses as equivalent to Accepted.
-        if status.is_success() && content_length == Some(0) && awaits_no_response {
-            return Ok(StreamableHttpPostResponse::Accepted);
-        }
-
-        match content_type {
-            Some(ref ct) if media_type_is(ct.as_bytes(), EVENT_STREAM_MIME_TYPE) => {
-                let sse_stream = bounded_sse_stream(
-                    response.into_body().into_data_stream(),
-                    limits.max_sse_event_size,
-                );
-                Ok(StreamableHttpPostResponse::Sse(sse_stream, session_id))
-            }
-            Some(ref ct) if media_type_is(ct.as_bytes(), JSON_MIME_TYPE) => {
-                let body = read_bounded_body(
-                    response
-                        .into_body()
-                        .into_data_stream()
-                        .map_err(UnixSocketError::Hyper),
-                    content_length,
-                    limits.max_json_response_size,
-                )
-                .await
-                .map_err(|error| unusable_reply_error(&message, session_id.clone(), error))?;
-                match serde_json::from_slice::<ServerJsonRpcMessage>(&body) {
-                    Ok(parsed) => Ok(StreamableHttpPostResponse::Json(parsed, session_id)),
-                    Err(e) if awaits_no_response => {
-                        tracing::warn!(
-                            "could not parse JSON response as ServerJsonRpcMessage, treating as accepted: {e}"
-                        );
-                        Ok(StreamableHttpPostResponse::Accepted)
-                    }
-                    Err(e) => Err(unparsable_json_reply_error(&message, session_id, &e, &body)),
-                }
-            }
-            // Neither JSON nor SSE. A POST that awaits no response needs nothing
-            // from the body, so accept any 2xx rather than failing the send on an
-            // unexpected or absent Content-Type.
-            _ if awaits_no_response => {
-                tracing::warn!(
-                    "ignoring unexpected content type {:?} on a POST that awaits no response",
-                    content_type
-                );
-                Ok(StreamableHttpPostResponse::Accepted)
-            }
-            _ => Err(unusable_reply_error(
-                &message,
-                session_id,
-                StreamableHttpError::UnexpectedContentType(
-                    content_type.map(|ct| String::from_utf8_lossy(ct.as_bytes()).into_owned()),
-                ),
-            )),
-        }
+        // The server may have created a session for an `initialize` before
+        // anything below fails, so read its ID before the body.
+        let issued_session =
+            initialize_session_id(&message, response.headers().get(HEADER_SESSION_ID));
+        keep_initialize_session(
+            issued_session,
+            read_post_response(response, &message, session_was_attached, limits).await,
+        )
     }
 
     async fn delete_session(
@@ -601,6 +471,144 @@ impl StreamableHttpClient for UnixSocketHttpClient {
             response.into_body().into_data_stream(),
             max_sse_event_size,
         ))
+    }
+}
+
+/// Classifies a POST response once auth challenges are ruled out.
+async fn read_post_response(
+    response: http::Response<Incoming>,
+    message: &ClientJsonRpcMessage,
+    session_was_attached: bool,
+    limits: StreamableHttpResponseLimits,
+) -> Result<StreamableHttpPostResponse, StreamableHttpError<UnixSocketError>> {
+    let status = response.status();
+    if matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT) {
+        return Ok(StreamableHttpPostResponse::Accepted);
+    }
+
+    if status == StatusCode::NOT_FOUND && session_was_attached {
+        return Err(StreamableHttpError::SessionExpired);
+    }
+
+    let content_length = response
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    let content_type = response.headers().get(http::header::CONTENT_TYPE).cloned();
+    let session_id = response
+        .headers()
+        .get(HEADER_SESSION_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    if !status.is_success() {
+        let is_json = content_type
+            .as_ref()
+            .is_some_and(|ct| media_type_is(ct.as_bytes(), JSON_MIME_TYPE));
+        // Match reqwest: preserve 401/403 status without buffering a full
+        // JSON body, and re-correlate discover rejections before returning
+        // a complete JSON-RPC error.
+        let is_auth_failure = matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN);
+        let stream = response
+            .into_body()
+            .into_data_stream()
+            .map_err(UnixSocketError::Hyper);
+        let body = if is_json && !is_auth_failure {
+            read_bounded_body(stream, content_length, limits.max_json_response_size).await
+        } else {
+            read_truncated_body(stream, limits.max_error_response_size).await
+        };
+        let body = match body {
+            Ok(body) => body,
+            Err(StreamableHttpError::Client(_)) => {
+                truncated_read_failure(limits.max_error_response_size)
+            }
+            Err(error) => return Err(error),
+        };
+        if !is_auth_failure && is_json {
+            let full_body = String::from_utf8_lossy(&body);
+            match serde_json::from_str::<ServerJsonRpcMessage>(&full_body) {
+                Ok(error_message @ JsonRpcMessage::Error(_)) => {
+                    if let Some(response) =
+                        legacy_discover_response(message, session_was_attached, status, &full_body)
+                    {
+                        return Ok(response);
+                    }
+                    return Ok(StreamableHttpPostResponse::Json(error_message, session_id));
+                }
+                _ => tracing::warn!("HTTP {status}: could not parse JSON body as a JSON-RPC error"),
+            }
+        }
+        let body = String::from_utf8_lossy(&body[..body.len().min(limits.max_error_response_size)]);
+        if let Some(response) =
+            legacy_discover_response(message, session_was_attached, status, &body)
+        {
+            return Ok(response);
+        }
+        return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
+            format!("HTTP {status}: {body}"),
+        )));
+    }
+
+    // A POST carrying only notifications/responses/errors leaves no request
+    // outstanding, so nothing in the response is load-bearing for us.
+    let awaits_no_response = matches!(
+        message,
+        ClientJsonRpcMessage::Notification(_)
+            | ClientJsonRpcMessage::Response(_)
+            | ClientJsonRpcMessage::Error(_)
+    );
+    // Spec requires 202 Accepted for these, but some servers return an empty 200.
+    // Treat empty success responses as equivalent to Accepted.
+    if status.is_success() && content_length == Some(0) && awaits_no_response {
+        return Ok(StreamableHttpPostResponse::Accepted);
+    }
+
+    match content_type {
+        Some(ref ct) if media_type_is(ct.as_bytes(), EVENT_STREAM_MIME_TYPE) => {
+            let sse_stream = bounded_sse_stream(
+                response.into_body().into_data_stream(),
+                limits.max_sse_event_size,
+            );
+            Ok(StreamableHttpPostResponse::Sse(sse_stream, session_id))
+        }
+        Some(ref ct) if media_type_is(ct.as_bytes(), JSON_MIME_TYPE) => {
+            let body = read_bounded_body(
+                response
+                    .into_body()
+                    .into_data_stream()
+                    .map_err(UnixSocketError::Hyper),
+                content_length,
+                limits.max_json_response_size,
+            )
+            .await?;
+            match serde_json::from_slice::<ServerJsonRpcMessage>(&body) {
+                Ok(parsed) => Ok(StreamableHttpPostResponse::Json(parsed, session_id)),
+                Err(e) if awaits_no_response => {
+                    tracing::warn!(
+                        "could not parse JSON response as ServerJsonRpcMessage, treating as accepted: {e}"
+                    );
+                    Ok(StreamableHttpPostResponse::Accepted)
+                }
+                Err(e) => Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
+                    json_rpc_parse_error_message(&e, &body),
+                ))),
+            }
+        }
+        // Neither JSON nor SSE. A POST that awaits no response needs nothing
+        // from the body, so accept any 2xx rather than failing the send on an
+        // unexpected or absent Content-Type.
+        _ if awaits_no_response => {
+            tracing::warn!(
+                "ignoring unexpected content type {:?} on a POST that awaits no response",
+                content_type
+            );
+            Ok(StreamableHttpPostResponse::Accepted)
+        }
+        _ => Err(StreamableHttpError::UnexpectedContentType(
+            content_type.map(|ct| String::from_utf8_lossy(ct.as_bytes()).into_owned()),
+        )),
     }
 }
 
