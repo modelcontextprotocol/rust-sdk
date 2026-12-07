@@ -1255,7 +1255,9 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
     /// `(session_id, protocol_headers)` pair.  The init result message is **not**
     /// forwarded to the handler because the handler already processed the original
     /// initialization. If the server answers the initialize with a JSON-RPC error,
-    /// returns an error without sending `notifications/initialized`.
+    /// or with any reply the startup handshake would reject (a wrong id, or a
+    /// result that is not an `InitializeResult`), returns an error without
+    /// sending `notifications/initialized`.
     ///
     /// The server may create the replacement session before recovery fails, or
     /// before the recovery timeout drops this future. Whenever a session has
@@ -1293,7 +1295,7 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         let response = match client
             .post_message_with_response_limits(
                 uri.clone(),
-                saved_init_request,
+                saved_init_request.clone(),
                 None,
                 auth_header.clone(),
                 custom_headers.clone(),
@@ -1315,6 +1317,13 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         let (init_msg, _) = response.expect_initialized::<C::Error>().await?;
         if let ServerJsonRpcMessage::Error(error) = init_msg {
             return Err(StreamableHttpError::ReinitializationFailed(error.error));
+        }
+        // Adopt only a reply the startup handshake would accept; `issued`
+        // still holds the session, so the caller deletes it.
+        if !is_accepted_initialize_reply(Some(&saved_init_request), &init_msg) {
+            return Err(StreamableHttpError::UnexpectedServerResponse(
+                "re-initialize reply is not an InitializeResult for the request".into(),
+            ));
         }
 
         let (negotiated_version, new_protocol_headers) =

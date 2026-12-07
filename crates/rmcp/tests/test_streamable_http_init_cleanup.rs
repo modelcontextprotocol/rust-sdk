@@ -55,6 +55,9 @@ enum InitializeBody {
     Malformed,
     /// The SSE stream ends without any event.
     Empty,
+    /// One SSE event `{"result":{}}`: a success with the request's id, but
+    /// not an `InitializeResult`.
+    NotInitializeResult,
 }
 
 #[derive(Debug)]
@@ -98,6 +101,13 @@ impl StreamableHttpClient for BrokenInitializeClient {
                         ..Default::default()
                     })],
                     InitializeBody::Empty => vec![],
+                    InitializeBody::NotInitializeResult => vec![Ok(Sse {
+                        data: Some(
+                            json!({ "jsonrpc": "2.0", "id": message["id"], "result": {} })
+                                .to_string(),
+                        ),
+                        ..Default::default()
+                    })],
                 };
                 Ok(StreamableHttpPostResponse::Sse(
                     futures::stream::iter(events).boxed(),
@@ -214,6 +224,8 @@ async fn assert_single_delete(deletes: &Mutex<Vec<RecordedDelete>>) {
 #[case::legacy_empty(false, InitializeBody::Empty)]
 #[case::discover_fallback_malformed(true, InitializeBody::Malformed)]
 #[case::discover_fallback_empty(true, InitializeBody::Empty)]
+#[case::legacy_not_initialize_result(false, InitializeBody::NotInitializeResult)]
+#[case::discover_fallback_not_initialize_result(true, InitializeBody::NotInitializeResult)]
 #[tokio::test]
 async fn failed_initialize_parse_deletes_the_raw_session(
     #[case] auto: bool,
@@ -569,6 +581,20 @@ enum BrokenReinit {
     Accepted,
     /// `500 text/plain` with a session ID.
     ServerError,
+    /// `{"result":{}}`: a success, but not an `InitializeResult`. The server
+    /// would serve the replacement session, so only the client's own check
+    /// can reject it.
+    NotInitializeResult,
+    /// A good `InitializeResult` answering a different request id. As with
+    /// `NotInitializeResult`, the server would serve the session.
+    WrongId,
+}
+
+impl BrokenReinit {
+    /// Whether the server goes on to serve the replacement session it issued.
+    fn serves_replacement(self) -> bool {
+        matches!(self, Self::NotInitializeResult | Self::WrongId)
+    }
 }
 
 /// A server that accepts one session, expires it on the next request, and
@@ -709,11 +735,38 @@ async fn expiring_session_server(
                             "session store unavailable",
                         )
                             .into_response(),
+                        BrokenReinit::NotInitializeResult => json_reply(
+                            RAW_SESSION,
+                            json!({ "jsonrpc": "2.0", "id": request["id"], "result": {} })
+                                .to_string(),
+                        ),
+                        BrokenReinit::WrongId => json_reply(
+                            RAW_SESSION,
+                            json!({
+                                "jsonrpc": "2.0", "id": "not-the-request",
+                                "result": {
+                                    "protocolVersion": request["params"]["protocolVersion"],
+                                    "capabilities": {},
+                                    "serverInfo": { "name": "expiring", "version": "1.0.0" },
+                                },
+                            })
+                            .to_string(),
+                        ),
                     }
+                }
+                ("notifications/initialized", Some(RAW_SESSION)) if reinit.serves_replacement() => {
+                    StatusCode::ACCEPTED.into_response()
                 }
                 ("notifications/initialized", Some(RAW_SESSION)) => {
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
+                // A client that adopted the replacement session would get its
+                // retried request answered here.
+                (_, Some(RAW_SESSION)) if reinit.serves_replacement() => json_reply(
+                    RAW_SESSION,
+                    json!({ "jsonrpc": "2.0", "id": request["id"], "result": { "tools": [] } })
+                        .to_string(),
+                ),
                 ("notifications/initialized", Some(FIRST_SESSION)) => {
                     StatusCode::ACCEPTED.into_response()
                 }
@@ -764,6 +817,8 @@ async fn expiring_session_server(
 #[case::no_content_type(BrokenReinit::NoContentType)]
 #[case::accepted(BrokenReinit::Accepted)]
 #[case::server_error(BrokenReinit::ServerError)]
+#[case::not_initialize_result(BrokenReinit::NotInitializeResult)]
+#[case::wrong_id(BrokenReinit::WrongId)]
 #[tokio::test]
 async fn failed_reinitialization_deletes_the_replacement_session(#[case] reinit: BrokenReinit) {
     let deletes = Arc::<Mutex<Vec<RecordedDelete>>>::default();
