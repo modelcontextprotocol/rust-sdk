@@ -151,11 +151,7 @@ fn param_header_annotations(input_schema: &JsonObject) -> Vec<(Vec<&str>, &str, 
         .collect()
 }
 
-/// Parses the decimal form of an integral number, accepting an all-zero
-/// fractional part (`42`, `42.0`, `-7.00`). Anything else yields `None`.
-///
-/// Used to compare `integer` parameter headers numerically, so `42.0` and `42`
-/// are equal while `42.5` or `4.2e1` are not. Parsing is exact (no `f64`).
+/// Parses a decimal integer, allowing an all-zero fraction (`42`, `42.0`, `-7.00`).
 #[cfg(feature = "server-side-http")]
 fn parse_integral(text: &str) -> Option<i64> {
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
@@ -405,6 +401,7 @@ pub(crate) fn validate_request_headers(
                     // Integer values compare numerically, so `42.0` matches `42`.
                     let matches = decoded == expected
                         || (is_integer
+                            && arg.is_some_and(Value::is_number)
                             && parse_integral(&decoded)
                                 .is_some_and(|n| parse_integral(&expected) == Some(n)));
                     if !matches {
@@ -512,6 +509,8 @@ mod tests {
         assert!(check_param("integer", "4.2e1", json!(42)).is_err());
         assert!(check_param("integer", "abc", json!(42)).is_err());
         assert!(check_param("integer", "9007199254740992", json!(9007199254740993_i64)).is_err());
+        assert!(check_param("integer", "42.0", json!("42")).is_err());
+        assert!(check_param("integer", "42", json!("42.0")).is_err());
     }
 
     #[test]
