@@ -517,6 +517,10 @@ impl LocalSessionWorker {
                     .is_some_and(|channel| !channel.tx.tx.is_closed())
         })
     }
+    /// Whether a client is still connected to a standalone stream.
+    fn has_standalone_listener(&self) -> bool {
+        !self.common.tx.is_closed() || self.shadow_txs.iter().any(|tx| !tx.is_closed())
+    }
     fn next_idle_deadline(&self) -> Option<Instant> {
         self.session_config
             .keep_alive
@@ -1172,7 +1176,7 @@ impl Worker for LocalSessionWorker {
                         None => std::future::pending().await,
                     }
                 } => {
-                    if !self.has_awaited_request() {
+                    if !self.has_standalone_listener() && !self.has_awaited_request() {
                         return Err(WorkerQuitReason::IdleTimeout(
                             self.session_config.keep_alive.unwrap_or(Duration::MAX),
                         ))
@@ -1286,10 +1290,10 @@ pub struct SessionConfig {
     /// the capacity of the channel for the session. Default is 16.
     pub channel_capacity: usize,
     /// The session will be closed after this duration of inactivity.
-    /// An unanswered request extends the session for as long as the client
-    /// stays connected to that request's stream. Once the client disconnects,
-    /// the session closes within this duration even if the request never
-    /// completes.
+    /// A standalone (`GET`) stream or an unanswered request extends the
+    /// session for as long as the client stays connected to its stream. Once
+    /// the client disconnects, the session closes within this duration even
+    /// if the request never completes.
     ///
     /// This serves as a safety net for cleaning up sessions whose HTTP
     /// connections have silently dropped (e.g., due to an HTTP/2
@@ -1758,6 +1762,39 @@ mod completed_channel_resume_tests {
     async fn keep_alive_should_close_session_when_client_abandons_request() {
         let (handle, mut transport) = spawn_initialized_session(keep_alive_config()).await;
         let receiver = start_ping_request(&handle, &mut transport, RequestId::Number(2)).await;
+
+        drop(receiver);
+        advance(KEEP_ALIVE).await;
+
+        assert!(handle.event_tx.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_should_not_close_session_when_client_holds_standalone_stream() {
+        let (handle, _transport) = spawn_initialized_session(keep_alive_config()).await;
+        let _receiver = handle.establish_common_channel().await.unwrap();
+
+        advance(KEEP_ALIVE * 3).await;
+
+        assert!(!handle.event_tx.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_should_not_close_session_when_client_holds_shadow_stream() {
+        let (handle, _transport) = spawn_initialized_session(keep_alive_config()).await;
+        let primary = handle.establish_common_channel().await.unwrap();
+        let _shadow = handle.establish_common_channel().await.unwrap();
+
+        drop(primary);
+        advance(KEEP_ALIVE * 3).await;
+
+        assert!(!handle.event_tx.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_should_close_session_when_client_drops_standalone_stream() {
+        let (handle, _transport) = spawn_initialized_session(keep_alive_config()).await;
+        let receiver = handle.establish_common_channel().await.unwrap();
 
         drop(receiver);
         advance(KEEP_ALIVE).await;
