@@ -175,7 +175,7 @@ transport-worker = ["dep:tokio-stream"]
 client-side-sse = ["dep:sse-stream", "dep:http", "dep:bytes", "base64"]
 
 # Streamable HTTP client
-transport-streamable-http-client = ["client-side-sse", "transport-worker"]
+transport-streamable-http-client = ["client", "client-side-sse", "transport-worker"]
 transport-streamable-http-client-reqwest = ["transport-streamable-http-client", "__reqwest"]
 transport-streamable-http-client-unix-socket = [
   "transport-streamable-http-client",
@@ -190,6 +190,7 @@ transport-streamable-http-client-unix-socket = [
 transport-async-rw = ["tokio/io-util", "tokio-util/codec"]
 transport-io = ["transport-async-rw", "tokio/io-std", "tokio/net"]
 transport-child-process = [
+  "client",
   "transport-async-rw",
   "tokio/process",
   "dep:process-wrap",
@@ -204,6 +205,7 @@ transport-streamable-http-server = [
   "transport-worker",
 ]
 transport-streamable-http-server-session = [
+  "server",
   "transport-async-rw",
   "transport-worker",
   "uuid",
