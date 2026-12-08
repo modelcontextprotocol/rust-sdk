@@ -36,12 +36,12 @@ impl<H: ClientHandler> Service<RoleClient> for H {
                         (declared.is_some_and(|c| c.supports_form()), "form")
                     }
                     ElicitRequestParams::UrlElicitationParams { .. } => {
-                        (declared.is_some_and(|c| c.supports_url()), "URL")
+                        (declared.is_some_and(|c| c.supports_url()), "url")
                     }
                 };
                 if !supported {
                     return Err(McpError::invalid_params(
-                        format!("client does not support {mode}-mode elicitation requests"),
+                        format!("client does not support elicitation mode \"{mode}\""),
                         None,
                     ));
                 }
@@ -143,6 +143,8 @@ macro_rules! client_handler_methods {
         ///
         /// Requests for a mode not declared in [`ClientCapabilities::elicitation`]
         /// (from `get_info()`) are rejected with `-32602` before this method is called.
+        /// For MRTR `inputRequests` this fails the whole round: the call returns the
+        /// `-32602` error, and the other input responses of that round are not sent.
         ///
         /// # Default Behavior
         /// The default `get_info()` declares no elicitation modes, so requests are rejected
