@@ -1545,9 +1545,13 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
             // A JSON-RPC error, a reply with the wrong id, or a result that is
             // not an `InitializeResult` ends startup, but the server may still
             // have created a session. Delete it before reporting, so a caller
-            // that exits on the error cannot cut the DELETE short.
+            // that exits on the error cannot cut the DELETE short. Use the
+            // headers sent with initialize: the protocol version in a reply
+            // the handshake rejects is not ours to adopt. A server may answer
+            // a DELETE that carries it with 405, which the clients treat as
+            // success, and the session would leak.
             if let Some(cleanup) = session_cleanup_info.take() {
-                cleanup.delete().await;
+                startup_cleanup(cleanup.session_id).delete().await;
             }
         }
         if let Err(quit) = context.send_to_handler(message).await {

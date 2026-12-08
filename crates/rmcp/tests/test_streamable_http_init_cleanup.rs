@@ -40,6 +40,10 @@ use sse_stream::Sse;
 const TIMEOUT: Duration = Duration::from_secs(2);
 const RAW_SESSION: &str = "raw-session";
 const MARKER_HEADER: &str = "x-test-marker";
+/// The protocol version a rejected (`WrongId`) initialize reply advertises:
+/// one no accepted reply uses. A server may refuse a DELETE that carries an
+/// unknown version, so the client must not adopt it.
+const REJECTED_VERSION: &str = "2099-01-01";
 /// `max_json_response_size` for the real-client tests; the `Oversized` bodies
 /// exceed it, every other reply fits.
 const JSON_LIMIT: usize = 4096;
@@ -64,6 +68,7 @@ enum InitializeBody {
 struct RecordedDelete {
     session_id: String,
     marker: Option<String>,
+    protocol_version: Option<String>,
 }
 
 #[derive(Clone)]
@@ -129,6 +134,9 @@ impl StreamableHttpClient for BrokenInitializeClient {
             session_id: session_id.to_string(),
             marker: custom_headers
                 .get(&HeaderName::from_static(MARKER_HEADER))
+                .map(|value| value.to_str().unwrap().to_owned()),
+            protocol_version: custom_headers
+                .get(&HeaderName::from_static("mcp-protocol-version"))
                 .map(|value| value.to_str().unwrap().to_owned()),
         });
         Ok(())
@@ -217,6 +225,11 @@ async fn assert_single_delete(deletes: &Mutex<Vec<RecordedDelete>>) {
         Some("from-config"),
         "DELETE must reuse the headers sent with initialize"
     );
+    assert_ne!(
+        deletes[0].protocol_version.as_deref(),
+        Some(REJECTED_VERSION),
+        "DELETE must not adopt the version of a reply the handshake rejects"
+    );
 }
 
 #[rstest]
@@ -256,7 +269,8 @@ enum BrokenStartup {
     InitializedRejected,
     /// A success whose result is not an `InitializeResult`: `{"result":{}}`.
     NotInitializeResult,
-    /// An `InitializeResult` answering a different request id.
+    /// An `InitializeResult` answering a different request id, advertising
+    /// [`REJECTED_VERSION`].
     WrongId,
     /// `200` with a session ID and a JSON body, but no `Content-Type`.
     NoContentType,
@@ -362,7 +376,9 @@ fn broken_startup_router(
                     json!({ "jsonrpc": "2.0", "id": request["id"], "result": {} }).to_string(),
                 ),
                 BrokenStartup::WrongId => {
-                    json_reply(initialize_result(&json!("not-the-initialize-id")).to_string())
+                    let mut reply = initialize_result(&json!("not-the-initialize-id"));
+                    reply["result"]["protocolVersion"] = json!(REJECTED_VERSION);
+                    json_reply(reply.to_string())
                 }
                 BrokenStartup::NoContentType => (
                     StatusCode::OK,
@@ -419,6 +435,9 @@ fn broken_startup_router(
                 session_id: headers["mcp-session-id"].to_str().unwrap().to_owned(),
                 marker: headers
                     .get(MARKER_HEADER)
+                    .map(|value| value.to_str().unwrap().to_owned()),
+                protocol_version: headers
+                    .get("mcp-protocol-version")
                     .map(|value| value.to_str().unwrap().to_owned()),
             });
             StatusCode::OK
@@ -784,6 +803,9 @@ async fn expiring_session_server(
                 marker: headers
                     .get(MARKER_HEADER)
                     .map(|value| value.to_str().unwrap().to_owned()),
+                protocol_version: headers
+                    .get("mcp-protocol-version")
+                    .map(|value| value.to_str().unwrap().to_owned()),
             });
             StatusCode::OK
         }
@@ -1129,6 +1151,9 @@ fn hanging_startup_router(
                 session_id: headers["mcp-session-id"].to_str().unwrap().to_owned(),
                 marker: headers
                     .get(MARKER_HEADER)
+                    .map(|value| value.to_str().unwrap().to_owned()),
+                protocol_version: headers
+                    .get("mcp-protocol-version")
                     .map(|value| value.to_str().unwrap().to_owned()),
             });
             StatusCode::OK
