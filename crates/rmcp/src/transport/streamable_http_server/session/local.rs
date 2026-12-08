@@ -1283,11 +1283,22 @@ impl Worker for LocalSessionWorker {
                 InnerEvent::FromHttpService(SessionEvent::EstablishRequestWiseChannel {
                     responder,
                 }) => {
-                    let handle_result = self.establish_request_wise_channel().await;
+                    // As for the sends above: no awaited step of the loop may hold up a close.
+                    let handle_result = tokio::select! {
+                        result = self.establish_request_wise_channel() => result,
+                        _ = closing.cancelled() => {
+                            return Err(WorkerQuitReason::TransportClosed)
+                        }
+                    };
                     let _ = responder.send(handle_result);
                 }
                 InnerEvent::FromHttpService(SessionEvent::EstablishCommonChannel { responder }) => {
-                    let handle_result = self.establish_common_channel().await;
+                    let handle_result = tokio::select! {
+                        result = self.establish_common_channel() => result,
+                        _ = closing.cancelled() => {
+                            return Err(WorkerQuitReason::TransportClosed)
+                        }
+                    };
                     let _ = responder.send(handle_result);
                 }
                 InnerEvent::FromHttpService(SessionEvent::CloseRequestWiseChannel {
@@ -1301,7 +1312,12 @@ impl Worker for LocalSessionWorker {
                     last_event_id,
                     responder,
                 }) => {
-                    let handle_result = self.resume(last_event_id).await;
+                    let handle_result = tokio::select! {
+                        result = self.resume(last_event_id) => result,
+                        _ = closing.cancelled() => {
+                            return Err(WorkerQuitReason::TransportClosed)
+                        }
+                    };
                     let _ = responder.send(handle_result);
                 }
                 InnerEvent::FromHttpService(SessionEvent::Close) => {
@@ -1312,8 +1328,14 @@ impl Worker for LocalSessionWorker {
                     retry_interval,
                     responder,
                 }) => {
-                    let handle_result =
-                        self.close_sse_stream(http_request_id, retry_interval).await;
+                    // The priming event of a disconnect can block on a full stream that the
+                    // client does not read.
+                    let handle_result = tokio::select! {
+                        result = self.close_sse_stream(http_request_id, retry_interval) => result,
+                        _ = closing.cancelled() => {
+                            return Err(WorkerQuitReason::TransportClosed)
+                        }
+                    };
                     let _ = responder.send(handle_result);
                 }
                 _ => {
@@ -1775,6 +1797,45 @@ mod completed_channel_resume_tests {
     async fn advance(duration: Duration) {
         tokio::time::advance(duration).await;
         tokio::task::yield_now().await;
+    }
+
+    /// A disconnect whose priming event is blocked on a full stream that the client does not
+    /// read must not hold up a close of the session.
+    #[tokio::test]
+    async fn close_does_not_wait_for_a_disconnect_blocked_on_a_full_stream() {
+        const RETRY: Duration = Duration::from_millis(50);
+        let config = SessionConfig {
+            channel_capacity: 1,
+            keep_alive: None,
+            sse_retry: Some(RETRY),
+            ..SessionConfig::default()
+        };
+        let (handle, mut transport) = spawn_initialized_session(config).await;
+        // The stream's own priming event fills its one slot; the client does not read it.
+        let mut receiver = start_ping_request(&handle, &mut transport, RequestId::Number(2)).await;
+        let http_request_id = receiver.http_request_id.unwrap();
+
+        let disconnect = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.close_sse_stream(http_request_id, Some(RETRY)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !disconnect.is_finished(),
+            "the disconnect should be blocked on the full stream"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), handle.close())
+            .await
+            .expect("close must not wait for the blocked disconnect")
+            .unwrap();
+
+        assert!(disconnect.await.unwrap().is_err());
+        assert!(receiver.inner.recv().await.is_some());
+        assert!(
+            receiver.inner.recv().await.is_none(),
+            "the stream ends after the close, without the disconnect's priming event"
+        );
     }
 
     const KEEP_ALIVE: Duration = Duration::from_secs(10);
