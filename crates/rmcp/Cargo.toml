@@ -250,6 +250,11 @@ required-features = ["server", "client"]
 path = "tests/test_tool_macros.rs"
 
 [[test]]
+name = "test_cfg_routers"
+required-features = ["server", "macros"]
+path = "tests/test_cfg_routers.rs"
+
+[[test]]
 name = "test_with_python"
 required-features = [
   "reqwest",
