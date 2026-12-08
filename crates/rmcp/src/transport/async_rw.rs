@@ -51,11 +51,6 @@ where
 
 pub type TransportWriter<Role, W> = FramedWrite<W, JsonRpcMessageCodec<TxJsonRpcMessage<Role>>>;
 
-/// How long [`AsyncRwTransport`]'s `close` waits for the rest of an abandoned frame to be written
-/// (best effort: a peer that is not reading within this time still gets a partial line). It also
-/// delays closing the output, e.g. a child process's stdin, by up to this long when bytes are left.
-const CLOSE_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
-
 /// Default cap on the size of a single incoming line (one JSON-RPC message) for
 /// [`AsyncRwTransport`].
 ///
@@ -806,7 +801,8 @@ where
         // stopped reading cannot hold the shutdown, and a write error or the timeout still leaves
         // the line partial.
         if let Some(mut framed) = write.take() {
-            let _ = tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, framed.flush()).await;
+            // Result unused: the writer is taken and dropped here, so nothing polls it again.
+            let _ = super::flush_before_close::<TxJsonRpcMessage<Role>, _>(&mut framed).await;
         }
         Ok(())
     }

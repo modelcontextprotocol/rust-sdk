@@ -73,6 +73,42 @@ use crate::service::{RxJsonRpcMessage, ServiceRole, TxJsonRpcMessage};
 
 pub mod sink_stream;
 
+/// How long a transport's `close` waits for the rest of a message that a dropped `send` left
+/// buffered (best effort: a peer that is not reading within this time still gets a partial
+/// message). It also delays closing the output, e.g. a child process's stdin, by up to this long
+/// when bytes are left.
+pub(crate) const CLOSE_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Flushes `sink` before the transport closes, bounded by [`CLOSE_FLUSH_TIMEOUT`]. A send whose
+/// future was dropped during its flush (the service loop abandons the progress write of a request
+/// the peer cancelled) may leave the message buffered in the sink; this finishes it, so that the
+/// peer does not get a truncated or missing message. A write error or the timeout is ignored. The
+/// bound covers the flush only: the caller holds the sink, so a send future that is still alive and
+/// holds the sink's lock delays `close` until it ends or is dropped. The result says how the flush
+/// ended, so that a caller can stop polling a sink whose flush failed.
+pub(crate) async fn flush_before_close<T, S>(sink: &mut S) -> CloseFlush
+where
+    S: futures::Sink<T> + Unpin,
+{
+    use futures::SinkExt;
+    match tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, SinkExt::<T>::flush(sink)).await {
+        Ok(Ok(())) => CloseFlush::Flushed,
+        Ok(Err(_)) => CloseFlush::Failed,
+        Err(_) => CloseFlush::TimedOut,
+    }
+}
+
+/// How [`flush_before_close`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloseFlush {
+    /// The sink flushed.
+    Flushed,
+    /// The sink's flush returned an error: the sink may be permanently unusable.
+    Failed,
+    /// The flush was still pending after [`CLOSE_FLUSH_TIMEOUT`]; the sink did not fail.
+    TimedOut,
+}
+
 #[cfg(feature = "transport-async-rw")]
 pub mod async_rw;
 
@@ -152,7 +188,11 @@ where
     /// Receive a message from the transport, this operation is sequential.
     fn receive(&mut self) -> impl Future<Output = Option<RxJsonRpcMessage<R>>> + Send;
 
-    /// Close the transport
+    /// Close the transport.
+    ///
+    /// Before closing, `close` should finish, best effort and within a bound, a message that a
+    /// dropped `send` future left buffered in the transport, so that the peer never sees a partial
+    /// message at the end of the stream (see `send`).
     fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
