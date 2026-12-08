@@ -37,6 +37,7 @@ pub struct LocalSessionManager {
     pub sessions: tokio::sync::RwLock<HashMap<SessionId, LocalSessionHandle>>,
     pub session_config: SessionConfig,
     event_store: Option<Arc<dyn EventStore>>,
+    server_sse_retry: std::sync::RwLock<Option<Option<Duration>>>,
 }
 
 impl LocalSessionManager {
@@ -44,6 +45,31 @@ impl LocalSessionManager {
     pub fn with_event_store(mut self, event_store: Arc<dyn EventStore>) -> Self {
         self.event_store = Some(event_store);
         self
+    }
+
+    /// Replace the session configuration used for newly created sessions.
+    pub fn with_session_config(mut self, session_config: SessionConfig) -> Self {
+        self.session_config = session_config;
+        self
+    }
+
+    /// Set the SSE retry interval for priming events on request-wise streams,
+    /// overriding any server-level default from `StreamableHttpServerConfig`.
+    pub fn with_sse_retry(mut self, duration: Option<Duration>) -> Self {
+        self.session_config = self.session_config.with_sse_retry(duration);
+        self
+    }
+
+    fn effective_session_config(&self) -> SessionConfig {
+        let mut config = self.session_config.clone();
+        if !config.sse_retry_configured
+            && config.sse_retry == Some(SessionConfig::DEFAULT_SSE_RETRY)
+            && let Ok(guard) = self.server_sse_retry.read()
+            && let Some(server_retry) = *guard
+        {
+            config.sse_retry = server_retry;
+        }
+        config
     }
 
     /// Clone the session handle out of the map, so the lock is released
@@ -78,7 +104,7 @@ impl SessionManager for LocalSessionManager {
         let id = session_id();
         let (handle, worker) = create_local_session_with_event_store(
             id.clone(),
-            self.session_config.clone(),
+            self.effective_session_config(),
             self.event_store.clone(),
         );
         self.sessions.write().await.insert(id.clone(), handle);
@@ -170,7 +196,7 @@ impl SessionManager for LocalSessionManager {
         }
         let (handle, worker) = create_local_session_with_event_store(
             id.clone(),
-            self.session_config.clone(),
+            self.effective_session_config(),
             self.event_store.clone(),
         );
         sessions.insert(id, handle);
@@ -179,6 +205,12 @@ impl SessionManager for LocalSessionManager {
 
     fn event_store(&self) -> Option<Arc<dyn EventStore>> {
         self.event_store.clone()
+    }
+
+    fn apply_default_sse_retry(&self, sse_retry: Option<Duration>) {
+        if let Ok(mut guard) = self.server_sse_retry.write() {
+            *guard = Some(sse_retry);
+        }
     }
 }
 
@@ -1309,7 +1341,14 @@ pub struct SessionConfig {
     /// When set, the session layer prepends a priming event with the correct
     /// stream-identifying event ID to each request-wise SSE stream.
     /// Default is 3 seconds, matching `StreamableHttpServerConfig::default()`.
+    ///
+    /// When used through [`LocalSessionManager`] with `StreamableHttpService`,
+    /// an unconfigured default inherits `StreamableHttpServerConfig::sse_retry`,
+    /// while calling [`SessionConfig::with_sse_retry`] (or mutating `sse_retry`
+    /// away from `DEFAULT_SSE_RETRY`) overrides the server-level setting for
+    /// request-wise streams.
     pub sse_retry: Option<Duration>,
+    sse_retry_configured: bool,
     /// How long to retain completed request-wise channel caches for late
     /// resume requests. After this duration, completed entries are evicted
     /// and resume will return an error. Default is 60 seconds.
@@ -1326,6 +1365,39 @@ impl SessionConfig {
     pub const DEFAULT_SSE_RETRY: Duration = Duration::from_secs(3);
     pub const DEFAULT_COMPLETED_CACHE_TTL: Duration = Duration::from_secs(60);
     pub const DEFAULT_INIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+    /// Set the channel capacity for the session.
+    pub fn with_channel_capacity(mut self, capacity: usize) -> Self {
+        self.channel_capacity = capacity;
+        self
+    }
+
+    /// Set the inactivity timeout after which the session will be closed.
+    pub fn with_keep_alive(mut self, duration: Option<Duration>) -> Self {
+        self.keep_alive = duration;
+        self
+    }
+
+    /// Set the SSE retry interval for priming events on request-wise streams,
+    /// overriding any server-level default from `StreamableHttpServerConfig`.
+    pub fn with_sse_retry(mut self, duration: Option<Duration>) -> Self {
+        self.sse_retry = duration;
+        self.sse_retry_configured = true;
+        self
+    }
+
+    /// Set how long to retain completed request-wise channel caches for late
+    /// resume requests.
+    pub fn with_completed_cache_ttl(mut self, duration: Duration) -> Self {
+        self.completed_cache_ttl = duration;
+        self
+    }
+
+    /// Set the maximum duration to wait for `initialize` after session creation.
+    pub fn with_init_timeout(mut self, duration: Option<Duration>) -> Self {
+        self.init_timeout = duration;
+        self
+    }
 }
 
 impl Default for SessionConfig {
@@ -1334,6 +1406,7 @@ impl Default for SessionConfig {
             channel_capacity: Self::DEFAULT_CHANNEL_CAPACITY,
             keep_alive: Some(Self::DEFAULT_KEEP_ALIVE),
             sse_retry: Some(Self::DEFAULT_SSE_RETRY),
+            sse_retry_configured: false,
             completed_cache_ttl: Self::DEFAULT_COMPLETED_CACHE_TTL,
             init_timeout: Some(Self::DEFAULT_INIT_TIMEOUT),
         }

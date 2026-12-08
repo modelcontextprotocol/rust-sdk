@@ -171,4 +171,13 @@ pub trait SessionManager: Send + Sync + 'static {
     fn event_store(&self) -> Option<Arc<dyn EventStore>> {
         None
     }
+
+    /// Apply the server's default SSE priming retry interval to this session manager.
+    ///
+    /// `StreamableHttpService::new` calls this once at construction with
+    /// `StreamableHttpServerConfig::sse_retry` so session managers whose
+    /// request-wise priming configuration defaults to matching the server
+    /// config (such as [`local::LocalSessionManager`]) inherit server-level
+    /// changes unless overridden explicitly on the manager.
+    fn apply_default_sse_retry(&self, _sse_retry: Option<std::time::Duration>) {}
 }

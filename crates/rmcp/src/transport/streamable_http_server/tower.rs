@@ -222,6 +222,13 @@ pub struct StreamableHttpServerConfig {
     /// closed by `SessionConfig::keep_alive`.
     pub sse_keep_alive: Option<Duration>,
     /// The retry interval for SSE priming events.
+    ///
+    /// Governs `initialize`, standalone `GET /mcp`, and stateless SSE streams,
+    /// and is forwarded as the default to
+    /// [`SessionManager::apply_default_sse_retry`](super::SessionManager::apply_default_sse_retry)
+    /// so [`LocalSessionManager`](super::session::local::LocalSessionManager)
+    /// request-wise streams inherit it unless overridden via
+    /// [`SessionConfig::with_sse_retry`](super::session::local::SessionConfig::with_sse_retry).
     pub sse_retry: Option<Duration>,
     /// If true, the server will create a session for each request and keep it alive.
     /// When enabled, SSE priming events are sent to enable client reconnection.
@@ -389,6 +396,9 @@ impl StreamableHttpServerConfig {
         self
     }
 
+    /// Set the retry interval for SSE priming events.
+    ///
+    /// See [`StreamableHttpServerConfig::sse_retry`].
     pub fn with_sse_retry(mut self, duration: Option<Duration>) -> Self {
         self.sse_retry = duration;
         self
@@ -1559,6 +1569,7 @@ where
         config: StreamableHttpServerConfig,
     ) -> Self {
         warn_on_portless_allowed_origins(&config.allowed_origins);
+        session_manager.apply_default_sse_retry(config.sse_retry);
         let pending_restores = config
             .session_store
             .is_some()
