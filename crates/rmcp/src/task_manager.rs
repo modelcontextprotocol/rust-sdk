@@ -349,7 +349,21 @@ impl TaskManager {
             task_id: task_id.clone(),
             inner: self.inner.clone(),
         };
-        let future = make_future(context);
+        // The entry is already visible, so a panic in the factory itself would
+        // leave it `working` with no operation behind it. Remove it and let the
+        // panic continue: the caller gets no task, so none is left to observe.
+        let future =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make_future(context))) {
+                Ok(future) => future,
+                Err(panic) => {
+                    self.inner
+                        .lock()
+                        .expect("task manager lock poisoned")
+                        .tasks
+                        .remove(&task_id);
+                    std::panic::resume_unwind(panic);
+                }
+            };
         let inner = self.inner.clone();
         let id_for_task = task_id.clone();
         let originating_request = crate::service::ORIGINATING_REQUEST
@@ -649,6 +663,22 @@ mod tests {
             return;
         }
         panic!("task whose operation panicked is still `working`");
+    }
+
+    #[tokio::test]
+    async fn panicking_factory_leaves_no_task_behind() {
+        let manager = TaskManager::new();
+        let spawned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            manager.spawn(TaskOptions::default().with_ttl_ms(None), |_ctx| {
+                panic!("factory failed")
+            })
+        }));
+        assert!(
+            spawned.is_err(),
+            "the factory's panic should reach the caller"
+        );
+        assert_eq!(manager.running_task_count(), 0);
+        assert!(manager.inner.lock().unwrap().tasks.is_empty());
     }
 
     #[tokio::test]
