@@ -1084,6 +1084,19 @@ where
     let ServerResult::InitializeResult(initialize_result) = response else {
         return Err(ClientInitializeError::ExpectedInitResult(Some(response)));
     };
+    let requested_version = &client_info_for_meta.protocol_version;
+    let supported_versions = service.supported_protocol_versions();
+    let server_version = &initialize_result.protocol_version;
+    if server_version != requested_version && !supported_versions.contains(server_version) {
+        let mut client_supported = supported_versions.into_owned();
+        if !client_supported.contains(requested_version) {
+            client_supported.push(requested_version.clone());
+        }
+        return Err(ClientInitializeError::NoCompatibleProtocolVersion {
+            client_supported,
+            server_supported: vec![initialize_result.protocol_version],
+        });
+    }
     // A server may answer `initialize` with a version that has no handshake
     // (e.g. a client pinned past `NO_INITIALIZE` talking to a server that
     // honors it). From there the lifecycle lives in per-request `_meta`, so the
