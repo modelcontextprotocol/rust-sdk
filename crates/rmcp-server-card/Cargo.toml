@@ -1,0 +1,62 @@
+[package]
+name = "rmcp-server-card"
+version = "0.1.0"
+license = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+readme = "README.md"
+description = "Experimental MCP Server Cards (SEP-2127) and AI Catalog discovery for rmcp"
+documentation = "https://docs.rs/rmcp-server-card"
+keywords = ["mcp", "sdk", "server-card", "discovery", "modelcontextprotocol"]
+categories = ["network-programming", "asynchronous"]
+
+[lints.clippy]
+exhaustive_structs = "warn"
+exhaustive_enums = "warn"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = []
+# Serve Server Cards and AI Catalogs as tower services.
+server = ["dep:bytes", "dep:http", "dep:http-body-util", "dep:sha2", "dep:tower-service"]
+# Fetch Server Cards and discover them through AI Catalogs.
+client = ["dep:bytes", "dep:reqwest", "dep:tokio"]
+# HTTPS for the client through rustls.
+rustls = ["client", "reqwest?/rustls"]
+# HTTPS for the client through the platform's TLS.
+native-tls = ["client", "reqwest?/native-tls"]
+
+[dependencies]
+rmcp = { version = "3.12.1", path = "../rmcp", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2"
+url = "2.4"
+
+bytes = { version = "1", optional = true }
+http = { version = "1", optional = true }
+http-body-util = { version = "0.1", optional = true }
+sha2 = { version = "0.11", optional = true }
+tower-service = { version = "0.3", optional = true }
+
+reqwest = { version = "0.13.2", default-features = false, optional = true }
+tokio = { version = "1", features = ["net"], optional = true }
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { version = "1", features = ["full"] }
+
+[[test]]
+name = "test_server"
+required-features = ["server"]
+path = "tests/test_server.rs"
+
+[[test]]
+name = "test_client"
+required-features = ["client", "server"]
+path = "tests/test_client.rs"

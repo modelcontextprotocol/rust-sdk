@@ -7,6 +7,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+rmcp-server-card = { workspace = true, features = ["client"] }
 rmcp = { workspace = true, features = [
     "client",
     "reqwest",
@@ -38,6 +39,10 @@ path = "src/git_stdio.rs"
 [[example]]
 name = "clients_streamable_http"
 path = "src/streamable_http.rs"
+
+[[example]]
+name = "clients_server_card_discovery"
+path = "src/server_card_discovery.rs"
 
 [[example]]
 name = "clients_everything_stdio"

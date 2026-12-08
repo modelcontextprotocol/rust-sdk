@@ -1,12 +1,13 @@
 [workspace]
-members = ["crates/rmcp", "crates/rmcp-macros", "examples/*", "conformance"]
-default-members = ["crates/rmcp", "crates/rmcp-macros"]
+members = ["crates/rmcp", "crates/rmcp-macros", "crates/rmcp-server-card", "examples/*", "conformance"]
+default-members = ["crates/rmcp", "crates/rmcp-macros", "crates/rmcp-server-card"]
 # Virtual workspaces default to resolver 1 regardless of members' edition.
 resolver = "3"
 
 [workspace.dependencies]
 rmcp = { version = "3.12.1", path = "./crates/rmcp" }
 rmcp-macros = { version = "3.12.1", path = "./crates/rmcp-macros" }
+rmcp-server-card = { version = "0.1.0", path = "./crates/rmcp-server-card" }
 
 [workspace.package]
 edition = "2024"
