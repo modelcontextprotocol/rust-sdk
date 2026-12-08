@@ -19,6 +19,25 @@ A client that communicates with an MCP server using HTTP streaming transport.
 - Retrieves server information and list of available tools
 - Calls a tool named "increment"
 
+### Floo Remote Streamable HTTP Client (`floo_streamable_http.rs`)
+
+A client that connects to a hosted remote MCP server instead of a local one:
+[Floo](https://getfloo.com/docs/guides/mcp), a platform for building and
+running production web apps with an agent (hosting, Postgres, auth, scheduled
+jobs and storage, managed through MCP).
+
+- Connects to `https://api.getfloo.com/mcp` over Streamable HTTP (override with `FLOO_MCP_URL`)
+- Authenticates with a Floo API key from the `FLOO_KEY` environment variable, sent as a Bearer token via the transport's `auth_header`
+- Retrieves server information and discovers Floo's tools (`list_orgs`, `list_apps`, `create_app`, `plan_deploy`, `list_deploys`, `get_logs`, `set_env_var`, and more)
+- Calls the read-only `list_orgs` tool when the server offers it
+
+Run with:
+
+```bash
+export FLOO_KEY=<your Floo API key>
+cargo run -p mcp-client-examples --example clients_floo_streamable_http
+```
+
 ### Modern Subscription Client (`subscriptions_streamhttp.rs`)
 
 Uses modern discovery and `subscriptions/listen`, prints the accepted filter,
@@ -105,6 +124,9 @@ cargo run -p mcp-client-examples --example clients_git_stdio
 
 # Run the streamable HTTP client example
 cargo run -p mcp-client-examples --example clients_streamable_http
+
+# Run the Floo remote Streamable HTTP client example (needs a Floo API key)
+FLOO_KEY=<your Floo API key> cargo run -p mcp-client-examples --example clients_floo_streamable_http
 
 # Run the full-featured standard I/O client example
 cargo run -p mcp-client-examples --example clients_everything_stdio
