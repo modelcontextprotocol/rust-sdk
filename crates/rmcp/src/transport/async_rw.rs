@@ -1072,7 +1072,11 @@ impl<T: Serialize> Encoder<T> for JsonRpcMessageCodec<T> {
     type Error = JsonRpcMessageCodecError;
 
     fn encode(&mut self, item: T, buf: &mut BytesMut) -> Result<(), JsonRpcMessageCodecError> {
-        serde_json::to_writer(buf.writer(), &item)?;
+        let start_len = buf.len();
+        if let Err(err) = serde_json::to_writer(buf.writer(), &item) {
+            buf.truncate(start_len);
+            return Err(err.into());
+        }
         buf.put_u8(b'\n');
         Ok(())
     }
@@ -1557,5 +1561,36 @@ mod test {
                 "error": {"code": -32600, "message": "Invalid request"},
             }),
         );
+    }
+
+    #[test]
+    fn encode_error_does_not_leave_partial_frame_in_buffer() {
+        use crate::model::{CustomNotification, JsonRpcNotification, ServerNotification};
+
+        let mut codec = JsonRpcMessageCodec::<JsonRpcNotification<ServerNotification>>::default();
+        let mut buf = BytesMut::new();
+
+        let bad = JsonRpcNotification {
+            jsonrpc: crate::model::JsonRpcVersion2_0,
+            notification: ServerNotification::CustomNotification(CustomNotification::new(
+                "notifications/bad",
+                Some(serde_json::json!([1, 2, 3])),
+            )),
+        };
+        assert!(codec.encode(bad, &mut buf).is_err());
+        assert!(buf.is_empty());
+
+        let good = JsonRpcNotification {
+            jsonrpc: crate::model::JsonRpcVersion2_0,
+            notification: ServerNotification::CustomNotification(CustomNotification::new(
+                "notifications/good",
+                Some(serde_json::json!({ "ok": true })),
+            )),
+        };
+        codec.encode(good, &mut buf).unwrap();
+        let line = std::str::from_utf8(&buf).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
+        assert_eq!(parsed["method"], "notifications/good");
+        assert_eq!(parsed["params"], serde_json::json!({ "ok": true }));
     }
 }
