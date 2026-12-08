@@ -217,7 +217,9 @@ type PendingRestores = Arc<tokio::sync::RwLock<HashMap<SessionId, RestoreResultS
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct StreamableHttpServerConfig {
-    /// The ping message duration for SSE connections.
+    /// The ping message duration for SSE connections. With `None`, a
+    /// silently dropped connection goes unnoticed, so its session is never
+    /// closed by `SessionConfig::keep_alive`.
     pub sse_keep_alive: Option<Duration>,
     /// The retry interval for SSE priming events.
     pub sse_retry: Option<Duration>,
