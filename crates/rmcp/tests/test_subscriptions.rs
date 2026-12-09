@@ -179,7 +179,9 @@ impl ServerHandler for RemoteCancellationServer {
     }
 }
 
-struct FloodServer;
+struct FloodServer {
+    cancelled: Arc<Notify>,
+}
 
 impl ServerHandler for FloodServer {
     fn get_info(&self) -> ServerConfig {
@@ -205,6 +207,7 @@ impl ServerHandler for FloodServer {
             }
         }
         context.cancelled().await;
+        self.cancelled.notify_one();
         Ok(())
     }
 }
@@ -598,7 +601,10 @@ async fn stdio_server_cancellation_ends_the_matching_subscription() -> anyhow::R
 
 #[tokio::test]
 async fn slow_consumer_reports_subscription_lag() -> anyhow::Result<()> {
-    let client = modern_client(FloodServer).await?;
+    let client = modern_client(FloodServer {
+        cancelled: Arc::default(),
+    })
+    .await?;
     let mut subscription = client
         .listen_with_capacity(
             SubscriptionFilter::builder().tools_list_changed().build(),
@@ -618,6 +624,35 @@ async fn slow_consumer_reports_subscription_lag() -> anyhow::Result<()> {
     );
 
     client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn slow_consumer_cancels_the_lagged_subscription() -> anyhow::Result<()> {
+    // Bound on every wait, so that a regression fails and does not hang.
+    const WAIT: Duration = Duration::from_secs(5);
+    let cancelled = Arc::new(Notify::new());
+    let client = tokio::time::timeout(
+        WAIT,
+        modern_client(FloodServer {
+            cancelled: cancelled.clone(),
+        }),
+    )
+    .await??;
+    // Nothing reads the subscription, so it lags. It stays alive: the only
+    // cancellation the server can receive is the one the service loop sends.
+    let _subscription = tokio::time::timeout(
+        WAIT,
+        client.listen_with_capacity(
+            SubscriptionFilter::builder().tools_list_changed().build(),
+            NonZeroUsize::MIN,
+        ),
+    )
+    .await??;
+
+    tokio::time::timeout(WAIT, cancelled.notified()).await?;
+
+    tokio::time::timeout(WAIT, client.cancel()).await??;
     Ok(())
 }
 

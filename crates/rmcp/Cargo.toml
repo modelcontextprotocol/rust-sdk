@@ -431,6 +431,11 @@ required-features = ["server", "client"]
 path = "tests/test_abandoned_request_cancel.rs"
 
 [[test]]
+name = "test_no_cancel_after_response"
+required-features = ["client"]
+path = "tests/test_no_cancel_after_response.rs"
+
+[[test]]
 name = "test_mrtr_behavior"
 required-features = ["server", "client"]
 path = "tests/test_mrtr_behavior.rs"
