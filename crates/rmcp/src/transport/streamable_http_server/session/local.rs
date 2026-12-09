@@ -37,7 +37,6 @@ pub struct LocalSessionManager {
     pub sessions: tokio::sync::RwLock<HashMap<SessionId, LocalSessionHandle>>,
     pub session_config: SessionConfig,
     event_store: Option<Arc<dyn EventStore>>,
-    server_sse_retry: std::sync::RwLock<Option<Option<Duration>>>,
 }
 
 impl LocalSessionManager {
@@ -60,16 +59,45 @@ impl LocalSessionManager {
         self
     }
 
-    fn effective_session_config(&self) -> SessionConfig {
+    fn effective_session_config(
+        &self,
+        server_sse_retry: Option<Option<Duration>>,
+    ) -> SessionConfig {
         let mut config = self.session_config.clone();
         if !config.sse_retry_configured
             && config.sse_retry == Some(SessionConfig::DEFAULT_SSE_RETRY)
-            && let Ok(guard) = self.server_sse_retry.read()
-            && let Some(server_retry) = *guard
+            && let Some(server_retry) = server_sse_retry
         {
             config.sse_retry = server_retry;
         }
         config
+    }
+
+    async fn create_session_with_config(
+        &self,
+        config: SessionConfig,
+    ) -> Result<(SessionId, WorkerTransport<LocalSessionWorker>), LocalSessionManagerError> {
+        let id = session_id();
+        let (handle, worker) =
+            create_local_session_with_event_store(id.clone(), config, self.event_store.clone());
+        self.sessions.write().await.insert(id.clone(), handle);
+        Ok((id, WorkerTransport::spawn(worker)))
+    }
+
+    async fn restore_session_with_config(
+        &self,
+        id: SessionId,
+        config: SessionConfig,
+    ) -> Result<RestoreOutcome<WorkerTransport<LocalSessionWorker>>, LocalSessionManagerError> {
+        let mut sessions = self.sessions.write().await;
+        if sessions.contains_key(&id) {
+            // A concurrent request already restored this session.
+            return Ok(RestoreOutcome::AlreadyPresent);
+        }
+        let (handle, worker) =
+            create_local_session_with_event_store(id.clone(), config, self.event_store.clone());
+        sessions.insert(id, handle);
+        Ok(RestoreOutcome::Restored(WorkerTransport::spawn(worker)))
     }
 
     /// Clone the session handle out of the map, so the lock is released
@@ -101,14 +129,16 @@ impl SessionManager for LocalSessionManager {
     type Error = LocalSessionManagerError;
     type Transport = WorkerTransport<LocalSessionWorker>;
     async fn create_session(&self) -> Result<(SessionId, Self::Transport), Self::Error> {
-        let id = session_id();
-        let (handle, worker) = create_local_session_with_event_store(
-            id.clone(),
-            self.effective_session_config(),
-            self.event_store.clone(),
-        );
-        self.sessions.write().await.insert(id.clone(), handle);
-        Ok((id, WorkerTransport::spawn(worker)))
+        self.create_session_with_config(self.effective_session_config(None))
+            .await
+    }
+
+    async fn create_session_with_default_sse_retry(
+        &self,
+        default_sse_retry: Option<Duration>,
+    ) -> Result<(SessionId, Self::Transport), Self::Error> {
+        self.create_session_with_config(self.effective_session_config(Some(default_sse_retry)))
+            .await
     }
     async fn initialize_session(
         &self,
@@ -189,28 +219,21 @@ impl SessionManager for LocalSessionManager {
         &self,
         id: SessionId,
     ) -> Result<RestoreOutcome<Self::Transport>, Self::Error> {
-        let mut sessions = self.sessions.write().await;
-        if sessions.contains_key(&id) {
-            // A concurrent request already restored this session.
-            return Ok(RestoreOutcome::AlreadyPresent);
-        }
-        let (handle, worker) = create_local_session_with_event_store(
-            id.clone(),
-            self.effective_session_config(),
-            self.event_store.clone(),
-        );
-        sessions.insert(id, handle);
-        Ok(RestoreOutcome::Restored(WorkerTransport::spawn(worker)))
+        self.restore_session_with_config(id, self.effective_session_config(None))
+            .await
+    }
+
+    async fn restore_session_with_default_sse_retry(
+        &self,
+        id: SessionId,
+        default_sse_retry: Option<Duration>,
+    ) -> Result<RestoreOutcome<Self::Transport>, Self::Error> {
+        self.restore_session_with_config(id, self.effective_session_config(Some(default_sse_retry)))
+            .await
     }
 
     fn event_store(&self) -> Option<Arc<dyn EventStore>> {
         self.event_store.clone()
-    }
-
-    fn apply_default_sse_retry(&self, sse_retry: Option<Duration>) {
-        if let Ok(mut guard) = self.server_sse_retry.write() {
-            *guard = Some(sse_retry);
-        }
     }
 }
 

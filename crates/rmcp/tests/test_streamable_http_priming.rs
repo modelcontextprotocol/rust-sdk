@@ -993,3 +993,117 @@ async fn test_explicit_session_config_sse_retry_overrides_server_config() -> any
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_shared_local_session_manager_isolates_per_service_sse_retry() -> anyhow::Result<()> {
+    let ct = CancellationToken::new();
+    let manager = Arc::new(LocalSessionManager::default());
+
+    let service_default: StreamableHttpService<Calculator, LocalSessionManager> =
+        StreamableHttpService::new(
+            || Ok(Calculator::new()),
+            manager.clone(),
+            StreamableHttpServerConfig::default()
+                .with_sse_keep_alive(None)
+                .with_cancellation_token(ct.child_token()),
+        );
+    let service_none: StreamableHttpService<Calculator, LocalSessionManager> =
+        StreamableHttpService::new(
+            || Ok(Calculator::new()),
+            manager,
+            StreamableHttpServerConfig::default()
+                .with_sse_retry(None)
+                .with_sse_keep_alive(None)
+                .with_cancellation_token(ct.child_token()),
+        );
+
+    let router = axum::Router::new()
+        .route_service("/default", service_default)
+        .route_service("/no-retry", service_none);
+    let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = tcp_listener.local_addr()?;
+
+    let handle = tokio::spawn({
+        let ct = ct.clone();
+        async move {
+            let _ = axum::serve(tcp_listener, router)
+                .with_graceful_shutdown(async move { ct.cancelled_owned().await })
+                .await;
+        }
+    });
+
+    let client = reqwest::Client::new();
+
+    // Service 1 (default 3s retry)
+    let init_default = client
+        .post(format!("http://{addr}/default"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .body(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#)
+        .send()
+        .await?;
+    let sid_default: SessionId = init_default.headers()["mcp-session-id"].to_str()?.into();
+    client
+        .post(format!("http://{addr}/default"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("mcp-session-id", sid_default.to_string())
+        .header("Mcp-Protocol-Version", "2025-06-18")
+        .body(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        .send()
+        .await?;
+    let list_default = client
+        .post(format!("http://{addr}/default"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("mcp-session-id", sid_default.to_string())
+        .header("Mcp-Protocol-Version", "2025-06-18")
+        .body(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(
+        list_default.contains("retry: 3000") && list_default.contains("id: 0/0"),
+        "first service must keep 3000ms priming despite second service using None: {list_default}"
+    );
+
+    // Service 2 (None retry)
+    let init_none = client
+        .post(format!("http://{addr}/no-retry"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .body(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#)
+        .send()
+        .await?;
+    let sid_none: SessionId = init_none.headers()["mcp-session-id"].to_str()?.into();
+    client
+        .post(format!("http://{addr}/no-retry"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("mcp-session-id", sid_none.to_string())
+        .header("Mcp-Protocol-Version", "2025-06-18")
+        .body(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        .send()
+        .await?;
+    let list_none = client
+        .post(format!("http://{addr}/no-retry"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("mcp-session-id", sid_none.to_string())
+        .header("Mcp-Protocol-Version", "2025-06-18")
+        .body(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(
+        !list_none.contains("retry:"),
+        "second service must keep None priming: {list_none}"
+    );
+
+    ct.cancel();
+    handle.await?;
+
+    Ok(())
+}

@@ -224,8 +224,9 @@ pub struct StreamableHttpServerConfig {
     /// The retry interval for SSE priming events.
     ///
     /// Governs `initialize`, standalone `GET /mcp`, and stateless SSE streams,
-    /// and is forwarded as the default to
-    /// [`SessionManager::apply_default_sse_retry`](super::SessionManager::apply_default_sse_retry)
+    /// and is forwarded as the per-service default to
+    /// [`SessionManager::create_session_with_default_sse_retry`](super::SessionManager::create_session_with_default_sse_retry)
+    /// and [`SessionManager::restore_session_with_default_sse_retry`](super::SessionManager::restore_session_with_default_sse_retry)
     /// so [`LocalSessionManager`](super::session::local::LocalSessionManager)
     /// request-wise streams inherit it unless overridden via
     /// [`SessionConfig::with_sse_retry`](super::session::local::SessionConfig::with_sse_retry).
@@ -1569,7 +1570,6 @@ where
         config: StreamableHttpServerConfig,
     ) -> Self {
         warn_on_portless_allowed_origins(&config.allowed_origins);
-        session_manager.apply_default_sse_retry(config.sse_retry);
         let pending_restores = config
             .session_store
             .is_some()
@@ -1877,7 +1877,7 @@ where
         // --- Step 4: ask the session manager to allocate an in-memory worker ---
         let transport = match self
             .session_manager
-            .restore_session(session_id.clone())
+            .restore_session_with_default_sse_retry(session_id.clone(), self.config.sse_retry)
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))
         {
@@ -2326,7 +2326,7 @@ where
                     .map_err(internal_error_response("get service"))?;
                 let (session_id, transport) = self
                     .session_manager
-                    .create_session()
+                    .create_session_with_default_sse_retry(self.config.sse_retry)
                     .await
                     .map_err(internal_error_response("create session"))?;
                 // spawn a task to serve the session

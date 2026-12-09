@@ -172,12 +172,28 @@ pub trait SessionManager: Send + Sync + 'static {
         None
     }
 
-    /// Apply the server's default SSE priming retry interval to this session manager.
+    /// Create a new session using the calling service's default SSE priming
+    /// retry interval when the session manager has not been configured with an
+    /// explicit override.
     ///
-    /// `StreamableHttpService::new` calls this once at construction with
-    /// `StreamableHttpServerConfig::sse_retry` so session managers whose
-    /// request-wise priming configuration defaults to matching the server
-    /// config (such as [`local::LocalSessionManager`]) inherit server-level
-    /// changes unless overridden explicitly on the manager.
-    fn apply_default_sse_retry(&self, _sse_retry: Option<std::time::Duration>) {}
+    /// Defaults to [`SessionManager::create_session`].
+    fn create_session_with_default_sse_retry(
+        &self,
+        _default_sse_retry: Option<std::time::Duration>,
+    ) -> impl Future<Output = Result<(SessionId, Self::Transport), Self::Error>> + Send {
+        self.create_session()
+    }
+
+    /// Restore a previously-known session from external state using the calling
+    /// service's default SSE priming retry interval when the session manager
+    /// has not been configured with an explicit override.
+    ///
+    /// Defaults to [`SessionManager::restore_session`].
+    fn restore_session_with_default_sse_retry(
+        &self,
+        id: SessionId,
+        _default_sse_retry: Option<std::time::Duration>,
+    ) -> impl Future<Output = Result<RestoreOutcome<Self::Transport>, Self::Error>> + Send {
+        self.restore_session(id)
+    }
 }
