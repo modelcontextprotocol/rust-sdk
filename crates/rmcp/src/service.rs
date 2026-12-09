@@ -1784,9 +1784,9 @@ where
         tokio::sync::mpsc::channel::<TxJsonRpcMessage<R>>(SINK_PROXY_BUFFER_SIZE);
     let peer_info = peer.peer_info();
     if R::IS_CLIENT {
-        tracing::info!(?peer_info, "Service initialized as client");
+        tracing::info!(?peer_info, "Service started as client");
     } else {
-        tracing::info!(?peer_info, "Service initialized as server");
+        tracing::info!(?peer_info, "Service started as server");
     }
 
     let local_responder_pool = peer.state.clone();
