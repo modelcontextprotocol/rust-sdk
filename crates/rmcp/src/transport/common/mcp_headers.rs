@@ -137,15 +137,33 @@ fn collect_property_annotations<'a>(
     }
 }
 
-/// Well-formed annotations as `(path, header)` pairs, for header emission and checks.
-fn param_header_annotations(input_schema: &JsonObject) -> Vec<(Vec<&str>, &str)> {
+/// Well-formed annotations as `(path, header, property schema)` triples, for
+/// header emission and checks.
+fn param_header_annotations(input_schema: &JsonObject) -> Vec<(Vec<&str>, &str, &Value)> {
     property_annotations(input_schema)
         .into_iter()
         .filter_map(|annotation| match annotation.header {
-            Value::String(header) if !header.is_empty() => Some((annotation.path, header.as_str())),
+            Value::String(header) if !header.is_empty() => {
+                Some((annotation.path, header.as_str(), annotation.schema))
+            }
             _ => None,
         })
         .collect()
+}
+
+/// Parses a decimal integer, allowing an all-zero fraction (`42`, `42.0`, `-7.00`).
+#[cfg(feature = "server-side-http")]
+fn parse_integral(text: &str) -> Option<i64> {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let digits = whole.strip_prefix('-').unwrap_or(whole);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b == b'0')
+        || (text.contains('.') && fraction.is_empty())
+    {
+        return None;
+    }
+    whole.parse().ok()
 }
 
 /// The instance value at `path` in `arguments`, if every step is present.
@@ -302,7 +320,7 @@ pub(crate) fn standard_request_headers(
         && let (Some(schema), Some(arguments)) =
             (tool_schema, params.and_then(|p| p.get("arguments")))
     {
-        for (path, header) in param_header_annotations(schema) {
+        for (path, header, _) in param_header_annotations(schema) {
             let Some(arg) = value_at(arguments, &path) else {
                 continue;
             };
@@ -359,8 +377,9 @@ pub(crate) fn validate_request_headers(
         && let Some(schema) = tool_schema
     {
         let arguments = params.and_then(|p| p.get("arguments"));
-        for (path, header) in param_header_annotations(schema) {
+        for (path, header, prop_schema) in param_header_annotations(schema) {
             let prop = path.join(".");
+            let is_integer = prop_schema.get("type").and_then(Value::as_str) == Some("integer");
             let full = format!("{HEADER_MCP_PARAM_PREFIX}{header}");
             let header_value = header_str(headers, &full)?;
             let arg = arguments.and_then(|a| value_at(a, &path));
@@ -379,7 +398,13 @@ pub(crate) fn validate_request_headers(
                 (Some(raw), Some(expected)) => {
                     let decoded = decode_header_value(raw)
                         .ok_or_else(|| format!("{full} header is not valid Base64"))?;
-                    if decoded != expected {
+                    // Integer values compare numerically, so `42.0` matches `42`.
+                    let matches = decoded == expected
+                        || (is_integer
+                            && arg.is_some_and(Value::is_number)
+                            && parse_integral(&decoded)
+                                .is_some_and(|n| parse_integral(&expected) == Some(n)));
+                    if !matches {
                         return Err(format!(
                             "{full} header `{decoded}` does not match body value `{expected}`"
                         ));
@@ -454,6 +479,45 @@ mod tests {
             "params": { "name": "t", "arguments": {} }
         });
         assert!(validate_request_headers(&headers, &request, Some(&schema)).is_err());
+    }
+
+    fn check_param(prop_type: &str, header: &str, body: serde_json::Value) -> Result<(), String> {
+        let schema = schema_with(json!({ "p": { "type": prop_type, "x-mcp-header": "P" } }));
+        let headers = header_map(&[
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "t"),
+            ("Mcp-Param-P", header),
+        ]);
+        let request = json!({
+            "method": "tools/call",
+            "params": { "name": "t", "arguments": { "p": body } }
+        });
+        validate_request_headers(&headers, &request, Some(&schema))
+    }
+
+    #[test]
+    fn integer_param_header_compares_numerically() {
+        assert!(check_param("integer", "42", json!(42)).is_ok());
+        assert!(check_param("integer", "42.0", json!(42)).is_ok());
+        assert!(check_param("integer", "42", json!(42.0)).is_ok());
+        assert!(check_param("integer", "-7.00", json!(-7)).is_ok());
+        assert!(check_param("integer", "9007199254740991", json!(9007199254740991_i64)).is_ok());
+
+        assert!(check_param("integer", "43", json!(42)).is_err());
+        assert!(check_param("integer", "42.5", json!(42)).is_err());
+        assert!(check_param("integer", "42.", json!(42)).is_err());
+        assert!(check_param("integer", "4.2e1", json!(42)).is_err());
+        assert!(check_param("integer", "abc", json!(42)).is_err());
+        assert!(check_param("integer", "9007199254740992", json!(9007199254740993_i64)).is_err());
+        assert!(check_param("integer", "42.0", json!("42")).is_err());
+        assert!(check_param("integer", "42", json!("42.0")).is_err());
+    }
+
+    #[test]
+    fn string_param_header_still_compares_exactly() {
+        assert!(check_param("string", "1", json!("1")).is_ok());
+        assert!(check_param("string", "1.0", json!("1")).is_err());
+        assert!(check_param("string", "1", json!("1.0")).is_err());
     }
 
     fn assert_wrapped(value: &str) {
