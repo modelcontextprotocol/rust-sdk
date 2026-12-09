@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.13.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-macros-v3.12.1...rmcp-macros-v3.13.0) - 2026-12-09
+
+### Fixed
+
+- *(server)* reject unissued list cursors ([#1497](https://github.com/modelcontextprotocol/rust-sdk/pull/1497))
+
 ## [3.12.1](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-macros-v3.12.0...rmcp-macros-v3.12.1) - 2026-12-02
 
 ### Other
