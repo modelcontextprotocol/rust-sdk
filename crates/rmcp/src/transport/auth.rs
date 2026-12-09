@@ -4756,15 +4756,17 @@ mod tests {
             "unexpected discovery error: {error}"
         );
         let mut sources = Vec::new();
+        let mut refused = false;
         let mut source = error.source();
         while let Some(cause) = source {
+            refused |= cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused);
             sources.push(cause.to_string());
             source = cause.source();
         }
         assert!(
-            sources
-                .iter()
-                .any(|source| source.to_ascii_lowercase().contains("connection refused")),
+            refused,
             "connection failure source should remain available: {sources:?}"
         );
     }
