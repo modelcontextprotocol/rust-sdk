@@ -25,10 +25,10 @@ use super::session::{
 use crate::{
     RoleServer,
     model::{
-        ClientCapabilities, ClientJsonRpcMessage, ClientNotification, ClientRequest, ErrorCode,
-        ErrorData, GetExtensions, GetMeta, Implementation, InitializeRequest,
-        InitializeRequestParams, InitializedNotification, JsonObject, JsonRpcError,
-        ProtocolVersion, RequestId, ServerConfig, ServerJsonRpcMessage, ServerResult,
+        ClientJsonRpcMessage, ClientNotification, ClientRequest, ErrorCode, ErrorData,
+        GetExtensions, GetMeta, InitializeRequest, InitializeRequestParams,
+        InitializedNotification, JsonObject, JsonRpcError, ProtocolVersion, RequestId,
+        ServerConfig, ServerJsonRpcMessage, ServerResult,
     },
     service::{
         NotificationContext, RequestContext, Service, negotiate_protocol_version,
@@ -2418,12 +2418,6 @@ where
                             .serve_negotiated_request_directly(service, request, part)
                             .await;
                     }
-                    // Build a peer_info so context.protocol_version() works inside handlers.
-                    // serve_directly skips the handshake and receives None by default, making
-                    // protocol_version() always return None in stateless mode. We reconstruct it:
-                    // - initialize requests: version comes from the request body params
-                    // - all other requests: version comes from the MCP-Protocol-Version header
-                    //   (already validated above; absent header defaults to 2025-03-26)
                     let peer_info = Self::peer_info_for_stateless_request(&request, &part.headers);
                     request.request.extensions_mut().insert(part);
                     let (transport, mut receiver) =
@@ -2539,33 +2533,29 @@ where
         Ok(accepted_response())
     }
 
-    /// Build a `InitializeRequestParams` (peer_info) for a stateless request so that
-    /// `context.protocol_version()` returns the correct value inside handlers.
+    /// Build the peer info that a stateless request has no handshake to supply.
     ///
-    /// `serve_directly` skips the MCP handshake and accepts `peer_info = None`,
-    /// which means `context.protocol_version()` is always `None` in stateless mode.
-    /// We reconstruct the protocol version from the available signal per request type:
-    /// - initialize: version is in the request body params (authoritative)
-    /// - all other requests: version is in the MCP-Protocol-Version header
-    ///   (validated before this point; absent header defaults to 2025-03-26)
+    /// `initialize` carries it in its params. Other requests carry the protocol
+    /// version in a header and the client's identity and capabilities in `_meta`;
+    /// defaults fill in whatever is missing.
     fn peer_info_for_stateless_request(
         request: &crate::model::JsonRpcRequest<ClientRequest>,
         headers: &HeaderMap,
     ) -> Option<InitializeRequestParams> {
-        let version = if let ClientRequest::InitializeRequest(ref init) = request.request {
-            init.params.protocol_version.clone()
-        } else {
-            headers
-                .get(HEADER_MCP_PROTOCOL_VERSION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| serde_json::from_value(serde_json::Value::String(s.to_owned())).ok())
-                .unwrap_or(ProtocolVersion::V_2025_03_26)
-        };
+        if let ClientRequest::InitializeRequest(init) = &request.request {
+            return Some(init.params.clone());
+        }
+        let protocol_version = headers
+            .get(HEADER_MCP_PROTOCOL_VERSION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| serde_json::from_value(serde_json::Value::String(s.to_owned())).ok())
+            .unwrap_or(ProtocolVersion::V_2025_03_26);
+        let meta = request.request.get_meta();
         Some(InitializeRequestParams {
             meta: None,
-            protocol_version: version,
-            capabilities: ClientCapabilities::default(),
-            client_info: Implementation::default(),
+            protocol_version,
+            capabilities: meta.client_capabilities().unwrap_or_default(),
+            client_info: meta.client_info().unwrap_or_default(),
         })
     }
 }
