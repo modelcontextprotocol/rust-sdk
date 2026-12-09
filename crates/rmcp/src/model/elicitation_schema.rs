@@ -1916,20 +1916,29 @@ mod tests {
                 .unwrap();
         assert_eq!((string.min_length, string.max_length), (Some(1), Some(10)));
 
-        let multi: UntitledMultiSelectEnumSchema = serde_json::from_value(json!({
+        let untitled: UntitledMultiSelectEnumSchema = serde_json::from_value(json!({
             "type": "array",
             "minItems": 1.0,
             "maxItems": 2.0,
             "items": {"type": "string", "enum": ["a", "b"]}
         }))
         .unwrap();
-        assert_eq!((multi.min_items, multi.max_items), (Some(1), Some(2)));
+        assert_eq!((untitled.min_items, untitled.max_items), (Some(1), Some(2)));
+
+        let titled: TitledMultiSelectEnumSchema = serde_json::from_value(json!({
+            "type": "array",
+            "minItems": 1.0,
+            "maxItems": 2.0,
+            "items": {"anyOf": [{"const": "a", "title": "A"}, {"const": "b", "title": "B"}]}
+        }))
+        .unwrap();
+        assert_eq!((titled.min_items, titled.max_items), (Some(1), Some(2)));
     }
 
     #[rstest]
     #[case::integer(r#"{"type":"integer","minimum":0,"maximum":150.0}"#)]
     #[case::string(r#"{"type":"string","minLength":1.0,"maxLength":10}"#)]
-    #[case::multi_select(
+    #[case::titled_multi_select(
         r#"{"type":"array","minItems":1.0,"maxItems":5.0,"items":{"anyOf":[{"const":"a","title":"A"}]}}"#
     )]
     fn primitive_schema_reads_float_form_bounds_like_integer_form(#[case] raw: &str) {
@@ -1941,7 +1950,7 @@ mod tests {
 
     #[rstest]
     #[case::fractional(json!({"type": "integer", "maximum": 99.5}))]
-    #[case::beyond_exact_float(json!({"type": "integer", "maximum": 1e300}))]
+    #[case::above_2_pow_53(json!({"type": "integer", "maximum": 1e300}))]
     #[case::negative_length(json!({"type": "string", "minLength": -1}))]
     fn non_integral_or_out_of_range_bounds_are_rejected(#[case] value: serde_json::Value) {
         let result = serde_json::from_value::<PrimitiveSchemaDefinition>(value);
