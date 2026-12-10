@@ -2522,6 +2522,31 @@ where
         let Some(session_id) = session_id else {
             return Ok(session_id_required_response());
         };
+        // check if session exists
+        let has_session = self
+            .session_manager
+            .has_session(&session_id)
+            .await
+            .map_err(internal_error_response("check session"))?;
+        if !has_session {
+            // A session that another instance initialized is known only to
+            // the external store. It is deleted there below, not restored.
+            let in_store = match &self.config.session_store {
+                Some(store) => store
+                    .load(session_id.as_ref())
+                    .await
+                    .map_err(internal_error_response("load session"))?
+                    .is_some(),
+                None => false,
+            };
+            if !in_store {
+                // MCP spec: server MUST respond with 404 Not Found for terminated/unknown sessions
+                return Ok(Response::builder()
+                    .status(http::StatusCode::NOT_FOUND)
+                    .body(Full::new(Bytes::from("Not Found: Session not found")).boxed())
+                    .expect("valid response"));
+            }
+        }
         // Validate MCP-Protocol-Version header (per 2025-06-18 spec)
         validate_protocol_version_header(request.headers(), false)?;
         // close session
