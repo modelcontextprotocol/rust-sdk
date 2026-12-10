@@ -1316,6 +1316,55 @@ fn is_https_url(value: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Validate a Client ID Metadata Document URL before it is sent as the `client_id`.
+/// On top of [`is_https_url`], draft-ietf-oauth-client-id-metadata-document-00
+/// section 3 forbids a username or password, a fragment (an empty one included)
+/// and `.` or `..` path segments.
+///
+/// The `client_id` is sent as written, but URL parsing drops an empty userinfo
+/// (`https://@host/`) and removes dot segments, so those are checked on the raw
+/// string. Parsing also strips spaces, tabs and newlines, which could hide a dot
+/// segment from that check (`/.<TAB>./`), so values containing them are rejected.
+fn is_client_id_metadata_url(value: &str) -> bool {
+    let Ok(url) = Url::parse(value) else {
+        return false;
+    };
+    if value.contains(|c: char| c == ' ' || c.is_ascii_control()) {
+        return false;
+    }
+    let (authority, path) = split_raw_authority(value);
+    is_https_url(value)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && !authority.contains('@')
+        && url.fragment().is_none()
+        && !has_dot_segment(path)
+}
+
+/// Split `raw` after its scheme into the authority and everything after it, as
+/// written. As in URL parsing for `https`, any `/` or `\` after the scheme leads
+/// into the authority, which ends at the first `/`, `\`, `?` or `#`.
+fn split_raw_authority(raw: &str) -> (&str, &str) {
+    let after_scheme = raw.split_once(':').map_or(raw, |(_, rest)| rest);
+    let authority = after_scheme.trim_start_matches(['/', '\\']);
+    let end = authority
+        .find(['/', '\\', '?', '#'])
+        .unwrap_or(authority.len());
+    authority.split_at(end)
+}
+
+/// Whether `path` (which may be followed by a query or fragment), as written, has
+/// a `.` or `..` segment, counting the `%2e` and `\` forms that URL parsing treats
+/// the same way.
+fn has_dot_segment(path: &str) -> bool {
+    path.split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .split(['/', '\\'])
+        .map(|segment| segment.to_ascii_lowercase().replace("%2e", "."))
+        .any(|segment| segment == "." || segment == "..")
+}
+
 #[cfg(feature = "auth-client-credentials-jwt")]
 fn is_allowed_client_credentials_endpoint(resource: &Url, token_endpoint: &Url) -> bool {
     token_endpoint.scheme() == "https"
@@ -4034,12 +4083,20 @@ impl AuthorizationSession {
         } else if let Some(client_metadata_url) = request.client_metadata_url.as_deref()
             && supports_url_based_client_id
         {
-            if !is_https_url(client_metadata_url) {
+            if !is_client_id_metadata_url(client_metadata_url) {
+                // keep a password in the rejected URL out of errors and logs
+                let mut shown = client_metadata_url.to_string();
+                if let Ok(mut url) = Url::parse(client_metadata_url)
+                    && url.password().is_some()
+                {
+                    let _ = url.set_password(None);
+                    shown = url.to_string();
+                }
                 return Err((
                     auth_manager,
                     AuthError::RegistrationFailed(format!(
-                        "client_metadata_url must be a valid HTTPS URL with a non-root pathname, got: {}",
-                        client_metadata_url
+                        "client_metadata_url must be a valid HTTPS URL with a non-root pathname \
+                         and no username, password, fragment or dot segments, got: {shown}"
                     )),
                 ));
             }
@@ -4581,7 +4638,7 @@ mod tests {
         InitialScopeState, OAuthClientConfig, OAuthHttpClient, OAuthHttpClientError,
         OAuthHttpClientFuture, OAuthHttpRedirectPolicy, OAuthHttpRequest,
         ProtectedResourceMetadataInvalidReason, ResourceMetadataUrlOrigin, ScopeUpgradeConfig,
-        StateStore, StoredAuthorizationState, is_https_url,
+        StateStore, StoredAuthorizationState, is_client_id_metadata_url, is_https_url,
     };
     use crate::transport::auth::VendorExtraTokenFields;
 
@@ -6799,6 +6856,83 @@ mod tests {
             matches!(state, super::OAuthState::Unauthorized(_)),
             "state should return to Unauthorized after a registration failure"
         );
+    }
+
+    #[rstest]
+    #[case::userinfo("https://app:secret@client.example.com/client-metadata.json")]
+    #[case::username_only("https://app@client.example.com/client-metadata.json")]
+    #[case::empty_userinfo("https://@client.example.com/client-metadata.json")]
+    #[case::fragment("https://client.example.com/client-metadata.json#app")]
+    #[case::empty_fragment("https://client.example.com/client-metadata.json#")]
+    #[case::single_dot_segment("https://client.example.com/clients/./client-metadata.json")]
+    #[case::double_dot_segment("https://client.example.com/clients/../client-metadata.json")]
+    #[case::encoded_dot_segment("https://client.example.com/clients/%2E%2e/client-metadata.json")]
+    #[tokio::test]
+    async fn cimd_rejects_client_metadata_url_with_parts_cimd_forbids(
+        #[case] client_metadata_url: &str,
+    ) {
+        let client = RecordingOAuthHttpClient::with_responses(cimd_discovery_responses());
+        let mut state = super::OAuthState::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client.clone()),
+        )
+        .await
+        .unwrap();
+
+        let request = AuthorizationRequest::new("http://localhost:8080/callback")
+            .with_client_metadata_url(client_metadata_url)
+            .with_scopes(["read"]);
+        let err = state.start_authorization(request).await.unwrap_err();
+        assert!(matches!(err, AuthError::RegistrationFailed(_)), "{err:?}");
+        assert!(
+            !err.to_string().contains("secret"),
+            "the error should not repeat the URL's password: {err}"
+        );
+        assert!(
+            matches!(state, super::OAuthState::Unauthorized(_)),
+            "state should return to Unauthorized after a registration failure"
+        );
+    }
+
+    #[test]
+    fn test_is_client_id_metadata_url_scenarios() {
+        for url in [
+            "https://client.example.com/client-metadata.json",
+            "https://client.example.com:8443/apps/client.json",
+            "https://client.example.com/client.json?version=1",
+            "https://client.example.com/a.b/..c/.well-known/client.json",
+            "https://client.example.com/...",
+            "https://client.example.com/clients/foo%2ebar",
+            "https://client.example.com/@app/client.json?owner=a@b.example",
+            "https://client.example.com/client%20metadata.json",
+            "https://client.example.com/clients%2f..%2fclient.json",
+        ] {
+            assert!(is_client_id_metadata_url(url), "{url} should be accepted");
+        }
+        for url in [
+            "http://client.example.com/client-metadata.json",
+            "https://client.example.com/",
+            "https://app:secret@client.example.com/client.json",
+            "https://app@client.example.com/client.json",
+            "https://:secret@client.example.com/client.json",
+            "https://@client.example.com/client.json",
+            "https:/@client.example.com/client.json",
+            "https://client.example.com/client.json#app",
+            "https://client.example.com/client.json#",
+            "https://client.example.com/clients/./client.json",
+            "https://client.example.com/clients/../client.json",
+            "https://client.example.com/clients/%2E%2e/client.json",
+            "https://client.example.com/clients/.%2E/client.json",
+            "https://client.example.com/clients/%2e/client.json",
+            "https://client.example.com/clients\\..\\client.json",
+            "https://client.example.com/client.json/..",
+            // rejected for the whitespace itself: URL parsing strips it, which would
+            // otherwise turn these into dot segments the raw check cannot see
+            "https://client.example.com/clients/.\t./client.json",
+            "https://client.example.com/clients/sub/.. ",
+        ] {
+            assert!(!is_client_id_metadata_url(url), "{url} should be rejected");
+        }
     }
 
     #[tokio::test]
