@@ -1308,6 +1308,22 @@ mod test {
     }
 
     #[test]
+    fn decode_drains_only_ignored_lines() {
+        use crate::model::ClientJsonRpcMessage;
+
+        let mut codec = JsonRpcMessageCodec::<ClientJsonRpcMessage>::default();
+        let mut buf = BytesMut::from(
+            &b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/custom\",\"params\":[1]}\n\
+               {\"jsonrpc\":\"2.0\",\"method\":\"notifications/custom\",\"params\":[2]}\n"[..],
+        );
+
+        let message = codec.decode(&mut buf).unwrap();
+
+        assert!(message.is_none());
+        assert!(buf.is_empty());
+    }
+
+    #[test]
     fn test_compatibility_function() {
         // Test the compatibility function directly
         let stderr_message =
