@@ -32,6 +32,7 @@ use crate::transport::common::http_header::HEADER_MCP_PROTOCOL_VERSION;
 #[cfg(feature = "auth-enterprise-managed")]
 pub mod enterprise;
 mod metadata_resolver;
+pub use metadata_resolver::OAuthAddressPolicy;
 
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
@@ -125,7 +126,7 @@ pub fn default_oauth_http_client() -> Result<impl OAuthHttpClient, AuthError> {
 struct ReqwestOAuthHttpClient {
     follow_redirects: ReqwestClient,
     stop_redirects: ReqwestClient,
-    address_policy: Option<Arc<metadata_resolver::MetadataAddressResolver>>,
+    address_policy: Option<OAuthAddressPolicy>,
 }
 
 impl ReqwestOAuthHttpClient {
@@ -155,7 +156,7 @@ impl ReqwestOAuthHttpClient {
                 .build()
                 .map_err(|error| AuthError::InternalError(error.to_string()))
         };
-        let policy = resolver.clone();
+        let policy = resolver.policy;
         let follow = reqwest::redirect::Policy::custom(move |attempt| {
             if !policy.allows_url(attempt.url()) {
                 let error = OAuthHttpError::DisallowedAddress(attempt.url().clone());
@@ -170,7 +171,7 @@ impl ReqwestOAuthHttpClient {
         Ok(Self {
             follow_redirects: build(follow)?,
             stop_redirects: build(reqwest::redirect::Policy::none())?,
-            address_policy: Some(resolver),
+            address_policy: Some(policy),
         })
     }
 }
@@ -1548,6 +1549,7 @@ impl AuthorizationManager {
     ///
     /// The client's own network policy decides which resolved addresses it
     /// connects to; the SDK checks only the host strings of discovered URLs.
+    /// Use [`OAuthAddressPolicy`] to apply the default client's address checks.
     pub async fn new_with_oauth_http_client<U: IntoUrl>(
         base_url: U,
         http_client: Arc<dyn OAuthHttpClient>,
