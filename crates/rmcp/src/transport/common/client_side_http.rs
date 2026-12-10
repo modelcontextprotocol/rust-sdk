@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use bytes::Bytes;
 use futures::{Stream, TryStreamExt};
-use http::StatusCode;
+use http::{HeaderValue, StatusCode};
 
 use crate::{
     model::{ClientJsonRpcMessage, ClientRequest, ErrorData, ServerJsonRpcMessage},
@@ -176,6 +176,54 @@ pub(super) fn json_rpc_parse_error_message(err: &serde_json::Error, body: &[u8])
         "could not parse JSON response as ServerJsonRpcMessage: {err}: {}",
         json_rpc_body_preview(body)
     )
+}
+
+/// The `Mcp-Session-Id` a server sent in reply to `request`, when `request` is
+/// `initialize`. A built-in client reads it as soon as the response headers
+/// arrive, before anything that can fail, because the server may already hold
+/// that session.
+pub(super) fn initialize_session_id(
+    request: &ClientJsonRpcMessage,
+    session_header: Option<&HeaderValue>,
+) -> Option<String> {
+    let is_initialize = matches!(
+        request,
+        ClientJsonRpcMessage::Request(request)
+            if matches!(&request.request, ClientRequest::InitializeRequest(_))
+    );
+    if !is_initialize {
+        return None;
+    }
+    session_header
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
+
+/// Finishes an `initialize` POST whose response issued `issued_session`. Every
+/// outcome the handshake cannot use keeps the session ID in
+/// [`StreamableHttpError::UnusableInitializeResponse`], so the worker can
+/// delete the session before it reports the failure. That covers every error,
+/// whatever its cause, and an `Accepted` (202 or 204) reply, which carries no
+/// `InitializeResult`.
+pub(super) fn keep_initialize_session<E: std::error::Error + Send + Sync + 'static>(
+    issued_session: Option<String>,
+    result: Result<StreamableHttpPostResponse, StreamableHttpError<E>>,
+) -> Result<StreamableHttpPostResponse, StreamableHttpError<E>> {
+    let Some(session_id) = issued_session else {
+        return result;
+    };
+    let error = match result {
+        Ok(StreamableHttpPostResponse::Accepted) => {
+            // The same error the handshake reports for an `Accepted` reply.
+            StreamableHttpError::UnexpectedServerResponse("expect initialized, accepted".into())
+        }
+        Err(error) => error,
+        Ok(response) => return Ok(response),
+    };
+    Err(StreamableHttpError::UnusableInitializeResponse {
+        session_id,
+        error: Box::new(error),
+    })
 }
 
 /// Convert a sessionless discovery rejection into a response the lifecycle

@@ -228,6 +228,24 @@ pub enum StreamableHttpError<E: std::error::Error + Send + Sync + 'static> {
     UnexpectedEndOfStream,
     #[error("unexpected server response: {0}")]
     UnexpectedServerResponse(Cow<'static, str>),
+    /// The server answered `initialize` with a session ID, but the client could
+    /// not use the reply: it was a 202 or 204, an error status, a body that
+    /// failed to read, was too large, or did not parse, or a content type that
+    /// was neither JSON nor SSE. The server may already hold that session.
+    /// A 401 or 403 with a `WWW-Authenticate` challenge is not wrapped, so an
+    /// auth layer still sees [`AuthRequired`](Self::AuthRequired) and
+    /// [`InsufficientScope`](Self::InsufficientScope) directly.
+    ///
+    /// A [`StreamableHttpClient`] returns this so the transport can delete the
+    /// session. The transport then reports `error` itself, so callers of the
+    /// transport never see this variant.
+    // A plain `{error}` makes thiserror bound `Box<Self>: Display`, which
+    // recurses; format through a function instead.
+    #[error(fmt = fmt_unusable_initialize_response)]
+    UnusableInitializeResponse {
+        session_id: String,
+        error: Box<StreamableHttpError<E>>,
+    },
     /// A non-streaming HTTP response exceeded the client's byte limit.
     #[error("HTTP response body exceeded the maximum size of {max_size} bytes")]
     ResponseBodyTooLarge { max_size: usize },
@@ -267,7 +285,47 @@ pub enum StreamableHttpError<E: std::error::Error + Send + Sync + 'static> {
     ControlRequestTimeout,
 }
 
+/// Shows only the inner error: the session ID is cleanup state, not part of
+/// what went wrong.
+fn fmt_unusable_initialize_response<E: std::error::Error + Send + Sync + 'static>(
+    _session_id: &String,
+    error: &StreamableHttpError<E>,
+    f: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    std::fmt::Display::fmt(error, f)
+}
+
+/// Whether the client's handshake accepts `reply` as the answer to the
+/// `initialize` request `request`: a success with the same id whose result is
+/// an `InitializeResult`. The handshake stops on any other reply, so the worker
+/// must delete the session the server issued before it forwards that reply.
+fn is_accepted_initialize_reply(
+    request: Option<&ClientJsonRpcMessage>,
+    reply: &ServerJsonRpcMessage,
+) -> bool {
+    let Some(ClientJsonRpcMessage::Request(request)) = request else {
+        return false;
+    };
+    matches!(
+        reply,
+        ServerJsonRpcMessage::Response(response)
+            if request.id.matches_response_id(&response.id)
+                && matches!(response.result, ServerResult::InitializeResult(_))
+    )
+}
 impl<E: std::error::Error + Send + Sync + 'static> StreamableHttpError<E> {
+    /// Splits off the session ID the server issued with an `initialize` reply
+    /// the client could not use, and returns the error to report. The caller
+    /// must delete that session.
+    pub(crate) fn take_initialize_session(self) -> (Option<Arc<str>>, Self) {
+        match self {
+            Self::UnusableInitializeResponse { session_id, error } => {
+                (Some(Arc::from(session_id)), *error)
+            }
+            error => (None, error),
+        }
+    }
+
     /// The `WWW-Authenticate` challenge carried by this error, when the
     /// server answered 401 ([`AuthRequired`](Self::AuthRequired)) or 403
     /// ([`InsufficientScope`](Self::InsufficientScope)). Feed it to
@@ -312,6 +370,17 @@ impl std::fmt::Debug for StreamableHttpPostResponse {
 }
 
 impl StreamableHttpPostResponse {
+    /// The `Mcp-Session-Id` the server sent with this response, if any.
+    ///
+    /// Read it before parsing the body: parsing consumes the response, and
+    /// on failure the server may already have created this session.
+    pub(crate) fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::Json(_, session_id) | Self::Sse(_, session_id) => session_id.as_deref(),
+            Self::Accepted => None,
+        }
+    }
+
     pub async fn expect_initialized<E>(
         self,
     ) -> Result<(ServerJsonRpcMessage, Option<String>), StreamableHttpError<E>>
@@ -632,6 +701,109 @@ struct SessionCleanupInfo<C> {
     session_id: Arc<str>,
     auth_header: Option<String>,
     protocol_headers: HashMap<HeaderName, HeaderValue>,
+}
+
+impl<C: StreamableHttpClient> SessionCleanupInfo<C> {
+    /// Builds the cleanup state for any session the server issues in reply
+    /// to a request sent with these credentials and headers.
+    ///
+    /// The result owns its captures: `C` need not be `Sync`, so a borrowing
+    /// closure held across an await would make the worker future `!Send`.
+    fn issuer(
+        client: C,
+        uri: Arc<str>,
+        auth_header: Option<String>,
+        protocol_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> impl Fn(Arc<str>) -> Self {
+        move |session_id| Self {
+            client: client.clone(),
+            uri: uri.clone(),
+            session_id,
+            auth_header: auth_header.clone(),
+            protocol_headers: protocol_headers.clone(),
+        }
+    }
+
+    /// Sends the session DELETE, giving up after `SESSION_CLEANUP_TIMEOUT`.
+    ///
+    /// Failures are only logged: the worker is already shutting down and
+    /// has no caller left to report them to.
+    async fn delete(self) {
+        self.delete_by(tokio::time::Instant::now() + SESSION_CLEANUP_TIMEOUT)
+            .await
+    }
+
+    /// Sends the session DELETE, giving up at `deadline`.
+    async fn delete_by(self, deadline: tokio::time::Instant) {
+        let session_id = self.session_id.clone();
+        match tokio::time::timeout_at(
+            deadline,
+            self.client.delete_session(
+                self.uri,
+                self.session_id,
+                self.auth_header,
+                self.protocol_headers,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {
+                tracing::info!(session_id = session_id.as_ref(), "delete session success")
+            }
+            Ok(Err(StreamableHttpError::ServerDoesNotSupportDeleteSession)) => {
+                tracing::info!(
+                    session_id = session_id.as_ref(),
+                    "server doesn't support delete session"
+                )
+            }
+            Ok(Err(e)) => {
+                tracing::error!(
+                    session_id = session_id.as_ref(),
+                    "fail to delete session: {e}"
+                );
+            }
+            Err(_elapsed) => {
+                tracing::warn!(
+                    session_id = session_id.as_ref(),
+                    "session cleanup timed out"
+                );
+            }
+        }
+    }
+}
+
+/// The session the server issued with its reply to an `initialize` POST,
+/// whether or not the client can use that reply.
+fn issued_initialize_session<E: std::error::Error + Send + Sync + 'static>(
+    result: &Result<StreamableHttpPostResponse, StreamableHttpError<E>>,
+) -> Option<Arc<str>> {
+    match result {
+        Ok(response) => response.session_id().map(Arc::from),
+        Err(StreamableHttpError::UnusableInitializeResponse { session_id, .. }) => {
+            Some(Arc::from(session_id.as_str()))
+        }
+        Err(_) => None,
+    }
+}
+
+/// Finishes an `initialize` POST that the worker stopped waiting for because
+/// it was cancelled. The server may already have created a session whose ID
+/// is still in the unread response, so the POST may run on until `deadline`.
+/// Any session its response issued is then deleted by the same deadline. The
+/// whole cleanup stays within one `SESSION_CLEANUP_TIMEOUT`, as `close()`
+/// already does.
+async fn abandon_initialize_post<C: StreamableHttpClient>(
+    post: impl Future<Output = Result<StreamableHttpPostResponse, StreamableHttpError<C::Error>>>,
+    deadline: tokio::time::Instant,
+    cleanup: impl FnOnce(Arc<str>) -> SessionCleanupInfo<C>,
+) {
+    let Ok(result) = tokio::time::timeout_at(deadline, post).await else {
+        tracing::warn!("initialize response did not arrive before the cleanup deadline");
+        return;
+    };
+    if let Some(session_id) = issued_initialize_session(&result) {
+        cleanup(session_id).delete_by(deadline).await;
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1083,7 +1255,14 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
     /// `(session_id, protocol_headers)` pair.  The init result message is **not**
     /// forwarded to the handler because the handler already processed the original
     /// initialization. If the server answers the initialize with a JSON-RPC error,
-    /// returns an error without sending `notifications/initialized`.
+    /// or with any reply the startup handshake would reject (a wrong id, or a
+    /// result that is not an `InitializeResult`), returns an error without
+    /// sending `notifications/initialized`.
+    ///
+    /// The server may create the replacement session before recovery fails, or
+    /// before the recovery timeout drops this future. Whenever a session has
+    /// been issued but not handed back, `issued` holds it, so the caller can
+    /// delete it after an error, a timeout or a cancellation alike.
     async fn perform_reinitialization(
         client: C,
         saved_init_request: ClientJsonRpcMessage,
@@ -1091,6 +1270,7 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
         response_limits: StreamableHttpResponseLimits,
+        issued: &mut Option<SessionCleanupInfo<C>>,
     ) -> Result<
         (
             Option<Arc<str>>,
@@ -1099,26 +1279,58 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         ),
         StreamableHttpError<C::Error>,
     > {
-        let (init_msg, new_session_id_str) = client
+        // Owns its captures: `C` need not be `Sync`, so a borrowing closure
+        // held across an await would make the worker future `!Send`.
+        let issue = {
+            let (client, uri, auth_header) = (client.clone(), uri.clone(), auth_header.clone());
+            move |session_id: Arc<str>, protocol_headers| SessionCleanupInfo {
+                client: client.clone(),
+                uri: uri.clone(),
+                session_id,
+                auth_header: auth_header.clone(),
+                protocol_headers,
+            }
+        };
+
+        let response = match client
             .post_message_with_response_limits(
                 uri.clone(),
-                saved_init_request,
+                saved_init_request.clone(),
                 None,
                 auth_header.clone(),
                 custom_headers.clone(),
                 response_limits,
             )
-            .await?
-            .expect_initialized::<C::Error>()
-            .await?;
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                let (session_id, error) = error.take_initialize_session();
+                *issued = session_id.map(|session_id| issue(session_id, custom_headers.clone()));
+                return Err(error);
+            }
+        };
+        let new_session_id: Option<Arc<str>> = response.session_id().map(Arc::from);
+        *issued = new_session_id
+            .clone()
+            .map(|session_id| issue(session_id, custom_headers.clone()));
+        let (init_msg, _) = response.expect_initialized::<C::Error>().await?;
         if let ServerJsonRpcMessage::Error(error) = init_msg {
             return Err(StreamableHttpError::ReinitializationFailed(error.error));
         }
-
-        let new_session_id: Option<Arc<str>> = new_session_id_str.map(|s| Arc::from(s.as_str()));
+        // Adopt only a reply the startup handshake would accept; `issued`
+        // still holds the session, so the caller deletes it.
+        if !is_accepted_initialize_reply(Some(&saved_init_request), &init_msg) {
+            return Err(StreamableHttpError::UnexpectedServerResponse(
+                "re-initialize reply is not an InitializeResult for the request".into(),
+            ));
+        }
 
         let (negotiated_version, new_protocol_headers) =
             negotiate_version_headers(&init_msg, custom_headers);
+        if let Some(cleanup) = issued {
+            cleanup.protocol_headers = new_protocol_headers.clone();
+        }
 
         let initialized_notification = ClientJsonRpcMessage::notification(
             ClientNotification::InitializedNotification(InitializedNotification {
@@ -1145,6 +1357,8 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
             .await?
             .expect_accepted_or_json::<C::Error>()?;
 
+        // The worker now owns the session; it is no longer a leftover.
+        *issued = None;
         Ok((new_session_id, negotiated_version, new_protocol_headers))
     }
 }
@@ -1209,26 +1423,82 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                 &empty_tool_cache,
             )
         };
-        let (message, session_id) = match self
-            .client
-            .post_message_with_response_limits(
-                config.uri.clone(),
-                startup_request,
-                None,
-                config.auth_header.clone(),
-                bootstrap_headers.clone(),
-                config.response_limits(),
-            )
-            .await
-        {
+        let startup_cleanup = SessionCleanupInfo::issuer(
+            self.client.clone(),
+            config.uri.clone(),
+            config.auth_header.clone(),
+            bootstrap_headers.clone(),
+        );
+        let mut startup_post = std::pin::pin!(self.client.post_message_with_response_limits(
+            config.uri.clone(),
+            startup_request,
+            None,
+            config.auth_header.clone(),
+            bootstrap_headers.clone(),
+            config.response_limits(),
+        ));
+        // Nothing waits on a cancelled startup, but a legacy server may already
+        // have created a session, so let the POST finish within the cleanup
+        // budget and delete whatever it issued.
+        let startup_result = tokio::select! {
+            result = startup_post.as_mut() => result,
+            _ = transport_task_ct.cancelled() => {
+                if is_legacy_startup {
+                    abandon_initialize_post(
+                        startup_post,
+                        tokio::time::Instant::now() + SESSION_CLEANUP_TIMEOUT,
+                        startup_cleanup,
+                    )
+                    .await;
+                }
+                return Err(WorkerQuitReason::Cancelled);
+            }
+        };
+        let (message, session_id) = match startup_result {
             Ok(res) => {
                 let _ = responder.send(Ok(()));
-                res.expect_initialized::<C::Error>().await.map_err(
-                    WorkerQuitReason::fatal_context("process initialize response"),
-                )?
+                // A legacy server creates the session before we parse its reply,
+                // so an unusable body still leaves a session to delete.
+                let raw_session_id: Option<Arc<str>> = if is_legacy_startup {
+                    res.session_id().map(Arc::from)
+                } else {
+                    None
+                };
+                let initialized = tokio::select! {
+                    initialized = res.expect_initialized::<C::Error>() => initialized,
+                    // An SSE reply may never send the result; stop waiting when
+                    // the transport is dropped or cancelled.
+                    _ = transport_task_ct.cancelled() => {
+                        if let Some(session_id) = raw_session_id {
+                            startup_cleanup(session_id).delete().await;
+                        }
+                        return Err(WorkerQuitReason::Cancelled);
+                    }
+                };
+                match initialized {
+                    Ok(initialized) => initialized,
+                    Err(error) => {
+                        if let Some(session_id) = raw_session_id {
+                            startup_cleanup(session_id).delete().await;
+                        }
+                        return Err(WorkerQuitReason::fatal(
+                            error,
+                            "process initialize response",
+                        ));
+                    }
+                }
             }
+
             Err(err) => {
+                // A client that reads the body itself reports the session ID
+                // of an unusable initialize reply in the error. Delete it before
+                // reporting, so a caller that exits on the error cannot cut the
+                // DELETE short.
+                let (raw_session_id, err) = err.take_initialize_session();
                 let msg = format!("{:?}", err);
+                if let Some(session_id) = raw_session_id.filter(|_| is_legacy_startup) {
+                    startup_cleanup(session_id).delete().await;
+                }
                 let _ = responder.send(Err(err));
                 return Err(WorkerQuitReason::fatal(
                     StreamableHttpError::TransportChannelClosed,
@@ -1268,32 +1538,76 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
             protocol_headers: protocol_headers.clone(),
         });
 
-        context.send_to_handler(message).await?;
+        // Until the main loop starts, every exit must delete the session itself:
+        // the cleanup after the loop is not reached from here.
+        if is_legacy_startup && !is_accepted_initialize_reply(saved_init_request.as_ref(), &message)
+        {
+            // A JSON-RPC error, a reply with the wrong id, or a result that is
+            // not an `InitializeResult` ends startup, but the server may still
+            // have created a session. Delete it before reporting, so a caller
+            // that exits on the error cannot cut the DELETE short. Use the
+            // headers sent with initialize: the protocol version in a reply
+            // the handshake rejects is not ours to adopt. A server may answer
+            // a DELETE that carries it with 405, which the clients treat as
+            // success, and the session would leak.
+            if let Some(cleanup) = session_cleanup_info.take() {
+                startup_cleanup(cleanup.session_id).delete().await;
+            }
+        }
+        if let Err(quit) = context.send_to_handler(message).await {
+            if let Some(cleanup) = session_cleanup_info {
+                cleanup.delete().await;
+            }
+            return Err(quit);
+        }
         if is_legacy_startup {
-            let initialized_notification = context.recv_from_handler().await?;
+            // The handler stops here if it rejects the initialize result.
+            let initialized_notification = match context.recv_from_handler().await {
+                Ok(notification) => notification,
+                Err(quit) => {
+                    if let Some(cleanup) = session_cleanup_info {
+                        cleanup.delete().await;
+                    }
+                    return Err(quit);
+                }
+            };
             let initialized_headers = build_request_headers(
                 &protocol_headers,
                 &initialized_notification.message,
                 &tool_header_cache,
                 &negotiated_version,
             );
-            self.client
-                .post_message_with_response_limits(
-                    config.uri.clone(),
-                    initialized_notification.message,
-                    session_id.clone(),
-                    config.auth_header.clone(),
-                    initialized_headers,
-                    config.response_limits(),
-                )
-                .await
-                .map_err(WorkerQuitReason::fatal_context(
-                    "send initialized notification",
-                ))?
-                .expect_accepted_or_json::<C::Error>()
-                .map_err(WorkerQuitReason::fatal_context(
-                    "process initialized notification response",
-                ))?;
+            let initialized_post = self.client.post_message_with_response_limits(
+                config.uri.clone(),
+                initialized_notification.message,
+                session_id.clone(),
+                config.auth_header.clone(),
+                initialized_headers,
+                config.response_limits(),
+            );
+            let initialized = tokio::select! {
+                response = initialized_post => match response {
+                    Ok(response) => response.expect_accepted_or_json::<C::Error>().map_err(
+                        WorkerQuitReason::fatal_context(
+                            "process initialized notification response",
+                        ),
+                    ),
+                    Err(error) => Err(WorkerQuitReason::fatal(
+                        error,
+                        "send initialized notification",
+                    )),
+                },
+                // The session ID is already known, so the POST need not finish.
+                _ = transport_task_ct.cancelled() => Err(WorkerQuitReason::Cancelled),
+            };
+            if let Err(quit) = initialized {
+                // The handler is still waiting on this notification's responder,
+                // which is dropped only when this returns: after the DELETE.
+                if let Some(cleanup) = session_cleanup_info {
+                    cleanup.delete().await;
+                }
+                return Err(quit);
+            }
             let _ = initialized_notification.responder.send(Ok(()));
         }
         #[expect(
@@ -1356,10 +1670,12 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                 session_cancellation.cancel();
                 recovery_deadline = None;
                 recovery_requested = false;
+                // A session the server issued during a recovery that then failed,
+                // timed out or was cancelled. Held here, outside the timeout, so
+                // dropping the recovery future cannot lose it.
+                let mut issued_session = None;
                 let recovery = tokio::select! {
-                    _ = transport_task_ct.cancelled() => {
-                        break 'main_loop Err(WorkerQuitReason::Cancelled);
-                    }
+                    _ = transport_task_ct.cancelled() => None,
                     result = tokio::time::timeout(
                         config.session_recovery_timeout,
                         Self::perform_reinitialization(
@@ -1369,38 +1685,54 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                             config.auth_header.clone(),
                             config.custom_headers.clone(),
                             config.response_limits(),
+                            &mut issued_session,
                         ),
-                    ) => result.unwrap_or(Err(StreamableHttpError::SessionRecoveryTimeout)),
+                    ) => Some(result.unwrap_or(Err(StreamableHttpError::SessionRecoveryTimeout))),
+                };
+                if let Some(cleanup) = issued_session {
+                    cleanup.delete().await;
+                }
+                let Some(recovery) = recovery else {
+                    break 'main_loop Err(WorkerQuitReason::Cancelled);
                 };
                 match recovery {
                     Ok((new_session_id, new_version, new_headers)) => {
+                        // Adopt the new session first, so an exit below still
+                        // deletes it. The old one has already expired.
+                        session_cleanup_info =
+                            new_session_id.as_ref().map(|sid| SessionCleanupInfo {
+                                client: self.client.clone(),
+                                uri: config.uri.clone(),
+                                session_id: sid.clone(),
+                                auth_header: config.auth_header.clone(),
+                                protocol_headers: new_headers.clone(),
+                            });
                         streams.abort_all();
                         while streams.join_next().await.is_some() {}
                         request_stream_cancellations.clear();
-                        Self::drain_queued_stream_messages(
+                        if let Err(quit) = Self::drain_queued_stream_messages(
                             &mut sse_worker_rx,
                             &mut context,
                             &mut pending_stream_response_ids,
                             &mut tool_header_cache,
                             &negotiated_version,
                         )
-                        .await?;
-                        Self::fail_pending_responses_except_retries(
+                        .await
+                        {
+                            break 'main_loop Err(quit);
+                        }
+                        if let Err(quit) = Self::fail_pending_responses_except_retries(
                             &mut context,
                             &mut pending_stream_response_ids,
                             &recovery_posts,
                         )
-                        .await?;
+                        .await
+                        {
+                            break 'main_loop Err(quit);
+                        }
                         session_id = new_session_id;
                         negotiated_version = new_version;
                         protocol_headers = new_headers;
-                        session_cleanup_info = session_id.as_ref().map(|sid| SessionCleanupInfo {
-                            client: self.client.clone(),
-                            uri: config.uri.clone(),
-                            session_id: sid.clone(),
-                            auth_header: config.auth_header.clone(),
-                            protocol_headers: protocol_headers.clone(),
-                        });
                         // Do not send controls queued during recovery to the new session.
                         context.advance_control_generation();
                         session_cancellation = CancellationToken::new();
@@ -1616,36 +1948,99 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                         );
                         uses_modern_http = false;
 
-                        let response = self
-                            .client
-                            .post_message_with_response_limits(
+                        let fallback_cleanup = SessionCleanupInfo::issuer(
+                            self.client.clone(),
+                            config.uri.clone(),
+                            config.auth_header.clone(),
+                            config.custom_headers.clone(),
+                        );
+                        let mut fallback_post =
+                            std::pin::pin!(self.client.post_message_with_response_limits(
                                 config.uri.clone(),
                                 message,
                                 None,
                                 config.auth_header.clone(),
                                 config.custom_headers.clone(),
                                 config.response_limits(),
-                            )
-                            .await;
+                            ));
+                        // As on legacy startup: a cancelled fallback may still
+                        // have created a session, so let the POST finish within
+                        // the cleanup budget and delete whatever it issued.
+                        let response = tokio::select! {
+                            response = fallback_post.as_mut() => response,
+                            _ = transport_task_ct.cancelled() => {
+                                abandon_initialize_post(
+                                    fallback_post,
+                                    tokio::time::Instant::now() + SESSION_CLEANUP_TIMEOUT,
+                                    fallback_cleanup,
+                                )
+                                .await;
+                                break 'main_loop Err(WorkerQuitReason::Cancelled);
+                            }
+                        };
                         let response = match response {
                             Ok(response) => {
                                 let _ = responder.send(Ok(()));
                                 response
                             }
                             Err(error) => {
+                                // The worker keeps running so the handler can retry,
+                                // so delete the session now rather than at exit, and
+                                // before reporting so a caller that exits on the
+                                // error cannot cut the DELETE short.
+                                let (raw_session_id, error) = error.take_initialize_session();
+                                if let Some(session_id) = raw_session_id {
+                                    fallback_cleanup(session_id).delete().await;
+                                }
                                 let _ = responder.send(Err(error));
                                 continue;
                             }
                         };
-                        let (initialize_response, new_session_id) = response
-                            .expect_initialized::<C::Error>()
-                            .await
-                            .map_err(WorkerQuitReason::fatal_context(
-                                "process fallback initialize response",
-                            ))?;
+
+                        // A legacy server creates the session before we parse its
+                        // reply. Record it now so the cleanup after the loop deletes
+                        // it if parsing fails or the worker is cancelled.
+                        session_cleanup_info = response
+                            .session_id()
+                            .map(|session_id| fallback_cleanup(Arc::from(session_id)));
+                        let initialized = tokio::select! {
+                            initialized = response.expect_initialized::<C::Error>() => initialized,
+                            // An SSE reply may never send the result.
+                            _ = transport_task_ct.cancelled() => {
+                                break 'main_loop Err(WorkerQuitReason::Cancelled);
+                            }
+                        };
+                        let (initialize_response, new_session_id) = match initialized {
+                            Ok(initialized) => initialized,
+                            Err(error) => {
+                                break 'main_loop Err(WorkerQuitReason::fatal(
+                                    error,
+                                    "process fallback initialize response",
+                                ));
+                            }
+                        };
+
+                        // A JSON-RPC error, a reply with the wrong id, or a result
+                        // that is not an `InitializeResult` ends startup, but the
+                        // server may still have created a session. Delete it
+                        // before reporting, so a caller that exits on the error
+                        // cannot cut it short.
+                        if !is_accepted_initialize_reply(
+                            saved_init_request.as_ref(),
+                            &initialize_response,
+                        ) {
+                            if let Some(cleanup) = session_cleanup_info.take() {
+                                cleanup.delete().await;
+                            }
+                            if let Err(quit) = context.send_to_handler(initialize_response).await {
+                                break 'main_loop Err(quit);
+                            }
+                            continue;
+                        }
+
                         session_id = new_session_id.map(Arc::from);
                         if session_id.is_none() && !config.allow_stateless {
-                            return Err(WorkerQuitReason::fatal(
+                            break 'main_loop Err(WorkerQuitReason::fatal(
                                 StreamableHttpError::<C::Error>::MissingSessionIdInResponse,
                                 "process fallback initialize response",
                             ));
@@ -1662,7 +2057,9 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                                 auth_header: config.auth_header.clone(),
                                 protocol_headers: protocol_headers.clone(),
                             });
-                        context.send_to_handler(initialize_response).await?;
+                        if let Err(quit) = context.send_to_handler(initialize_response).await {
+                            break 'main_loop Err(quit);
+                        }
                         awaiting_fallback_initialized = true;
                         continue;
                     }
@@ -1776,13 +2173,16 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                             Ok(())
                         }
                         Ok(StreamableHttpPostResponse::Json(message, ..)) => {
-                            Self::forward_server_message(
+                            if let Err(quit) = Self::forward_server_message(
                                 &mut context,
                                 message,
                                 &mut tool_header_cache,
                                 &version,
                             )
-                            .await?;
+                            .await
+                            {
+                                break 'main_loop Err(quit);
+                            }
                             Ok(())
                         }
                         Ok(StreamableHttpPostResponse::Sse(stream, ..)) => {
@@ -1853,6 +2253,15 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                             );
                         }
                         awaiting_fallback_initialized = false;
+                    } else if awaiting_fallback_initialized && is_initialized_notification {
+                        // Startup failed after the server created the session.
+                        // Delete it before reporting, so a caller that exits on
+                        // the error cannot cut the DELETE short.
+                        if let Some(cleanup) = session_cleanup_info.take() {
+                            cleanup.delete().await;
+                        }
+                        session_id = None;
+                        awaiting_fallback_initialized = false;
                     }
                     let _ = responder.send(send_result);
                 }
@@ -1879,14 +2288,17 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                     let session_expired =
                         matches!(&result, Err(StreamableHttpError::SessionExpired));
                     if let Some(request_id) = request_id {
-                        Self::drain_queued_stream_messages(
+                        if let Err(quit) = Self::drain_queued_stream_messages(
                             &mut sse_worker_rx,
                             &mut context,
                             &mut pending_stream_response_ids,
                             &mut tool_header_cache,
                             &negotiated_version,
                         )
-                        .await?;
+                        .await
+                        {
+                            break 'main_loop Err(quit);
+                        }
                         let cancelled = request_stream_cancellations
                             .remove(&request_id)
                             .is_some_and(|registration| registration.token().is_cancelled());
@@ -1901,12 +2313,15 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                                     "streamable HTTP response stream closed before its final response",
                                 )
                             };
-                            context
+                            if let Err(quit) = context
                                 .send_to_handler(ServerJsonRpcMessage::error(
                                     error,
                                     Some(request_id),
                                 ))
-                                .await?;
+                                .await
+                            {
+                                break 'main_loop Err(quit);
+                            }
                         }
                     }
                     if session_expired
@@ -1943,46 +2358,8 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
         streams.abort_all();
 
         // Cleanup session before returning (ensures close() waits for session deletion)
-        // Use a timeout to prevent indefinite hangs if the server is unresponsive
         if let Some(cleanup) = session_cleanup_info {
-            let cleanup_session_id = cleanup.session_id.clone();
-            match tokio::time::timeout(
-                SESSION_CLEANUP_TIMEOUT,
-                cleanup.client.delete_session(
-                    cleanup.uri,
-                    cleanup.session_id,
-                    cleanup.auth_header,
-                    cleanup.protocol_headers,
-                ),
-            )
-            .await
-            {
-                Ok(Ok(_)) => {
-                    tracing::info!(
-                        session_id = cleanup_session_id.as_ref(),
-                        "delete session success"
-                    )
-                }
-                Ok(Err(StreamableHttpError::ServerDoesNotSupportDeleteSession)) => {
-                    tracing::info!(
-                        session_id = cleanup_session_id.as_ref(),
-                        "server doesn't support delete session"
-                    )
-                }
-                Ok(Err(e)) => {
-                    tracing::error!(
-                        session_id = cleanup_session_id.as_ref(),
-                        "fail to delete session: {e}"
-                    );
-                }
-                Err(_elapsed) => {
-                    tracing::warn!(
-                        session_id = cleanup_session_id.as_ref(),
-                        "session cleanup timed out after {:?}",
-                        SESSION_CLEANUP_TIMEOUT
-                    );
-                }
-            }
+            cleanup.delete().await;
         }
 
         loop_result
