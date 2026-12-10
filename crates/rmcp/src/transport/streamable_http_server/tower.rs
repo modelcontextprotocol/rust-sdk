@@ -2535,15 +2535,18 @@ where
 
     /// Build the peer info that a stateless request has no handshake to supply.
     ///
-    /// `initialize` carries it in its params. Other requests carry the protocol
-    /// version in a header and the client's identity and capabilities in `_meta`;
-    /// defaults fill in whatever is missing.
+    /// `initialize` carries it in its params, minus the client's `_meta`. Other
+    /// requests carry the protocol version in a header and the client's identity
+    /// and capabilities in `_meta`; defaults fill in whatever is missing.
     fn peer_info_for_stateless_request(
         request: &crate::model::JsonRpcRequest<ClientRequest>,
         headers: &HeaderMap,
     ) -> Option<InitializeRequestParams> {
         if let ClientRequest::InitializeRequest(init) = &request.request {
-            return Some(init.params.clone());
+            return Some(InitializeRequestParams {
+                meta: None,
+                ..init.params.clone()
+            });
         }
         let protocol_version = headers
             .get(HEADER_MCP_PROTOCOL_VERSION)

@@ -92,15 +92,17 @@ async fn spawn_server() -> (reqwest::Client, String, Captured, CancellationToken
 }
 
 #[tokio::test]
-async fn stateless_initialize_exposes_client_info_from_params() {
+async fn stateless_initialize_exposes_client_info_without_meta() {
     let (client, url, captured, ct) = spawn_server().await;
 
     let params = json!({
+        "_meta": {"secret": "do-not-log"},
         "protocolVersion": "2025-06-18",
         "capabilities": {"roots": {}},
         "clientInfo": {"name": "init-client", "version": "1.2.3"}
     });
-    let expected: InitializeRequestParams = serde_json::from_value(params.clone()).unwrap();
+    let mut expected: InitializeRequestParams = serde_json::from_value(params.clone()).unwrap();
+    expected.meta = None;
 
     client
         .post(&url)
