@@ -171,4 +171,29 @@ pub trait SessionManager: Send + Sync + 'static {
     fn event_store(&self) -> Option<Arc<dyn EventStore>> {
         None
     }
+
+    /// Create a new session using the calling service's default SSE priming
+    /// retry interval when the session manager has not been configured with an
+    /// explicit override.
+    ///
+    /// Defaults to [`SessionManager::create_session`].
+    fn create_session_with_default_sse_retry(
+        &self,
+        _default_sse_retry: Option<std::time::Duration>,
+    ) -> impl Future<Output = Result<(SessionId, Self::Transport), Self::Error>> + Send {
+        self.create_session()
+    }
+
+    /// Restore a previously-known session from external state using the calling
+    /// service's default SSE priming retry interval when the session manager
+    /// has not been configured with an explicit override.
+    ///
+    /// Defaults to [`SessionManager::restore_session`].
+    fn restore_session_with_default_sse_retry(
+        &self,
+        id: SessionId,
+        _default_sse_retry: Option<std::time::Duration>,
+    ) -> impl Future<Output = Result<RestoreOutcome<Self::Transport>, Self::Error>> + Send {
+        self.restore_session(id)
+    }
 }

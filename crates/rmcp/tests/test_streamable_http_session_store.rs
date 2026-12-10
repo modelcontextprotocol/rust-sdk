@@ -457,3 +457,118 @@ async fn test_no_session_created_at_latest_protocol_version() -> anyhow::Result<
 
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Test 5 — a session restored from the store inherits the restoring
+// service's `sse_retry` for request-wise priming (not the manager default).
+// ---------------------------------------------------------------------------
+
+fn spawn_server_with_sse_retry(
+    session_store: Arc<dyn SessionStore>,
+    sse_retry: Option<std::time::Duration>,
+    ct: &CancellationToken,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let svc = StreamableHttpService::new(
+        || Ok(Calculator::new()),
+        Arc::new(LocalSessionManager::default()),
+        {
+            let mut cfg = StreamableHttpServerConfig::default();
+            cfg.legacy_session_mode = true;
+            cfg.sse_keep_alive = None;
+            cfg.sse_retry = sse_retry;
+            cfg.cancellation_token = ct.child_token();
+            cfg.session_store = Some(session_store);
+            cfg
+        },
+    );
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let addr = std_listener.local_addr().unwrap();
+    let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+    let router = axum::Router::new().route_service("/mcp", svc);
+    let handle = tokio::spawn({
+        let ct = ct.clone();
+        async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async move { ct.cancelled_owned().await })
+                .await;
+        }
+    });
+    (addr, handle)
+}
+
+#[tokio::test]
+async fn test_restored_session_inherits_service_sse_retry() -> anyhow::Result<()> {
+    let http = reqwest::Client::new();
+
+    for (sse_retry, expected) in [
+        (
+            Some(std::time::Duration::from_millis(7500)),
+            Some("retry: 7500"),
+        ),
+        (None, None),
+    ] {
+        let store: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
+
+        // Instance A (default retry) creates the session and persists it.
+        let ct_a = CancellationToken::new();
+        let (addr_a, srv_a) = spawn_server(
+            Some(store.clone()),
+            Arc::new(LocalSessionManager::default()),
+            &ct_a,
+        );
+        let init_resp = http
+            .post(format!("http://{addr_a}/mcp"))
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .body(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#)
+            .send()
+            .await?;
+        assert_eq!(init_resp.status(), 200);
+        let session_id = init_resp.headers()["mcp-session-id"].to_str()?.to_owned();
+        http.post(format!("http://{addr_a}/mcp"))
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .header("mcp-session-id", &session_id)
+            .header("Mcp-Protocol-Version", "2025-06-18")
+            .body(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .send()
+            .await?;
+        ct_a.cancel();
+        srv_a.await?;
+
+        // Instance B restores it with its own `sse_retry`.
+        let ct_b = CancellationToken::new();
+        let (addr_b, srv_b) = spawn_server_with_sse_retry(store.clone(), sse_retry, &ct_b);
+        let body = http
+            .post(format!("http://{addr_b}/mcp"))
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .header("mcp-session-id", &session_id)
+            .header("Mcp-Protocol-Version", "2025-06-18")
+            .body(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+            .send()
+            .await?
+            .text()
+            .await?;
+        assert!(
+            body.contains("\"tools\""),
+            "restored session must answer tools/list: {body}"
+        );
+        match expected {
+            Some(retry) => assert!(
+                body.contains(retry),
+                "restored session must prime with the restoring service's sse_retry ({retry}): {body}"
+            ),
+            None => assert!(
+                !body.contains("retry:"),
+                "restored session must not prime when the restoring service sets sse_retry = None: {body}"
+            ),
+        }
+
+        ct_b.cancel();
+        srv_b.await?;
+    }
+
+    Ok(())
+}
