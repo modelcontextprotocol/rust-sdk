@@ -347,8 +347,11 @@ pub(crate) fn validate_request_headers(
         return Ok(());
     };
     let params = request.get("params");
+    // Mcp-Method is required on requests; the spec leaves notifications undefined.
+    let is_notification = request.get("id").is_none();
 
     match header_str(headers, HEADER_MCP_METHOD)? {
+        None if is_notification => {}
         None => return Err("missing required Mcp-Method header".to_owned()),
         Some(value) if value != method => {
             return Err(format!(
@@ -1061,6 +1064,24 @@ mod tests {
         fn rejects_missing_method() {
             let headers = header_map(&[("Mcp-Name", "deploy")]);
             assert!(validate_request_headers(&headers, &tools_call_request(), None).is_err());
+        }
+
+        #[test]
+        fn accepts_notification_without_method() {
+            let notification = json!({
+                "jsonrpc": "2.0", "method": "notifications/cancelled",
+                "params": { "requestId": 1 }
+            });
+            assert!(validate_request_headers(&HeaderMap::new(), &notification, None).is_ok());
+            let headers = header_map(&[("Mcp-Method", "notifications/cancelled")]);
+            assert!(validate_request_headers(&headers, &notification, None).is_ok());
+        }
+
+        #[test]
+        fn rejects_notification_method_mismatch() {
+            let notification = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled" });
+            let headers = header_map(&[("Mcp-Method", "tools/list")]);
+            assert!(validate_request_headers(&headers, &notification, None).is_err());
         }
 
         #[test]
