@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - *(transport)* the service loop may now drop a `Transport::send` future before it completes while the session continues (a pending progress write of a request the peer cancelled); a transport must not leave a partial message on the wire when its send future is dropped ([#1549](https://github.com/modelcontextprotocol/rust-sdk/pull/1549))
+- *(transport)* `StreamableHttpServerConfig::sse_retry`, including `None`, now also governs request-wise SSE priming for sessions created or restored through `LocalSessionManager`, unless overridden with `SessionConfig::with_sse_retry`; previously request-wise streams always primed with the 3000 ms default ([#1608](https://github.com/modelcontextprotocol/rust-sdk/pull/1608))
 
 ## [3.12.1](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.12.0...rmcp-v3.12.1) - 2026-12-02
 
