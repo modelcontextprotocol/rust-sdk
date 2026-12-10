@@ -567,3 +567,57 @@ async fn test_delete_reaches_session_held_only_by_the_store() -> anyhow::Result<
     server_b.await?;
     Ok(())
 }
+
+/// A store whose backend is down: every `load` fails.
+struct FailingLoadSessionStore;
+
+#[async_trait::async_trait]
+impl SessionStore for FailingLoadSessionStore {
+    async fn load(&self, _session_id: &str) -> Result<Option<SessionState>, SessionStoreError> {
+        Err("store backend unavailable".into())
+    }
+
+    async fn store(
+        &self,
+        _session_id: &str,
+        _state: &SessionState,
+    ) -> Result<(), SessionStoreError> {
+        Ok(())
+    }
+
+    async fn delete(&self, _session_id: &str) -> Result<(), SessionStoreError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_delete_answers_500_when_the_store_load_fails() -> anyhow::Result<()> {
+    let http = reqwest::Client::new();
+    let ct = CancellationToken::new();
+    let (addr, server) = spawn_server(
+        Some(Arc::new(FailingLoadSessionStore)),
+        Arc::new(LocalSessionManager::default()),
+        &ct,
+    );
+
+    // The local manager has no such session, so the handler asks the store,
+    // which cannot answer. That is a server error, not a 404.
+    let response = http
+        .delete(format!("http://{addr}/mcp"))
+        .header("mcp-session-id", "held-by-another-instance")
+        .send()
+        .await?;
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let body = response.text().await?;
+    assert!(
+        body.contains("load session") && body.contains("store backend unavailable"),
+        "unexpected body: {body}"
+    );
+
+    ct.cancel();
+    server.await?;
+    Ok(())
+}
