@@ -1882,6 +1882,7 @@ See [Oauth_support](docs/OAUTH_SUPPORT.md) for details.
 
 - [rmcp-actix-web](https://gitlab.com/lx-industries/rmcp-actix-web) - An `actix_web` backend for `rmcp`
 - [rmcp-apps](https://gitlab.com/lx-industries/rmcp-apps) - Typed MCP Apps extension (`io.modelcontextprotocol/ui`) for `rmcp`
+- [rmcp-codemode](https://github.com/driftcell/rmcp-codemode) - Code Mode middleware for `rmcp` with BM25F tool search, `.d.ts` generation, and sandboxed QuickJS execution
 - [rmcp-openapi](https://gitlab.com/lx-industries/rmcp-openapi) - Transform OpenAPI definition endpoints into MCP tools
 
 ### Built with `rmcp`
