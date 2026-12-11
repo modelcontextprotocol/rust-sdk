@@ -654,7 +654,7 @@ async fn interrupted_post_session_expired_reinitializes_and_restarts_listener() 
     harness.finish().await
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn stream_recovery_pauses_new_posts_until_the_replacement_session_is_ready()
 -> anyhow::Result<()> {
     let harness = Harness::start_with(
