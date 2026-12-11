@@ -2480,12 +2480,12 @@ where
         max_rounds: usize,
     ) -> Result<CallToolResult, ServiceError> {
         let mut state_only_rounds = 0usize;
-        for _round in 0..max_rounds {
+        for round in 0..max_rounds {
             match self.peer.call_tool_once(params.clone()).await? {
                 CallToolResponse::Complete(result) => return Ok(result),
                 CallToolResponse::InputRequired(result) => {
                     let (input_responses, request_state) = self
-                        .prepare_input_required_retry(result, &mut state_only_rounds)
+                        .prepare_mrtr_retry(result, &mut state_only_rounds, round, max_rounds)
                         .await?;
                     params.input_responses = input_responses;
                     params.request_state = request_state;
@@ -2529,12 +2529,12 @@ where
         max_rounds: usize,
     ) -> Result<GetPromptResult, ServiceError> {
         let mut state_only_rounds = 0usize;
-        for _round in 0..max_rounds {
+        for round in 0..max_rounds {
             match self.peer.get_prompt_once(params.clone()).await? {
                 GetPromptResponse::Complete(result) => return Ok(result),
                 GetPromptResponse::InputRequired(result) => {
                     let (input_responses, request_state) = self
-                        .prepare_input_required_retry(result, &mut state_only_rounds)
+                        .prepare_mrtr_retry(result, &mut state_only_rounds, round, max_rounds)
                         .await?;
                     params.input_responses = input_responses;
                     params.request_state = request_state;
@@ -2575,12 +2575,12 @@ where
         max_rounds: usize,
     ) -> Result<ReadResourceResult, ServiceError> {
         let mut state_only_rounds = 0usize;
-        for _round in 0..max_rounds {
+        for round in 0..max_rounds {
             match self.peer.read_resource_once(params.clone()).await? {
                 ReadResourceResponse::Complete(result) => return Ok(result),
                 ReadResourceResponse::InputRequired(result) => {
                     let (input_responses, request_state) = self
-                        .prepare_input_required_retry(result, &mut state_only_rounds)
+                        .prepare_mrtr_retry(result, &mut state_only_rounds, round, max_rounds)
                         .await?;
                     params.input_responses = input_responses;
                     params.request_state = request_state;
@@ -2590,10 +2590,12 @@ where
         Err(ServiceError::InputRequiredRoundsExceeded { max_rounds })
     }
 
-    async fn prepare_input_required_retry(
+    async fn prepare_mrtr_retry(
         &self,
         result: InputRequiredResult,
         state_only_rounds: &mut usize,
+        round: usize,
+        max_rounds: usize,
     ) -> Result<(Option<InputResponses>, Option<String>), ServiceError> {
         let had_input_requests = result
             .input_requests
@@ -2601,6 +2603,9 @@ where
             .is_some_and(|requests| !requests.is_empty());
         if !had_input_requests && result.request_state.is_none() {
             return Err(ServiceError::UnexpectedResponse);
+        }
+        if round + 1 == max_rounds {
+            return Err(ServiceError::InputRequiredRoundsExceeded { max_rounds });
         }
 
         let responses = self
