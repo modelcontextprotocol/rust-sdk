@@ -31,11 +31,12 @@ use crate::{
         ServerConfig, ServerJsonRpcMessage, ServerResult,
     },
     service::{
-        NotificationContext, RequestContext, Service, negotiate_protocol_version,
-        serve_directly_with_ct, serve_server_with_ct, uses_legacy_lifecycle,
+        NotificationContext, RequestContext, RxJsonRpcMessage, Service, TxJsonRpcMessage,
+        negotiate_protocol_version, serve_directly_with_ct, serve_server_with_ct,
+        uses_legacy_lifecycle,
     },
     transport::{
-        OneshotTransport, TransportAdapterIdentity,
+        OneshotTransport, Transport, TransportAdapterIdentity,
         common::{
             http_header::{
                 EVENT_STREAM_MIME_TYPE, HEADER_LAST_EVENT_ID, HEADER_MCP_METHOD,
@@ -1520,6 +1521,47 @@ where
     }
 }
 
+/// A session transport that reports when its input ends.
+///
+/// The input ends when the session is over, for example because its worker
+/// quit. The serve loop then still waits for running handlers, so
+/// `spawn_session_worker` uses this signal to close the session without
+/// waiting for them.
+struct InputClosedSignal<T> {
+    transport: T,
+    input_closed: CancellationToken,
+}
+
+impl<T> Transport<RoleServer> for InputClosedSignal<T>
+where
+    T: Transport<RoleServer>,
+{
+    type Error = T::Error;
+
+    fn name() -> Cow<'static, str> {
+        T::name()
+    }
+
+    fn send(
+        &mut self,
+        item: TxJsonRpcMessage<RoleServer>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        self.transport.send(item)
+    }
+
+    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
+        let message = self.transport.receive().await;
+        if message.is_none() {
+            self.input_closed.cancel();
+        }
+        message
+    }
+
+    fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.transport.close()
+    }
+}
+
 /// Guard used inside [`StreamableHttpService::try_restore_from_store`].
 ///
 /// Ensures the `pending_restores` map entry is always cleaned up — even when
@@ -1744,8 +1786,13 @@ where
             .map(|tool| tool.input_schema)
     }
 
-    /// Spawn a task that runs `serve_server_with_ct` for the given session,
-    /// waits for it to finish, and then calls `close_session`.
+    /// Spawn a task that runs `serve_server_with_ct` for the given session and
+    /// calls `close_session` once the session is over.
+    ///
+    /// The session is over when its transport's input ends or the serve loop
+    /// finishes, whichever comes first. After the input ends, the serve loop
+    /// may still wait for running handlers; the session is closed before that
+    /// wait, so that requests to it get `404 Not Found` in the meantime.
     ///
     /// The session inherits the server's cancellation token so cancelling the
     /// server terminates stateful sessions as well as their response streams.
@@ -1766,30 +1813,49 @@ where
         M: SessionManager,
     {
         tokio::spawn(async move {
-            let svc = serve_server_with_ct::<S, M::Transport, _, TransportAdapterIdentity>(
-                service,
+            let input_closed = CancellationToken::new();
+            let transport = InputClosedSignal {
                 transport,
-                cancellation_token,
-            )
+                input_closed: input_closed.clone(),
+            };
+            let svc = serve_server_with_ct::<
+                S,
+                InputClosedSignal<M::Transport>,
+                _,
+                TransportAdapterIdentity,
+            >(service, transport, cancellation_token)
             .await;
+            let close_session = async {
+                let _ = session_manager
+                    .close_session(&session_id)
+                    .await
+                    .inspect_err(|e| {
+                        tracing::error!("Failed to close session {session_id}: {e}");
+                    });
+            };
             match svc {
                 Ok(svc) => {
                     if let Some(tx) = init_done_tx {
                         let _ = tx.send(());
                     }
-                    let _ = svc.waiting().await;
+                    let mut waiting = std::pin::pin!(svc.waiting());
+                    let input_closed = tokio::select! {
+                        _ = input_closed.cancelled() => true,
+                        _ = &mut waiting => false,
+                    };
+                    // Close the session exactly once. A second call after the
+                    // wait could close a session restored under the same ID.
+                    close_session.await;
+                    if input_closed {
+                        let _ = waiting.await;
+                    }
                 }
                 Err(e) => {
                     tracing::error!("Failed to serve session: {e}");
                     // Dropping init_done_tx (if Some) signals failure to the caller.
+                    close_session.await;
                 }
             }
-            let _ = session_manager
-                .close_session(&session_id)
-                .await
-                .inspect_err(|e| {
-                    tracing::error!("Failed to close session {session_id}: {e}");
-                });
         });
     }
 

@@ -108,8 +108,14 @@ pub trait SessionManager: Send + Sync + 'static {
     fn has_session(&self, id: &SessionId)
     -> impl Future<Output = Result<bool, Self::Error>> + Send;
 
-    /// Close and remove the session. Corresponds to an HTTP DELETE request
-    /// with `Mcp-Session-Id`.
+    /// Close and remove the session.
+    ///
+    /// The service calls this for an HTTP DELETE request with
+    /// `Mcp-Session-Id`, and when the session ends on its own, that is when
+    /// its [`Transport`](Self::Transport) stops yielding messages.
+    ///
+    /// In both cases request handlers of the session may still be running,
+    /// so an implementation must not rely on them having returned.
     fn close_session(&self, id: &SessionId)
     -> impl Future<Output = Result<(), Self::Error>> + Send;
 
