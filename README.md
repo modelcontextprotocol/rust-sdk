@@ -171,6 +171,12 @@ during startup, use `serve_with_ct()` with a `CancellationToken`. Tokio's stdin
 uses a blocking read that cannot be cancelled, so runtime shutdown may still wait
 for input or EOF; see [Tokio's stdin documentation](https://docs.rs/tokio/latest/tokio/io/fn.stdin.html).
 
+`serve()` puts no limit on the startup wait. A client can keep it pending by
+sending only requests that establish no lifecycle, such as `ping`. If the server
+accepts connections from peers you do not trust, wrap the call in
+`tokio::time::timeout` or cancel the token; both drop the transport. The
+Streamable HTTP server already limits this wait with `SessionConfig::init_timeout`.
+
 For example, build the counter server from the repository root, then let the
 MCP Inspector CLI launch it and list its tools:
 

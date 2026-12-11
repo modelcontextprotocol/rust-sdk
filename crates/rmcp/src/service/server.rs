@@ -457,6 +457,8 @@ impl<S: Service<RoleServer>> ServiceExt<RoleServer> for S {
     }
 }
 
+/// Serves `service` over `transport`; see [`ServiceExt::serve`] for how startup
+/// waits and how to bound it.
 pub async fn serve_server<S, T, E, A>(
     service: S,
     transport: T,
@@ -483,6 +485,8 @@ where
         .ok_or_else(|| ServerInitializeError::ConnectionClosed(context.to_string()))
 }
 
+/// Like [`serve_server`], but cancelling `ct` ends startup with
+/// [`ServerInitializeError::Cancelled`] or shuts down the running service.
 pub async fn serve_server_with_ct<S, T, E, A>(
     service: S,
     transport: T,

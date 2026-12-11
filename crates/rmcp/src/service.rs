@@ -411,6 +411,12 @@ pub trait ServiceExt<R: ServiceRole>: Service<R> + Sized {
     /// runs as a child process of an MCP client; starting it in a terminal with
     /// no protocol input leaves this future pending.
     ///
+    /// That wait has no limit of its own: a client that only sends requests
+    /// which establish no lifecycle, such as `ping`, keeps the future pending.
+    /// When the peer is untrusted, wrap the call in a deadline such as
+    /// [`tokio::time::timeout`] or cancel the token given to
+    /// [`Self::serve_with_ct`]. Either one drops the transport.
+    ///
     /// Once this returns, the service handles messages in the background and
     /// other asynchronous work can run. Use [`RunningService::waiting`] to wait
     /// for shutdown or [`RunningService::cancel`] to stop the running service.
