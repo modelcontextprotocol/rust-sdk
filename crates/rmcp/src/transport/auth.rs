@@ -1318,51 +1318,17 @@ fn is_https_url(value: &str) -> bool {
 
 /// Validate a Client ID Metadata Document URL before it is sent as the `client_id`.
 /// On top of [`is_https_url`], draft-ietf-oauth-client-id-metadata-document-00
-/// section 3 forbids a username or password, a fragment (an empty one included)
-/// and `.` or `..` path segments.
-///
-/// The `client_id` is sent as written, but URL parsing drops an empty userinfo
-/// (`https://@host/`) and removes dot segments, so those are checked on the raw
-/// string. Parsing also strips spaces, tabs and newlines, which could hide a dot
-/// segment from that check (`/.<TAB>./`), so values containing them are rejected.
+/// section 3 forbids a username or password, a fragment and `.` or `..` path
+/// segments. Requiring the URL as written to match its parsed form also rejects
+/// the empty userinfo and dot segments that parsing would silently remove.
 fn is_client_id_metadata_url(value: &str) -> bool {
-    let Ok(url) = Url::parse(value) else {
-        return false;
-    };
-    if value.contains(|c: char| c == ' ' || c.is_ascii_control()) {
-        return false;
-    }
-    let (authority, path) = split_raw_authority(value);
     is_https_url(value)
-        && url.username().is_empty()
-        && url.password().is_none()
-        && !authority.contains('@')
-        && url.fragment().is_none()
-        && !has_dot_segment(path)
-}
-
-/// Split `raw` after its scheme into the authority and everything after it, as
-/// written. As in URL parsing for `https`, any `/` or `\` after the scheme leads
-/// into the authority, which ends at the first `/`, `\`, `?` or `#`.
-fn split_raw_authority(raw: &str) -> (&str, &str) {
-    let after_scheme = raw.split_once(':').map_or(raw, |(_, rest)| rest);
-    let authority = after_scheme.trim_start_matches(['/', '\\']);
-    let end = authority
-        .find(['/', '\\', '?', '#'])
-        .unwrap_or(authority.len());
-    authority.split_at(end)
-}
-
-/// Whether `path` (which may be followed by a query or fragment), as written, has
-/// a `.` or `..` segment, counting the `%2e` and `\` forms that URL parsing treats
-/// the same way.
-fn has_dot_segment(path: &str) -> bool {
-    path.split(['?', '#'])
-        .next()
-        .unwrap_or_default()
-        .split(['/', '\\'])
-        .map(|segment| segment.to_ascii_lowercase().replace("%2e", "."))
-        .any(|segment| segment == "." || segment == "..")
+        && Url::parse(value).is_ok_and(|url| {
+            url.as_str() == value
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+        })
 }
 
 #[cfg(feature = "auth-client-credentials-jwt")]
@@ -4084,20 +4050,13 @@ impl AuthorizationSession {
             && supports_url_based_client_id
         {
             if !is_client_id_metadata_url(client_metadata_url) {
-                // keep a password in the rejected URL out of errors and logs
-                let mut shown = client_metadata_url.to_string();
-                if let Ok(mut url) = Url::parse(client_metadata_url)
-                    && url.password().is_some()
-                {
-                    let _ = url.set_password(None);
-                    shown = url.to_string();
-                }
                 return Err((
                     auth_manager,
-                    AuthError::RegistrationFailed(format!(
+                    AuthError::RegistrationFailed(
                         "client_metadata_url must be a valid HTTPS URL with a non-root pathname \
-                         and no username, password, fragment or dot segments, got: {shown}"
-                    )),
+                         and no username, password, fragment or dot segments"
+                            .to_string(),
+                    ),
                 ));
             }
             // SEP-991: URL-based Client IDs - use URL as client_id directly.
