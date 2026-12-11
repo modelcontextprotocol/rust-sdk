@@ -1024,7 +1024,7 @@ impl<T: DeserializeOwned> Decoder for JsonRpcMessageCodec<T> {
                     // Use compatibility handling function
                     let item = match try_parse_with_compatibility(line, "decode")? {
                         Some(item) => item,
-                        None => return Ok(None), // Skip non-standard message
+                        None => continue, // Skip non-standard message
                     };
                     return Ok(Some(item));
                 }
@@ -1289,6 +1289,38 @@ mod test {
         });
 
         assert!(should_ignore_notification(&notification, method));
+    }
+
+    #[test]
+    fn decode_returns_the_message_after_an_ignored_line() {
+        use crate::model::{ClientJsonRpcMessage, JsonRpcMessage};
+
+        let mut codec = JsonRpcMessageCodec::<ClientJsonRpcMessage>::default();
+        let mut buf = BytesMut::from(
+            &b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/custom\",\"params\":[1]}\n\
+               {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"[..],
+        );
+
+        let message = codec.decode(&mut buf).unwrap();
+
+        assert!(matches!(message, Some(JsonRpcMessage::Request(_))));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn decode_drains_only_ignored_lines() {
+        use crate::model::ClientJsonRpcMessage;
+
+        let mut codec = JsonRpcMessageCodec::<ClientJsonRpcMessage>::default();
+        let mut buf = BytesMut::from(
+            &b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/custom\",\"params\":[1]}\n\
+               {\"jsonrpc\":\"2.0\",\"method\":\"notifications/custom\",\"params\":[2]}\n"[..],
+        );
+
+        let message = codec.decode(&mut buf).unwrap();
+
+        assert!(message.is_none());
+        assert!(buf.is_empty());
     }
 
     #[test]
