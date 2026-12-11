@@ -78,10 +78,7 @@ impl<P: Serialize> Serialize for WithMeta<'_, P> {
         let mut rest_value =
             serde_json::to_value(&self._rest).map_err(serde::ser::Error::custom)?;
 
-        // CustomRequest and CustomNotification keep params as a raw Value.
-        // MCP params are objects, and the deserializer only accepts object
-        // params; a non-object payload cannot carry _meta either. Fail instead
-        // of silently sending an empty object the peer cannot read back.
+        // Raw Value params (CustomRequest, CustomNotification) must be objects.
         if !rest_value.is_object() && !rest_value.is_null() {
             return Err(serde::ser::Error::custom("params must be an object"));
         }
@@ -429,12 +426,12 @@ impl Serialize for CustomRequest {
         S: serde::Serializer,
     {
         let _meta = request_meta(&self.extensions);
-        let params = self.params.as_ref();
+        let params = self.params.as_ref().filter(|v| !v.is_null());
 
         let params = if _meta.is_some() || params.is_some() {
             Some(WithMeta {
                 _meta,
-                _rest: &self.params,
+                _rest: params,
             })
         } else {
             None
@@ -477,12 +474,12 @@ impl Serialize for CustomNotification {
         S: serde::Serializer,
     {
         let _meta = notification_meta(&self.extensions);
-        let params = self.params.as_ref();
+        let params = self.params.as_ref().filter(|v| !v.is_null());
 
         let params = if _meta.is_some() || params.is_some() {
             Some(WithMeta {
                 _meta,
-                _rest: &self.params,
+                _rest: params,
             })
         } else {
             None
@@ -817,6 +814,19 @@ mod test {
         assert_eq!(
             serde_json::to_value(&req).unwrap(),
             json!({ "method": "custom/empty", "params": {} })
+        );
+
+        // Explicit JSON null params are treated like None (omitted unless _meta is present).
+        let req = CustomRequest::new("custom/null", Some(serde_json::Value::Null));
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            json!({ "method": "custom/null" })
+        );
+        let notification =
+            CustomNotification::new("notifications/null", Some(serde_json::Value::Null));
+        assert_eq!(
+            serde_json::to_value(&notification).unwrap(),
+            json!({ "method": "notifications/null" })
         );
     }
 
