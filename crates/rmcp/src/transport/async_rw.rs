@@ -1020,6 +1020,11 @@ impl<T: DeserializeOwned> Decoder for JsonRpcMessageCodec<T> {
                     let line = buf.split_to(newline_index + 1);
                     let line = &line[..line.len() - 1];
                     let line = without_carriage_return(line);
+                    // A blank line carries no message; skip it, as the stdio
+                    // transport's own reader does, instead of failing to parse "".
+                    if line.is_empty() {
+                        continue;
+                    }
 
                     // Use compatibility handling function
                     let item = match try_parse_with_compatibility(line, "decode")? {
@@ -1304,6 +1309,20 @@ mod test {
         let message = codec.decode(&mut buf).unwrap();
 
         assert!(matches!(message, Some(JsonRpcMessage::Request(_))));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn decode_skips_blank_lines_between_messages() {
+        use crate::model::{ClientJsonRpcMessage, JsonRpcMessage};
+
+        let mut codec = JsonRpcMessageCodec::<ClientJsonRpcMessage>::default();
+        let mut buf =
+            BytesMut::from(&b"\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\r\n"[..]);
+
+        let message = codec.decode(&mut buf).unwrap();
+        assert!(matches!(message, Some(JsonRpcMessage::Request(_))));
+        assert!(codec.decode(&mut buf).unwrap().is_none());
         assert!(buf.is_empty());
     }
 
