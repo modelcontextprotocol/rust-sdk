@@ -40,6 +40,10 @@ name = "clients_streamable_http"
 path = "src/streamable_http.rs"
 
 [[example]]
+name = "clients_floo_streamable_http"
+path = "src/floo_streamable_http.rs"
+
+[[example]]
 name = "clients_everything_stdio"
 path = "src/everything_stdio.rs"
 
