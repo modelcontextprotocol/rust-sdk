@@ -32,8 +32,9 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 const KEEP_ALIVE: Duration = Duration::from_millis(200);
-/// How long to wait for the session worker to quit. Shorter than the 5 s that
-/// the serve loop waits for a running handler after its input ends.
+/// How long to wait for the session to be closed after its worker quit.
+/// Shorter than the 5 s that the serve loop waits for a running handler after
+/// its input ends.
 const WORKER_QUIT_TIMEOUT: Duration = Duration::from_secs(3);
 
 const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#;
@@ -184,7 +185,7 @@ impl TestServer {
     }
 
     /// Open a session, start a `tools/list` in it, drop that request's stream
-    /// while the handler runs, and wait for the session worker to quit.
+    /// while the handler runs, and wait for the session to be closed.
     async fn abandon_request_in_new_session(&self) -> String {
         let response = self.post(None, INITIALIZE).await;
         assert_eq!(response.status(), 200);
@@ -205,12 +206,13 @@ impl TestServer {
         // The worker quits at the first idle deadline after the stream drops.
         // Requests would reset that deadline, so watch the session manager.
         let session: Arc<str> = Arc::from(session_id.as_str());
-        let _ = tokio::time::timeout(WORKER_QUIT_TIMEOUT, async {
+        tokio::time::timeout(WORKER_QUIT_TIMEOUT, async {
             while self.sessions.has_session(&session).await.unwrap() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
-        .await;
+        .await
+        .expect("the session should be closed once its worker has quit");
         session_id
     }
 }
