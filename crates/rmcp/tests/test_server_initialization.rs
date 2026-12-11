@@ -759,13 +759,8 @@ async fn ping_until_disconnected(mut client: impl Transport<rmcp::RoleClient>) {
 #[tokio::test]
 async fn startup_deadline_elapses_while_client_only_pings() {
     let (server_transport, client_transport) = tokio::io::duplex(4096);
-    tokio::spawn(ping_until_disconnected(IntoTransport::<
-        rmcp::RoleClient,
-        _,
-        _,
-    >::into_transport(
-        client_transport
-    )));
+    let client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+    tokio::spawn(ping_until_disconnected(client));
 
     let startup =
         tokio::time::timeout(STARTUP_DEADLINE, TestServer::new().serve(server_transport)).await;
@@ -779,18 +774,13 @@ async fn startup_deadline_elapses_while_client_only_pings() {
 #[tokio::test]
 async fn abandoning_startup_disconnects_client() {
     let (server_transport, client_transport) = tokio::io::duplex(4096);
-    let client = tokio::spawn(ping_until_disconnected(IntoTransport::<
-        rmcp::RoleClient,
-        _,
-        _,
-    >::into_transport(
-        client_transport
-    )));
+    let client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+    let pinger = tokio::spawn(ping_until_disconnected(client));
 
     let _elapsed =
         tokio::time::timeout(STARTUP_DEADLINE, TestServer::new().serve(server_transport)).await;
 
-    let disconnected = tokio::time::timeout(Duration::from_secs(5), client).await;
+    let disconnected = tokio::time::timeout(Duration::from_secs(5), pinger).await;
     assert!(
         disconnected.is_ok(),
         "the client should see the transport close once startup is abandoned"
