@@ -2127,14 +2127,11 @@ impl AuthorizationManager {
         self.authorization_url_for_redirect(scopes, None).await
     }
 
-    /// generate authorization url, optionally overriding the callback for this
-    /// authorization round. The override is applied to the request only: the
-    /// configured client and its callback stay untouched, so a failure here
-    /// leaves the manager unchanged.
+    /// Generate an authorization URL without changing the configured client callback.
     async fn authorization_url_for_redirect(
         &self,
         scopes: &[&str],
-        redirect_uri: Option<&str>,
+        redirect_uri: Option<RedirectUrl>,
     ) -> Result<String, AuthError> {
         let oauth_client = self
             .oauth_client
@@ -2154,8 +2151,7 @@ impl AuthorizationManager {
         // bind this authorization round to the selected callback (RFC 6749
         // §4.1.1); the exchange must reuse it (RFC 6749 §4.1.3)
         if let Some(uri) = redirect_uri {
-            let redirect_url = RedirectUrl::new(uri.to_owned())?;
-            auth_request = auth_request.set_redirect_uri(Cow::Owned(redirect_url));
+            auth_request = auth_request.set_redirect_uri(Cow::Owned(uri));
         }
 
         // add request scopes
@@ -2420,6 +2416,9 @@ impl AuthorizationManager {
             ));
         }
 
+        let redirect_uri = redirect_uri
+            .map(|uri| RedirectUrl::new(uri.to_owned()))
+            .transpose()?;
         let mut attempts = self.scope_upgrade_attempts.write().await;
         if *attempts >= self.scope_upgrade_config.max_upgrade_attempts {
             return Err(AuthError::InvalidScope(format!(
@@ -2521,7 +2520,7 @@ impl AuthorizationManager {
         code: &str,
         csrf_token: &str,
         received_issuer: Option<&str>,
-        redirect_uri: Option<&str>,
+        redirect_uri: Option<RedirectUrl>,
     ) -> Result<OAuthTokenResponse, AuthError> {
         debug!("start exchange code for token: {:?}", code);
         let oauth_client = self
@@ -2558,8 +2557,7 @@ impl AuthorizationManager {
         // repeat the callback used by the authorization request (RFC 6749
         // §4.1.3); native loopback clients may have moved ports (RFC 8252 §7.3)
         if let Some(uri) = redirect_uri {
-            let redirect_url = RedirectUrl::new(uri.to_owned())?;
-            token_request = token_request.set_redirect_uri(Cow::Owned(redirect_url));
+            token_request = token_request.set_redirect_uri(Cow::Owned(uri));
         }
         let token_result = match token_request
             .request_async(&OAuth2HttpClient {
@@ -4233,7 +4231,9 @@ impl AuthorizationSession {
         })
     }
 
-    /// create session for scope upgrade flow (existing manager + pre-computed auth url)
+    /// Create a scope-upgrade session from a precomputed authorization URL.
+    /// `redirect_uri` must match the callback in `auth_url` exactly and remain
+    /// unchanged until the code exchange completes.
     pub fn for_scope_upgrade(
         auth_manager: AuthorizationManager,
         auth_url: String,
@@ -4282,7 +4282,7 @@ impl AuthorizationSession {
                 code,
                 csrf_token,
                 issuer,
-                Some(self.redirect_uri.as_str()),
+                Some(RedirectUrl::new(self.redirect_uri.clone())?),
             )
             .await
     }
@@ -9697,6 +9697,52 @@ mod tests {
             .map(|(_, v)| v)
             .collect();
         assert_eq!(redirects, [upgrade]);
+    }
+
+    #[tokio::test]
+    async fn invalid_redirect_preserves_upgrade_attempts() {
+        let mut manager = manager_with_metadata(None).await;
+        manager.configure_client(test_client_config()).unwrap();
+        let mut state = super::OAuthState::Authorized(manager);
+        assert!(matches!(
+            state.request_scope_upgrade("write", "not-a-url").await,
+            Err(AuthError::UrlError(_))
+        ));
+        let super::OAuthState::Authorized(manager) = &state else {
+            panic!("expected the authorized manager");
+        };
+        assert_eq!(manager.get_scope_upgrade_attempts().await, 0);
+        state
+            .request_scope_upgrade("write", "http://127.0.0.1:41002/callback")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_redirect_preserves_pending_exchange() {
+        let mut manager = manager_with_metadata(None).await;
+        let client = Arc::new(RecordingOAuthHttpClient::with_responses(vec![
+            http_response(
+                200,
+                serde_json::json!({"access_token": "fixture", "token_type": "Bearer"}),
+            ),
+        ]));
+        manager.http_client = client.clone();
+        let config = test_client_config();
+        let redirect = config.redirect_uri.clone();
+        manager.configure_client(config).unwrap();
+        let url = manager.request_scope_upgrade("write").await.unwrap();
+        let state = auth_url_query(&url).remove("state").unwrap();
+        let mut session = AuthorizationSession::for_scope_upgrade(manager, url, &redirect);
+        session.redirect_uri = "not-a-url".into();
+        assert!(matches!(
+            session.handle_callback("code", &state).await,
+            Err(AuthError::UrlError(_))
+        ));
+        assert!(client.requests().is_empty());
+        session.redirect_uri = redirect;
+        session.handle_callback("code", &state).await.unwrap();
+        assert_eq!(client.requests().len(), 1);
     }
 
     #[test]
