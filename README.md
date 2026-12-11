@@ -836,12 +836,24 @@ match action {
 ### Client-side
 
 Implement `ClientHandler::create_elicitation()`, matching on the request variant
-to handle form vs. URL mode:
+to handle form vs. URL mode. Declare the modes you support in `get_info()`
+(`ClientCapabilities::elicitation`): requests for an undeclared mode are rejected
+with `-32602` before your handler runs.
 
 ```rust,ignore
 use rmcp::{ClientHandler, model::*, service::{RequestContext, RoleClient}};
 
 impl ClientHandler for MyClient {
+    fn get_info(&self) -> ClientConfig {
+        let mut info = ClientConfig::default();
+        info.capabilities.elicitation = Some(
+            ElicitationCapability::new()
+                .with_form(FormElicitationCapability::new())
+                .with_url(UrlElicitationCapability::new()),
+        );
+        info
+    }
+
     async fn create_elicitation(
         &self,
         request: ElicitRequestParams,

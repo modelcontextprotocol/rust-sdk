@@ -2075,3 +2075,91 @@ async fn test_elicitation_method_constants() {
         "notifications/elicitation/response"
     );
 }
+
+/// A client that declares only form-mode elicitation and counts handler calls.
+#[derive(Clone, Default)]
+struct FormOnlyClient {
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl rmcp::ClientHandler for FormOnlyClient {
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::new(
+            ClientCapabilities::builder().enable_elicitation().build(),
+            Implementation::new("form-only-client", "0.0.0"),
+        )
+        .with_protocol_version(ProtocolVersion::V_2025_11_25)
+    }
+
+    async fn create_elicitation(
+        &self,
+        _request: ElicitRequestParams,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<ElicitResult, ErrorData> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(ElicitResult::new(ElicitationAction::Accept).with_content(json!({ "name": "Ferris" })))
+    }
+}
+
+struct NoopServer;
+
+impl rmcp::ServerHandler for NoopServer {}
+
+/// Spec 2025-11-25: a client answers an `elicitation/create` with a mode it
+/// did not declare with -32602, without invoking its handler.
+#[tokio::test(flavor = "current_thread")]
+async fn test_undeclared_elicitation_mode_is_rejected() -> anyhow::Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (server_transport, client_transport) = tokio::io::duplex(8192);
+            let client_handler = FormOnlyClient::default();
+            let calls = client_handler.calls.clone();
+            let mut server_peer_info =
+                InitializeResult::new(ServerCapabilities::builder().enable_tools().build());
+            server_peer_info.protocol_version = ProtocolVersion::V_2025_11_25;
+            let client = serve_directly::<RoleClient, _, _, _, _>(
+                client_handler.clone(),
+                client_transport,
+                Some(server_peer_info.into()),
+            );
+            let server = serve_directly::<RoleServer, _, _, _, _>(
+                NoopServer,
+                server_transport,
+                Some(rmcp::ClientHandler::get_info(&client_handler)),
+            );
+
+            let url = ServerRequest::ElicitRequest(ElicitRequest::new(
+                ElicitRequestParams::UrlElicitationParams {
+                    meta: None,
+                    message: "Sign in".into(),
+                    url: "https://example.com/login".into(),
+                    elicitation_id: "id-1".into(),
+                },
+            ));
+            let Err(ServiceError::McpError(error)) = server.peer().send_request(url).await else {
+                panic!("URL-mode elicitation to a form-only client must fail");
+            };
+            assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+            let form = ServerRequest::ElicitRequest(ElicitRequest::new(
+                ElicitRequestParams::FormElicitationParams {
+                    meta: None,
+                    message: "Name?".into(),
+                    requested_schema: ElicitationSchema::builder()
+                        .required_string("name")
+                        .build()
+                        .unwrap(),
+                },
+            ));
+            assert!(matches!(
+                server.peer().send_request(form).await?,
+                ClientResult::ElicitResult(_)
+            ));
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            drop(client);
+            anyhow::Ok(())
+        })
+        .await
+}

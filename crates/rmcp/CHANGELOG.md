@@ -47,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - *(transport)* the service loop may now drop a `Transport::send` future before it completes while the session continues (a pending progress write of a request the peer cancelled); a transport must not leave a partial message on the wire when its send future is dropped ([#1549](https://github.com/modelcontextprotocol/rust-sdk/pull/1549))
+- *(client)* an `elicitation/create` request (including an MRTR input request) for a mode the client did not declare in `get_info().capabilities.elicitation` is now rejected with `-32602` and `create_elicitation` is not called; clients that override `create_elicitation` must declare their modes in `get_info()` ([#1597](https://github.com/modelcontextprotocol/rust-sdk/pull/1597))
 
 ## [3.12.1](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.12.0...rmcp-v3.12.1) - 2026-12-02
 

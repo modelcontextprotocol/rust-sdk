@@ -28,10 +28,27 @@ impl<H: ClientHandler> Service<RoleClient> for H {
                 .list_roots(context)
                 .await
                 .map(ClientResult::ListRootsResult),
-            ServerRequest::ElicitRequest(request) => self
-                .create_elicitation(request.params, context)
-                .await
-                .map(ClientResult::ElicitResult),
+            ServerRequest::ElicitRequest(request) => {
+                // Spec 2025-11-25: a mode the client did not declare gets -32602.
+                let declared = self.get_info().capabilities.elicitation;
+                let (supported, mode) = match &request.params {
+                    ElicitRequestParams::FormElicitationParams { .. } => {
+                        (declared.is_some_and(|c| c.supports_form()), "form")
+                    }
+                    ElicitRequestParams::UrlElicitationParams { .. } => {
+                        (declared.is_some_and(|c| c.supports_url()), "url")
+                    }
+                };
+                if !supported {
+                    return Err(McpError::invalid_params(
+                        format!("client does not support elicitation mode \"{mode}\""),
+                        None,
+                    ));
+                }
+                self.create_elicitation(request.params, context)
+                    .await
+                    .map(ClientResult::ElicitResult)
+            }
             ServerRequest::CustomRequest(request) => self
                 .on_custom_request(request, context)
                 .await
@@ -124,17 +141,25 @@ macro_rules! client_handler_methods {
         /// # Returns
         /// The user's response including action (accept/decline/cancel) and optional data
         ///
+        /// Requests for a mode not declared in [`ClientCapabilities::elicitation`]
+        /// (from `get_info()`) are rejected with `-32602` before this method is called.
+        /// For MRTR `inputRequests` this fails the whole round: the call returns the
+        /// `-32602` error, and the other input responses of that round are not sent.
+        ///
         /// # Default Behavior
-        /// The default implementation automatically declines all elicitation requests.
-        /// Real clients should override this to provide user interaction.
+        /// The default `get_info()` declares no elicitation modes, so requests are rejected
+        /// with `-32602` before reaching this method. If the modes are declared but this
+        /// method is not overridden, it declines every request.
+        /// Real clients should declare their modes and override this to provide user interaction.
         ///
         /// # Example
         /// ```rust,no_run
         /// use rmcp::{
         ///     ClientHandler,
         ///     model::{
-        ///         ElicitRequestParams, ElicitResult, ElicitationAction, ElicitationSchema,
-        ///         ErrorData as McpError,
+        ///         ClientConfig, ElicitRequestParams, ElicitResult, ElicitationAction,
+        ///         ElicitationCapability, ElicitationSchema, ErrorData as McpError,
+        ///         FormElicitationCapability, UrlElicitationCapability,
         ///     },
         ///     service::{RequestContext, RoleClient},
         /// };
@@ -153,6 +178,16 @@ macro_rules! client_handler_methods {
         /// # }
         /// #
         /// impl ClientHandler for MyClient {
+        ///     fn get_info(&self) -> ClientConfig {
+        ///         let mut info = ClientConfig::default();
+        ///         info.capabilities.elicitation = Some(
+        ///             ElicitationCapability::new()
+        ///                 .with_form(FormElicitationCapability::new())
+        ///                 .with_url(UrlElicitationCapability::new()),
+        ///         );
+        ///         info
+        ///     }
+        ///
         ///     async fn create_elicitation(
         ///         &self,
         ///         request: ElicitRequestParams,

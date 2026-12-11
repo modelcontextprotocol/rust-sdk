@@ -56,6 +56,17 @@ fn elicitation_request(message: &str) -> InputRequest {
     ))
 }
 
+fn url_elicitation_request() -> InputRequest {
+    InputRequest::Elicitation(ElicitRequest::new(
+        ElicitRequestParams::UrlElicitationParams {
+            meta: None,
+            message: "Sign in".into(),
+            url: "https://example.com/login".into(),
+            elicitation_id: String::new(),
+        },
+    ))
+}
+
 fn sampling_request() -> InputRequest {
     InputRequest::CreateMessage(CreateMessageRequest::new(CreateMessageRequestParams::new(
         vec![SamplingMessage::user_text("What is the capital of France?")],
@@ -198,6 +209,27 @@ impl MrtrServer {
                 requests.insert("answer".to_string(), elicitation_request("FAIL"));
                 Ok(InputRequiredResult::new(Some(requests), Some("state".into())).into())
             }
+            // URL-mode elicitation, which `MrtrClient` does not declare.
+            "url_elicitation" => match responses {
+                None => {
+                    let mut requests = InputRequests::new();
+                    requests.insert("answer".to_string(), url_elicitation_request());
+                    Ok(InputRequiredResult::new(Some(requests), Some("url".into())).into())
+                }
+                Some(_) => Ok(CallToolResult::success(vec![ContentBlock::text("url-done")]).into()),
+            },
+            // A declared form-mode request next to an undeclared URL-mode one.
+            "mixed_modes" => match responses {
+                None => {
+                    let mut requests = InputRequests::new();
+                    requests.insert("form".to_string(), elicitation_request("Name?"));
+                    requests.insert("url".to_string(), url_elicitation_request());
+                    Ok(InputRequiredResult::new(Some(requests), Some("mixed".into())).into())
+                }
+                Some(_) => {
+                    Ok(CallToolResult::success(vec![ContentBlock::text("mixed-done")]).into())
+                }
+            },
             // Verifies the client echoes `request_state` byte-for-byte.
             "echo_state" => match responses {
                 None => {
@@ -282,17 +314,28 @@ impl ServerHandler for MrtrServer {
     }
 }
 
+/// URL-mode elicitations that reached `MrtrClient`'s handler. Only the
+/// undeclared-mode tests send them, and both expect zero.
+static URL_ELICITATIONS: AtomicUsize = AtomicUsize::new(0);
+
 /// A client that fulfills every kind of MRTR input request. Elicitation fails
 /// deliberately when the prompt message is `"FAIL"`.
 #[derive(Clone, Default)]
 struct MrtrClient;
 
 impl ClientHandler for MrtrClient {
+    fn get_info(&self) -> ClientConfig {
+        client_info(ProtocolVersion::default())
+    }
+
     async fn create_elicitation(
         &self,
         request: ElicitRequestParams,
         _context: RequestContext<RoleClient>,
     ) -> Result<ElicitResult, ErrorData> {
+        if matches!(request, ElicitRequestParams::UrlElicitationParams { .. }) {
+            URL_ELICITATIONS.fetch_add(1, Ordering::SeqCst);
+        }
         if let ElicitRequestParams::FormElicitationParams { message, .. } = &request
             && message == "FAIL"
         {
@@ -510,6 +553,47 @@ async fn client_handler_error_propagates() -> anyhow::Result<()> {
             .await
             .expect_err("a failing input handler must fail the whole call");
         assert!(matches!(err, ServiceError::McpError(_)));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn undeclared_url_elicitation_input_request_is_rejected() -> anyhow::Result<()> {
+    let server = MrtrServer::default();
+    with_pair(server, ProtocolVersion::V_2026_07_28, |client| async move {
+        let err = client
+            .call_tool(CallToolRequestParams::new("url_elicitation"))
+            .await
+            .expect_err("a form-only client must not fulfill a URL-mode elicitation");
+        let ServiceError::McpError(error) = err else {
+            panic!("expected an MCP error, got {err:?}");
+        };
+        assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+        assert_eq!(URL_ELICITATIONS.load(Ordering::SeqCst), 0);
+        Ok(())
+    })
+    .await
+}
+
+/// One undeclared mode fails the whole round: `InputResponses` has no per-key
+/// error shape, so the declared form answer is dropped and no retry is sent.
+#[tokio::test(flavor = "current_thread")]
+async fn undeclared_mode_in_two_request_round_fails_whole_round() -> anyhow::Result<()> {
+    let server = MrtrServer::default();
+    let calls = server.calls.clone();
+    with_pair(server, ProtocolVersion::V_2026_07_28, |client| async move {
+        let err = client
+            .call_tool(CallToolRequestParams::new("mixed_modes"))
+            .await
+            .expect_err("one undeclared mode must fail the whole round");
+        let ServiceError::McpError(error) = err else {
+            panic!("expected an MCP error, got {err:?}");
+        };
+        assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+        assert_eq!(URL_ELICITATIONS.load(Ordering::SeqCst), 0);
+        // Only round 0 reached the server; the form answer was never sent.
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         Ok(())
     })
     .await
