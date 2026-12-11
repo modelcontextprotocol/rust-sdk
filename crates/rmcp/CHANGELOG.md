@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.14.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.13.0...rmcp-v3.14.0) - 2026-12-11
+
+### Added
+
+- *(auth)* expose the OAuth address policy for custom HTTP clients ([#1633](https://github.com/modelcontextprotocol/rust-sdk/pull/1633))
+
+### Fixed
+
+- *(auth)* keep explicit default port in advertised issuer ([#1498](https://github.com/modelcontextprotocol/rust-sdk/pull/1498))
+- *(transport)* stop keeping a session and GET stream at 2026-07-28 ([#1256](https://github.com/modelcontextprotocol/rust-sdk/pull/1256))
+- *(transport)* expose real client info in stateless mode ([#1615](https://github.com/modelcontextprotocol/rust-sdk/pull/1615))
+- *(transport)* keep decoding after a skipped line in JsonRpcMessageCodec ([#1629](https://github.com/modelcontextprotocol/rust-sdk/pull/1629))
+- *(transport)* answer DELETE for an unknown session with 404 ([#1624](https://github.com/modelcontextprotocol/rust-sdk/pull/1624))
+- *(test)* make two tests pass on Windows ([#1618](https://github.com/modelcontextprotocol/rust-sdk/pull/1618))
+- *(test)* time out stalled stdio reads per line ([#1616](https://github.com/modelcontextprotocol/rust-sdk/pull/1616))
+- *(service)* log service start, not initialize ([#1617](https://github.com/modelcontextprotocol/rust-sdk/pull/1617))
+- *(service)* keep cancellation writes from blocking request timeouts ([#1531](https://github.com/modelcontextprotocol/rust-sdk/pull/1531))
+- *(transport)* compare integer Mcp-Param headers numerically ([#1593](https://github.com/modelcontextprotocol/rust-sdk/pull/1593))
+
+### Other
+
+- add rmcp-codemode to related projects ([#1632](https://github.com/modelcontextprotocol/rust-sdk/pull/1632))
+
 ## [3.13.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.12.1...rmcp-v3.13.0) - 2026-12-09
 
 ### Added
