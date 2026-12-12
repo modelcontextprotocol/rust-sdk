@@ -1004,6 +1004,14 @@ impl AuthorizationRequest {
     /// Set the HTTPS URL of a Client ID Metadata Document (SEP-991). Used when
     /// the authorization server advertises support and no pre-registered
     /// client is configured.
+    ///
+    /// The URL is sent as the `client_id` exactly as written, so it must match
+    /// the `client_id` in the hosted document. Any URL that is valid under
+    /// draft-ietf-oauth-client-id-metadata-document-00 section 3 is accepted as
+    /// written, including an uppercase host or an explicit `:443`. Authorization
+    /// fails with [`AuthError::RegistrationFailed`] if the URL has a username or
+    /// password, a fragment, a `.` or `..` path segment (`%2e` included) or an
+    /// encoded slash (`%2f`, `%5c`) in its path.
     pub fn with_client_metadata_url(mut self, client_metadata_url: impl Into<String>) -> Self {
         self.client_metadata_url = Some(client_metadata_url.into());
         self
@@ -1319,16 +1327,36 @@ fn is_https_url(value: &str) -> bool {
 /// Validate a Client ID Metadata Document URL before it is sent as the `client_id`.
 /// On top of [`is_https_url`], draft-ietf-oauth-client-id-metadata-document-00
 /// section 3 forbids a username or password, a fragment and `.` or `..` path
-/// segments. Requiring the URL as written to match its parsed form also rejects
-/// the empty userinfo and dot segments that parsing would silently remove.
+/// segments. It does not require a normalized URL, and the `client_id` is sent
+/// as written, so these are checked on the URL as written: parsing drops an
+/// empty userinfo and removes dot segments.
 fn is_client_id_metadata_url(value: &str) -> bool {
+    // Parsing strips or rewrites these, which could hide a forbidden part
+    // (`/.<TAB>./` parses as `/../`, `\` as `/`).
+    if value.bytes().any(|b| b <= b' ' || b == 0x7f || b == b'\\') {
+        return false;
+    }
+    let rest = match value.get(..8) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("https://") => &value[8..],
+        _ => return false,
+    };
+    let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let path = path
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     is_https_url(value)
-        && Url::parse(value).is_ok_and(|url| {
-            url.as_str() == value
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.fragment().is_none()
-        })
+        && !authority.is_empty()
+        && !authority.contains('@')
+        && !value.contains('#')
+        // a server that decodes `%2f` or `%5c` before resolving the path would
+        // see them as separators
+        && !path.contains("%2f")
+        && !path.contains("%5c")
+        && path
+            .split('/')
+            .all(|segment| !matches!(segment.replace("%2e", ".").as_str(), "." | ".."))
 }
 
 #[cfg(feature = "auth-client-credentials-jwt")]
@@ -4054,7 +4082,7 @@ impl AuthorizationSession {
                     auth_manager,
                     AuthError::RegistrationFailed(
                         "client_metadata_url must be a valid HTTPS URL with a non-root pathname \
-                         and no username, password, fragment or dot segments"
+                         and no username, password, fragment, dot segments or encoded slashes"
                             .to_string(),
                     ),
                 ));
@@ -6696,6 +6724,29 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::uppercase_host("https://CLIENT.example.com/client.json")]
+    #[case::default_port("https://client.example.com:443/client.json")]
+    #[tokio::test]
+    async fn cimd_sends_client_metadata_url_as_written(#[case] client_metadata_url: &str) {
+        let client = RecordingOAuthHttpClient::with_responses(cimd_discovery_responses());
+        let mut state = super::OAuthState::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client.clone()),
+        )
+        .await
+        .unwrap();
+
+        let request = AuthorizationRequest::new("http://localhost:8080/callback")
+            .with_client_metadata_url(client_metadata_url)
+            .with_scopes(["read"]);
+        state.start_authorization(request).await.unwrap();
+
+        let auth_url = state.get_authorization_url().await.unwrap();
+        let query = auth_url_query(&auth_url);
+        assert_eq!(query.get("client_id").unwrap(), client_metadata_url);
+    }
+
     #[tokio::test]
     async fn cimd_falls_back_to_dcr_when_server_lacks_support() {
         // server does not advertise client_id_metadata_document_supported, so
@@ -6864,7 +6915,11 @@ mod tests {
             "https://client.example.com/clients/foo%2ebar",
             "https://client.example.com/@app/client.json?owner=a@b.example",
             "https://client.example.com/client%20metadata.json",
-            "https://client.example.com/clients%2f..%2fclient.json",
+            // valid as written, though parsing lowercases the scheme and host
+            // and drops the default port
+            "https://CLIENT.example.com/client.json",
+            "https://client.example.com:443/client.json",
+            "HTTPS://client.example.com/client.json",
         ] {
             assert!(is_client_id_metadata_url(url), "{url} should be accepted");
         }
@@ -6885,6 +6940,10 @@ mod tests {
             "https://client.example.com/clients/%2e/client.json",
             "https://client.example.com/clients\\..\\client.json",
             "https://client.example.com/client.json/..",
+            "https://client.example.com/clients%2f..%2fclient.json",
+            "https://client.example.com/clients%5C..%5Cclient.json",
+            "https:///client.example.com/client.json",
+            " https://client.example.com/client.json",
             // rejected for the whitespace itself: URL parsing strips it, which would
             // otherwise turn these into dot segments the raw check cannot see
             "https://client.example.com/clients/.\t./client.json",
