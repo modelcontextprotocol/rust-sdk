@@ -1,7 +1,7 @@
 use darling::{FromMeta, ast::NestedMeta};
 use proc_macro2::TokenStream;
 use quote::{ToTokens, format_ident, quote};
-use syn::{Expr, Ident, ImplItemFn, ReturnType, parse_quote};
+use syn::{Expr, Ident, ImplItemFn, ReturnType, ext::IdentExt, parse_quote};
 
 use crate::common::extract_doc_line;
 
@@ -260,7 +260,10 @@ pub fn tool(attr: TokenStream, input: TokenStream) -> syn::Result<TokenStream> {
         None => fn_item.attrs.iter().try_fold(None, extract_doc_line)?,
     };
     let resolved_tool_attr = ResolvedToolAttribute {
-        name: attribute.name.unwrap_or_else(|| fn_ident.to_string()),
+        // `unraw` so that `fn r#move` is named `move`, not `r#move`.
+        name: attribute
+            .name
+            .unwrap_or_else(|| fn_ident.unraw().to_string()),
         description: description_expr,
         input_schema: input_schema_expr,
         output_schema: output_schema_expr,

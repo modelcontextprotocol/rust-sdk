@@ -1,7 +1,7 @@
 use darling::{FromMeta, ast::NestedMeta};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
-use syn::{Expr, Ident, ImplItemFn, ReturnType};
+use syn::{Expr, Ident, ImplItemFn, ReturnType, ext::IdentExt};
 
 use crate::common::{extract_doc_line, none_expr};
 
@@ -103,7 +103,10 @@ pub fn prompt(attr: TokenStream, input: TokenStream) -> syn::Result<TokenStream>
         }
     };
 
-    let name = attribute.name.unwrap_or_else(|| fn_ident.to_string());
+    // `unraw` so that `fn r#type` is named `type`, not `r#type`.
+    let name = attribute
+        .name
+        .unwrap_or_else(|| fn_ident.unraw().to_string());
     let description = if let Some(description) = attribute.description {
         Some(description.into())
     } else {
