@@ -171,6 +171,11 @@ async fn test_keep_alive_timeout_does_not_emit_error_log() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn test_explicit_close_on_live_session_succeeds() {
+    // A thread-local subscriber of its own: with none, the session worker's logs that fire on this
+    // test's thread while `close_session` waits for the worker can cache their callsites' interest
+    // as `never` and hide the DEBUG event that `test_keep_alive_timeout_does_not_emit_error_log`
+    // expects when the two tests run in parallel.
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry());
     let ct = CancellationToken::new();
     let mut session_manager = LocalSessionManager::default();
     session_manager.session_config.keep_alive = Some(Duration::from_secs(60));
