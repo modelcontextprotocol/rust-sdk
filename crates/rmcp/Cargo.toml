@@ -452,6 +452,11 @@ required-features = ["client"]
 path = "tests/test_call_tool_contentless_reply.rs"
 
 [[test]]
+name = "test_empty_result_reply"
+required-features = ["client"]
+path = "tests/test_empty_result_reply.rs"
+
+[[test]]
 name = "test_abandoned_request_cancel"
 required-features = ["server", "client"]
 path = "tests/test_abandoned_request_cancel.rs"
