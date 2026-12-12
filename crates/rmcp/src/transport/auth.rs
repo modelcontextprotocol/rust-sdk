@@ -815,6 +815,19 @@ enum ResourceMetadataUrlOrigin {
     WellKnownGuess,
 }
 
+/// When discovery asks the resource endpoint itself for a `WWW-Authenticate`
+/// challenge.
+#[derive(Debug, Clone, Copy)]
+enum ResourceProbe {
+    /// Before the well-known locations: an authorization is about to start, and
+    /// the challenge also carries the scope to request.
+    First,
+    /// Only when the well-known locations publish nothing: tokens are already
+    /// held, so the challenge has no scope to add, and a Streamable HTTP
+    /// endpoint rejects a GET that does not accept `text/event-stream`.
+    LastResort,
+}
+
 /// Parameters extracted from WWW-Authenticate header
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
@@ -1658,12 +1671,17 @@ impl AuthorizationManager {
     /// This will load credentials from the credential store and configure
     /// the client if credentials are found. Returns `false` when credentials
     /// are absent or discarded after an authorization-server change.
+    ///
+    /// Metadata is read from the well-known locations first. The resource
+    /// endpoint is asked for a challenge only when they publish nothing.
     pub async fn initialize_from_store(&mut self) -> Result<bool, AuthError> {
         if let Some(stored) = self.credential_store.load().await?
             && stored.token_response.is_some()
         {
             if self.metadata.is_none() {
-                let resolution = self.resolve_metadata().await?;
+                let resolution = self
+                    .resolve_metadata_with(None, ResourceProbe::LastResort)
+                    .await?;
                 self.metadata = Some(resolution.metadata);
             }
 
@@ -1775,6 +1793,15 @@ impl AuthorizationManager {
         &self,
         www_authenticate: Option<&str>,
     ) -> Result<AuthorizationMetadataResolution, AuthError> {
+        self.resolve_metadata_with(www_authenticate, ResourceProbe::First)
+            .await
+    }
+
+    async fn resolve_metadata_with(
+        &self,
+        www_authenticate: Option<&str>,
+        probe: ResourceProbe,
+    ) -> Result<AuthorizationMetadataResolution, AuthError> {
         *self.initial_scopes.write().await = InitialScopeState::default();
 
         if let Some(www_authenticate) = www_authenticate {
@@ -1798,7 +1825,10 @@ impl AuthorizationManager {
             }
         }
 
-        if let Some(metadata) = self.discover_oauth_server_via_resource_metadata().await? {
+        if let Some(metadata) = self
+            .discover_oauth_server_via_resource_metadata(probe)
+            .await?
+        {
             return Ok(AuthorizationMetadataResolution {
                 metadata,
                 source: AuthorizationMetadataSource::ProtectedResourceMetadata,
@@ -2944,9 +2974,10 @@ impl AuthorizationManager {
 
     async fn discover_oauth_server_via_resource_metadata(
         &self,
+        probe: ResourceProbe,
     ) -> Result<Option<AuthorizationMetadata>, AuthError> {
         let Some((resource_metadata_url, resource_metadata)) =
-            self.discover_resource_metadata().await?
+            self.discover_resource_metadata(probe).await?
         else {
             return Ok(None);
         };
@@ -3159,27 +3190,55 @@ impl AuthorizationManager {
     /// candidate.
     async fn discover_resource_metadata(
         &self,
+        probe: ResourceProbe,
     ) -> Result<Option<(Url, ResourceServerMetadata)>, AuthError> {
-        // A url the resource points at can also be one of the candidates below.
+        // A url the resource points at can also be one of the well-known candidates.
         let mut requested = HashSet::new();
 
-        if let Some(advertised_url) = self.probe_resource_endpoint_for_challenge().await? {
-            requested.insert(advertised_url.clone());
-            if let Some(metadata) = self
-                .fetch_resource_metadata_from_url(
-                    &advertised_url,
-                    ResourceMetadataUrlOrigin::Advertised,
-                )
-                .await?
-            {
-                return Ok(Some((advertised_url, metadata)));
+        match probe {
+            ResourceProbe::First => {
+                if let Some(found) = self.advertised_resource_metadata(&mut requested).await? {
+                    return Ok(Some(found));
+                }
+                // Nothing was published there. The well-known candidates are reached from
+                // the base url rather than from that pointer, so they are still worth trying.
+                self.well_known_resource_metadata(&mut requested).await
             }
-            // Nothing was published there. The candidates below are reached from the
-            // base url rather than from that pointer, so they are still worth trying.
+            ResourceProbe::LastResort => {
+                if let Some(found) = self.well_known_resource_metadata(&mut requested).await? {
+                    return Ok(Some(found));
+                }
+                self.advertised_resource_metadata(&mut requested).await
+            }
         }
+    }
 
-        // The other place the document can be is the well-known location.
-        // https://www.rfc-editor.org/rfc/rfc9728.html#name-obtaining-protected-resourc
+    /// Ask the resource endpoint for a challenge and read the document it points at.
+    async fn advertised_resource_metadata(
+        &self,
+        requested: &mut HashSet<Url>,
+    ) -> Result<Option<(Url, ResourceServerMetadata)>, AuthError> {
+        let Some(advertised_url) = self.probe_resource_endpoint_for_challenge().await? else {
+            return Ok(None);
+        };
+        // Read it even when it was already tried as a guess: only an advertised url
+        // makes a document that is not this resource's an error.
+        requested.insert(advertised_url.clone());
+        let metadata = self
+            .fetch_resource_metadata_from_url(
+                &advertised_url,
+                ResourceMetadataUrlOrigin::Advertised,
+            )
+            .await?;
+        Ok(metadata.map(|metadata| (advertised_url, metadata)))
+    }
+
+    /// Read the document from the well-known locations derived from the base url.
+    /// https://www.rfc-editor.org/rfc/rfc9728.html#name-obtaining-protected-resourc
+    async fn well_known_resource_metadata(
+        &self,
+        requested: &mut HashSet<Url>,
+    ) -> Result<Option<(Url, ResourceServerMetadata)>, AuthError> {
         for candidate_path in
             Self::well_known_paths(self.base_url.path(), "oauth-protected-resource")
         {
@@ -4308,6 +4367,9 @@ impl OAuthState {
 
     /// Manually set credentials and move into authorized state
     /// Useful if you're caching credentials externally and wish to reuse them
+    ///
+    /// Metadata is read from the well-known locations first. The resource
+    /// endpoint is asked for a challenge only when they publish nothing.
     pub async fn set_credentials(
         &mut self,
         client_id: &str,
@@ -4324,7 +4386,9 @@ impl OAuthState {
             .map(|scopes| scopes.iter().map(|s| s.to_string()).collect())
             .unwrap_or_default();
 
-        let resolution = manager.resolve_metadata().await?;
+        let resolution = manager
+            .resolve_metadata_with(None, ResourceProbe::LastResort)
+            .await?;
         manager.metadata = Some(resolution.metadata);
 
         let stored = StoredCredentials {
@@ -8332,6 +8396,138 @@ mod tests {
         let credentials_cleared = store.load().await.unwrap().is_none();
 
         assert_eq!((initialized, credentials_cleared), (false, true));
+    }
+
+    async fn store_with_saved_token() -> InMemoryCredentialStore {
+        let store = InMemoryCredentialStore::new();
+        store
+            .save(StoredCredentials {
+                client_id: "saved-client".to_string(),
+                token_response: Some(make_token_response("saved-token", Some(3600))),
+                granted_scopes: vec![],
+                token_received_at: Some(AuthorizationManager::now_epoch_secs()),
+                issuer: Some("https://auth.example.com".to_string()),
+            })
+            .await
+            .unwrap();
+        store
+    }
+
+    /// The protected resource metadata of `https://mcp.example.com/mcp` and the
+    /// authorization server metadata it leads to.
+    fn published_metadata_responses() -> Vec<HttpResponse> {
+        vec![
+            http_response(
+                200,
+                serde_json::json!({
+                    "resource": "https://mcp.example.com/mcp",
+                    "authorization_servers": ["https://auth.example.com"]
+                }),
+            ),
+            http_response(
+                200,
+                serde_json::json!({
+                    "issuer": "https://auth.example.com",
+                    "authorization_endpoint": "https://auth.example.com/authorize",
+                    "token_endpoint": "https://auth.example.com/token"
+                }),
+            ),
+        ]
+    }
+
+    fn requested_uris(recorder: &RecordingOAuthHttpClient) -> Vec<String> {
+        recorder
+            .requests()
+            .into_iter()
+            .map(|request| request.uri)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn initialize_from_store_does_not_probe_the_resource_when_well_known_metadata_is_published()
+     {
+        let client = RecordingOAuthHttpClient::with_responses(published_metadata_responses());
+        let recorder = client.clone();
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+        manager.set_credential_store(store_with_saved_token().await);
+
+        manager.initialize_from_store().await.unwrap();
+
+        assert_eq!(
+            requested_uris(&recorder),
+            [
+                "https://mcp.example.com/.well-known/oauth-protected-resource/mcp",
+                "https://auth.example.com/.well-known/oauth-authorization-server",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_from_store_probes_the_resource_when_no_well_known_metadata_is_published() {
+        let mut responses = vec![
+            // none of the three well-known candidates serves the document
+            empty_response(404),
+            empty_response(404),
+            empty_response(404),
+            challenge_response(r#"Bearer resource_metadata="https://mcp.example.com/prm""#),
+        ];
+        responses.extend(published_metadata_responses());
+        let client = RecordingOAuthHttpClient::with_responses(responses);
+        let recorder = client.clone();
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+        manager.set_credential_store(store_with_saved_token().await);
+
+        manager.initialize_from_store().await.unwrap();
+
+        assert_eq!(
+            requested_uris(&recorder),
+            [
+                "https://mcp.example.com/.well-known/oauth-protected-resource/mcp",
+                "https://mcp.example.com/mcp/.well-known/oauth-protected-resource",
+                "https://mcp.example.com/.well-known/oauth-protected-resource",
+                "https://mcp.example.com/mcp",
+                "https://mcp.example.com/prm",
+                "https://auth.example.com/.well-known/oauth-authorization-server",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn set_credentials_does_not_probe_the_resource_when_well_known_metadata_is_published() {
+        let client = RecordingOAuthHttpClient::with_responses(published_metadata_responses());
+        let recorder = client.clone();
+        let mut state = super::OAuthState::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+
+        state
+            .set_credentials(
+                "saved-client",
+                make_token_response("saved-token", Some(3600)),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            requested_uris(&recorder),
+            [
+                "https://mcp.example.com/.well-known/oauth-protected-resource/mcp",
+                "https://auth.example.com/.well-known/oauth-authorization-server",
+            ]
+        );
     }
 
     fn test_client_config() -> OAuthClientConfig {
