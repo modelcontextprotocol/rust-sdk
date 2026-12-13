@@ -74,6 +74,82 @@ impl AddressClass {
     }
 }
 
+/// The address checks used by [`AuthorizationManager::new`], for custom
+/// [`OAuthHttpClient`](super::OAuthHttpClient) implementations.
+///
+/// This policy does no I/O. Check IP literals on each request and redirect,
+/// and filter DNS answers where the connection is made. If a proxy resolves
+/// the destination, only that proxy can check the addresses it connects to.
+///
+/// ```
+/// use rmcp::transport::OAuthAddressPolicy;
+/// use url::Url;
+///
+/// let base = Url::parse("https://mcp.example.com/mcp")?;
+/// let policy = OAuthAddressPolicy::new(&base);
+/// let target = Url::parse("https://auth.example.com/token")?;
+/// assert!(policy.allows_url(&target));
+/// // A hostname still needs its resolved addresses checked.
+/// assert!(policy.allows_resolved_ip("93.184.216.35".parse()?));
+/// assert!(!policy.allows_resolved_ip("127.0.0.1".parse()?));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct OAuthAddressPolicy {
+    base_ip: Option<IpAddr>,
+    base_class: Option<AddressClass>,
+    allow_private: bool,
+}
+
+impl OAuthAddressPolicy {
+    /// Derive the policy from the configured resource URL, without resolving it.
+    pub fn new(base_url: &Url) -> Self {
+        let base_ip = literal_ip(base_url);
+        let base_class = match base_url.host() {
+            Some(Host::Domain(domain))
+                if AuthorizationManager::is_loopback_metadata_host(Host::Domain(domain)) =>
+            {
+                Some(AddressClass::Loopback)
+            }
+            _ => base_ip.map(AddressClass::of),
+        };
+        Self {
+            base_ip,
+            base_class,
+            allow_private: false,
+        }
+    }
+
+    /// Allow private addresses in the transport, as in
+    /// [`AuthorizationManager::new_allowing_private_addresses`]. This only
+    /// changes this policy. The manager still validates discovered URLs separately.
+    #[must_use]
+    pub fn allowing_private_addresses(mut self) -> Self {
+        self.allow_private = true;
+        self
+    }
+
+    /// Check an IP-literal host, always allowing the configured base IP itself.
+    /// This does not validate the scheme or resolve names. For hostnames this
+    /// returns true and the caller must check each [resolved IP](Self::allows_resolved_ip).
+    pub fn allows_url(&self, url: &Url) -> bool {
+        literal_ip(url).is_none_or(|ip| self.base_ip == Some(ip) || self.allows_resolved_ip(ip))
+    }
+
+    /// Check a DNS answer. Connect only to the addresses that pass this check,
+    /// without resolving the name again.
+    pub fn allows_resolved_ip(&self, ip: IpAddr) -> bool {
+        match AddressClass::of(ip) {
+            AddressClass::Public => true,
+            AddressClass::Loopback => self.base_class == Some(AddressClass::Loopback),
+            AddressClass::Private => {
+                self.allow_private || self.base_class == Some(AddressClass::Private)
+            }
+            AddressClass::Blocked => false,
+        }
+    }
+}
+
 /// Resolves names with the operating system resolver.
 struct SystemResolver;
 
@@ -91,9 +167,8 @@ impl Resolve for SystemResolver {
 /// Filters resolved addresses by the class of the base URL's host.
 #[derive(Clone)]
 pub(super) struct MetadataAddressResolver {
-    base_ip: Option<IpAddr>,
+    pub(super) policy: OAuthAddressPolicy,
     unfiltered_hosts: Arc<[String]>,
-    base_classes: Arc<[AddressClass]>,
     lookup: Arc<dyn Resolve>,
 }
 
@@ -107,21 +182,9 @@ impl MetadataAddressResolver {
     }
 
     pub(super) fn with_lookup(base_url: &Url, lookup: Arc<dyn Resolve>) -> Self {
-        let base_ip = literal_ip(base_url);
-        let base_classes = match base_url.host() {
-            Some(Host::Ipv4(v4)) => vec![AddressClass::of(IpAddr::V4(v4))],
-            Some(Host::Ipv6(v6)) => vec![AddressClass::of(IpAddr::V6(v6))],
-            Some(Host::Domain(domain))
-                if AuthorizationManager::is_loopback_metadata_host(Host::Domain(domain)) =>
-            {
-                vec![AddressClass::Loopback]
-            }
-            _ => Vec::new(),
-        };
         Self {
-            base_ip,
+            policy: OAuthAddressPolicy::new(base_url),
             unfiltered_hosts: Arc::new([]),
-            base_classes: base_classes.into(),
             lookup,
         }
     }
@@ -148,41 +211,8 @@ impl MetadataAddressResolver {
 
     /// Also allows private addresses, whatever the base URL names.
     pub(super) fn allowing_private_addresses(mut self) -> Self {
-        if !self.base_classes.contains(&AddressClass::Private) {
-            self.base_classes = self
-                .base_classes
-                .iter()
-                .copied()
-                .chain([AddressClass::Private])
-                .collect();
-        }
+        self.policy = self.policy.allowing_private_addresses();
         self
-    }
-
-    /// Applies the policy to an IP-literal host, which reqwest connects to
-    /// without resolving. The base URL's own literal is always allowed.
-    pub(super) fn allows_url(&self, url: &Url) -> bool {
-        match literal_ip(url) {
-            Some(ip) => {
-                self.base_ip == Some(ip)
-                    || Self::is_allowed(AddressClass::of(ip), &self.base_classes)
-            }
-            None => true,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn with_base_classes(mut self, classes: Vec<AddressClass>) -> Self {
-        self.base_classes = classes.into();
-        self
-    }
-
-    pub(super) fn is_allowed(class: AddressClass, base_classes: &[AddressClass]) -> bool {
-        match class {
-            AddressClass::Public => true,
-            AddressClass::Loopback | AddressClass::Private => base_classes.contains(&class),
-            AddressClass::Blocked => false,
-        }
     }
 }
 
@@ -198,7 +228,7 @@ impl Resolve for MetadataAddressResolver {
 
             let allowed: Vec<SocketAddr> = resolved
                 .into_iter()
-                .filter(|addr| Self::is_allowed(AddressClass::of(addr.ip()), &this.base_classes))
+                .filter(|addr| this.policy.allows_resolved_ip(addr.ip()))
                 .collect();
             if allowed.is_empty() {
                 warn!("rejecting every resolved address of `{host}` for OAuth requests");
@@ -374,9 +404,18 @@ mod tests {
     }
 
     #[test]
+    fn base_literal_exception_does_not_apply_to_dns_answers() {
+        let base = Url::parse("http://0.0.0.0:3000/mcp").unwrap();
+        let policy = OAuthAddressPolicy::new(&base);
+        assert!(policy.allows_url(&base));
+        assert!(!policy.allows_resolved_ip(std::net::Ipv4Addr::UNSPECIFIED.into()));
+    }
+
+    #[test]
     fn ip_literal_urls_follow_the_policy() {
         let allows = |base: &str, url: &str| {
-            resolver(base, StaticLookup::with(&[])).allows_url(&Url::parse(url).unwrap())
+            OAuthAddressPolicy::new(&Url::parse(base).unwrap())
+                .allows_url(&Url::parse(url).unwrap())
         };
 
         for url in [
@@ -427,7 +466,11 @@ mod tests {
         assert!(resolve(&public, "imds.corp").await.is_err());
         assert!(resolve(&loopback, "sso.corp").await.is_ok());
         assert!(resolve(&loopback, "loopback.corp").await.is_ok());
-        assert!(!public.allows_url(&Url::parse("http://169.254.169.254/").unwrap()));
+        assert!(
+            !public
+                .policy
+                .allows_url(&Url::parse("http://169.254.169.254/").unwrap())
+        );
     }
 
     #[tokio::test]
@@ -583,9 +626,9 @@ mod tests {
             (RESOURCE_HOST, &[&["127.0.0.1"]]),
             (INTERNAL_HOST, &[&["127.0.0.1"]]),
         ]);
-        let resolver = MetadataAddressResolver::with_lookup(&base_url, lookup)
-            .with_proxy_hosts([RESOURCE_HOST.to_string()])
-            .with_base_classes(vec![resource_class]);
+        let mut resolver = MetadataAddressResolver::with_lookup(&base_url, lookup)
+            .with_proxy_hosts([RESOURCE_HOST.to_string()]);
+        resolver.policy.base_class = Some(resource_class);
         let client = ReqwestOAuthHttpClient::with_resolver(Arc::new(resolver)).unwrap();
         let manager = AuthorizationManager::new_inner(
             base_url,

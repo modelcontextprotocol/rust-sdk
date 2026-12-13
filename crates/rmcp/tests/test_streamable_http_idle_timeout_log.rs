@@ -171,6 +171,11 @@ async fn test_keep_alive_timeout_does_not_emit_error_log() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn test_explicit_close_on_live_session_succeeds() {
+    // A thread-local subscriber of its own: with none, the session worker's logs that fire on this
+    // test's thread while `close_session` waits for the worker can cache their callsites' interest
+    // as `never` and hide the DEBUG event that `test_keep_alive_timeout_does_not_emit_error_log`
+    // expects when the two tests run in parallel.
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry());
     let ct = CancellationToken::new();
     let mut session_manager = LocalSessionManager::default();
     session_manager.session_config.keep_alive = Some(Duration::from_secs(60));
@@ -246,6 +251,107 @@ async fn test_explicit_close_on_live_session_succeeds() {
             .await
             .unwrap(),
         "session should not exist after explicit close"
+    );
+
+    ct.cancel();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_keep_alive_timeout_spares_session_until_standalone_stream_disconnects() {
+    const KEEP_ALIVE: Duration = Duration::from_millis(200);
+
+    let ct = CancellationToken::new();
+    let mut session_manager = LocalSessionManager::default();
+    session_manager.session_config.keep_alive = Some(KEEP_ALIVE);
+    let session_manager = Arc::new(session_manager);
+
+    let service = StreamableHttpService::new(
+        || Ok(Calculator::new()),
+        session_manager.clone(),
+        StreamableHttpServerConfig::default()
+            .with_sse_keep_alive(None)
+            .with_cancellation_token(ct.child_token()),
+    );
+
+    let router = axum::Router::new().route_service("/mcp", service);
+    let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp_listener.local_addr().unwrap();
+
+    tokio::spawn({
+        let ct = ct.clone();
+        async move {
+            let _ = axum::serve(tcp_listener, router)
+                .with_graceful_shutdown(async move { ct.cancelled_owned().await })
+                .await;
+        }
+    });
+
+    let client = reqwest::Client::new();
+
+    let response = client
+        .post(format!("http://{addr}/mcp"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .body(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let session_id = response.headers()["mcp-session-id"]
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    client
+        .post(format!("http://{addr}/mcp"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("mcp-session-id", &session_id)
+        .header("Mcp-Protocol-Version", "2025-06-18")
+        .body(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        .send()
+        .await
+        .unwrap();
+
+    let standalone_stream = client
+        .get(format!("http://{addr}/mcp"))
+        .header("Accept", "text/event-stream")
+        .header("mcp-session-id", &session_id)
+        .header("Mcp-Protocol-Version", "2025-06-18")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(standalone_stream.status(), 200);
+
+    tokio::time::sleep(KEEP_ALIVE * 3).await;
+
+    let session_id_parsed: Arc<str> = Arc::from(session_id.as_str());
+    assert!(
+        session_manager
+            .has_session(&session_id_parsed)
+            .await
+            .unwrap(),
+        "session should survive keep_alive while its standalone stream is open"
+    );
+
+    drop(standalone_stream);
+
+    for _ in 0..40 {
+        if !session_manager
+            .has_session(&session_id_parsed)
+            .await
+            .unwrap()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !session_manager
+            .has_session(&session_id_parsed)
+            .await
+            .unwrap(),
+        "session should be removed once its standalone stream disconnects"
     );
 
     ct.cancel();

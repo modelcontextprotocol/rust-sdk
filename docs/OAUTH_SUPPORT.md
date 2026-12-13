@@ -66,6 +66,14 @@ your implementation with the raw HTTP request, a suggested timeout, and an
 `OAuthHttpClientError`, so implementations can propagate their native error
 types with `?` without flattening their source chains into strings.
 
+To reuse the address checks from `AuthorizationManager::new` in a custom client,
+construct `rmcp::transport::OAuthAddressPolicy::new(&resource_url)` from the
+configured MCP resource URL. Check `allows_url` on requests and redirects for
+IP literals. For a hostname, filter the addresses returned by the connecting
+transport with `allows_resolved_ip` and connect only to a permitted address.
+A separate DNS lookup cannot guarantee which address a remote executor or
+proxy uses. Apply the policy where the destination is resolved.
+
 ```rust ignore
 use std::sync::Arc;
 

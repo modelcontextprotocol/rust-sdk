@@ -10,7 +10,10 @@ use std::{
 use schemars::JsonSchema;
 
 use crate::{
-    RoleServer, model::JsonObject, schemars::generate::SchemaSettings, service::RequestContext,
+    ErrorData, RoleServer,
+    model::{JsonObject, PaginatedRequestParams},
+    schemars::generate::SchemaSettings,
+    service::RequestContext,
 };
 
 /// Generates a JSON schema for a type, for the deserialize contract (what the type accepts).
@@ -146,6 +149,17 @@ pub fn schema_for_output<T: JsonSchema + std::any::Any>() -> Arc<JsonObject> {
     })
 }
 
+/// Rejects a pagination cursor for a list that is always served as one page.
+pub fn reject_cursor(request: Option<&PaginatedRequestParams>) -> Result<(), ErrorData> {
+    match request.and_then(|request| request.cursor.as_ref()) {
+        Some(_) => Err(ErrorData::invalid_params(
+            "this list is not paginated, so the server issued no cursor",
+            None,
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Trait for extracting parts from a context, unifying tool and prompt extraction
 pub trait FromContextPart<C>: Sized {
     fn from_context_part(context: &mut C) -> Result<Self, crate::ErrorData>;
@@ -217,10 +231,7 @@ where
     C: AsRequestContext,
 {
     fn from_context_part(context: &mut C) -> Result<Self, crate::ErrorData> {
-        let request_context = context.as_request_context_mut();
-        let mut meta = crate::model::RequestMetaObject::default();
-        std::mem::swap(&mut meta, &mut request_context.meta);
-        Ok(meta)
+        Ok(context.as_request_context().meta.clone())
     }
 }
 

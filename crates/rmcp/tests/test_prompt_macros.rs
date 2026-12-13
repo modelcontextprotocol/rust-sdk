@@ -76,6 +76,21 @@ impl Server {
     async fn const_description_prompt(&self) -> Vec<PromptMessage> {
         vec![]
     }
+
+    #[prompt(description = "A prompt whose fn name is a keyword")]
+    async fn r#type(&self) -> Vec<PromptMessage> {
+        vec![]
+    }
+}
+
+#[test]
+fn test_raw_identifier_fn_name_is_the_prompt_name() {
+    let prompt = Server::type_prompt_attr();
+    assert_eq!(prompt.name, "type");
+
+    let router = Server::prompt_router();
+    assert!(router.has_route("type"));
+    assert!(!router.has_route("r#type"));
 }
 
 const CONST_PROMPT_DESCRIPTION: &str = "Prompt description from a const";

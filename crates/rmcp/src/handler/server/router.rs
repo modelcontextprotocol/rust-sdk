@@ -4,7 +4,8 @@ use prompt::{IntoPromptRoute, PromptRoute};
 use tool::{IntoToolRoute, ToolRoute};
 
 use super::{
-    ServerHandler, reject_undeclared_task, shape_result_for_protocol_version, validate_request_meta,
+    ServerHandler, common::reject_cursor, reject_undeclared_task,
+    shape_result_for_protocol_version, validate_request_meta,
 };
 use crate::{
     RoleServer, Service,
@@ -175,8 +176,9 @@ where
                         .await
                 }
             }
-            ClientRequest::ListToolsRequest(_) => {
+            ClientRequest::ListToolsRequest(request) => {
                 validate_request_meta(self, &context, false)?;
+                reject_cursor(request.params.as_ref())?;
                 let tools = self.tool_router.list_all();
                 shape_result_for_protocol_version(
                     Ok(ServerResult::ListToolsResult(ListToolsResult {
@@ -207,8 +209,9 @@ where
                         .await
                 }
             }
-            ClientRequest::ListPromptsRequest(_) => {
+            ClientRequest::ListPromptsRequest(request) => {
                 validate_request_meta(self, &context, false)?;
+                reject_cursor(request.params.as_ref())?;
                 let prompts = self.prompt_router.list_all();
                 shape_result_for_protocol_version(
                     Ok(ServerResult::ListPromptsResult(ListPromptsResult {

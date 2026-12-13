@@ -24,7 +24,7 @@ use std::{
     time::Instant,
 };
 
-use futures::Future;
+use futures::{Future, FutureExt};
 use tokio::sync::oneshot;
 
 use crate::{
@@ -92,6 +92,11 @@ impl TaskContext {
             entry.pending_inputs.insert(key.clone(), (request, tx));
             entry.touch();
         }
+        let _withdraw_on_drop = PendingInputGuard {
+            inner: self.inner.clone(),
+            task_id: self.task_id.clone(),
+            key,
+        };
         // The sender is dropped when `tasks/cancel` clears pending inputs.
         rx.await.map_err(|_| TaskExit::Cancelled)
     }
@@ -142,6 +147,25 @@ impl TaskContext {
             if rx.changed().await.is_err() {
                 return;
             }
+        }
+    }
+}
+
+struct PendingInputGuard {
+    inner: Arc<Mutex<TaskManagerInner>>,
+    task_id: String,
+    key: String,
+}
+
+impl Drop for PendingInputGuard {
+    fn drop(&mut self) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        if let Some(entry) = inner.tasks.get_mut(&self.task_id)
+            && entry.pending_inputs.remove(&self.key).is_some()
+        {
+            entry.touch();
         }
     }
 }
@@ -312,6 +336,9 @@ impl TaskManager {
     ///
     /// `make_future` receives a [`TaskContext`] for mid-task input requests,
     /// status messages, and cooperative cancellation checks.
+    ///
+    /// If the operation panics, the task settles as `failed` with an internal
+    /// error; the panic message is not sent to the client.
     pub fn spawn<F>(&self, options: TaskOptions, make_future: F) -> Task
     where
         F: FnOnce(TaskContext) -> TaskFuture,
@@ -346,14 +373,42 @@ impl TaskManager {
             task_id: task_id.clone(),
             inner: self.inner.clone(),
         };
-        let future = make_future(context);
+        // The entry is already visible, so a panic in the factory itself would
+        // leave it `working` with no operation behind it. Remove it and let the
+        // panic continue: the caller gets no task, so none is left to observe.
+        let future =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make_future(context))) {
+                Ok(future) => future,
+                Err(panic) => {
+                    self.inner
+                        .lock()
+                        .expect("task manager lock poisoned")
+                        .tasks
+                        .remove(&task_id);
+                    std::panic::resume_unwind(panic);
+                }
+            };
         let inner = self.inner.clone();
         let id_for_task = task_id.clone();
         let originating_request = crate::service::ORIGINATING_REQUEST
             .try_with(|id| id.clone())
             .ok();
         let handle = tokio::spawn(async move {
-            let result = run_task_operation(originating_request, future).await;
+            // A panic would unwind this spawned task before the terminal state
+            // below is recorded, leaving the task `working` with nothing left
+            // to settle it. Record it as a failure instead. The panic payload
+            // is not sent to the client; the panic hook has already reported it.
+            let result =
+                std::panic::AssertUnwindSafe(run_task_operation(originating_request, future))
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_panic| {
+                        tracing::error!(task_id = %id_for_task, "task operation panicked");
+                        Err(TaskExit::Error(McpError::internal_error(
+                            "task operation panicked".to_string(),
+                            None,
+                        )))
+                    });
             let mut inner = inner.lock().expect("task manager lock poisoned");
             if let Some(entry) = inner.tasks.get_mut(&id_for_task) {
                 if entry.terminal.is_none() {
@@ -603,6 +658,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn panicking_operation_settles_as_failed() {
+        let manager = TaskManager::new();
+        // No TTL, so nothing but the operation's own exit can settle the task.
+        let task = manager.spawn(TaskOptions::default().with_ttl_ms(None), |_ctx| {
+            Box::pin(async { panic!("secret detail") })
+        });
+
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let detailed = manager.get_task(&task.task_id).unwrap();
+            if detailed.status() == TaskStatus::Working {
+                continue;
+            }
+            assert_eq!(detailed.status(), TaskStatus::Failed);
+            let TaskPayload::Failed { error } = detailed.payload else {
+                panic!("unexpected payload: {:?}", detailed.payload);
+            };
+            assert_eq!(
+                error.get("code"),
+                Some(&serde_json::json!(
+                    crate::model::ErrorCode::INTERNAL_ERROR.0
+                ))
+            );
+            let message = error.get("message").and_then(|m| m.as_str()).unwrap();
+            assert!(!message.contains("secret detail"), "{message}");
+            assert_eq!(manager.running_task_count(), 0);
+            return;
+        }
+        panic!("task whose operation panicked is still `working`");
+    }
+
+    #[tokio::test]
+    async fn panicking_factory_leaves_no_task_behind() {
+        let manager = TaskManager::new();
+        let spawned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            manager.spawn(TaskOptions::default().with_ttl_ms(None), |_ctx| {
+                panic!("factory failed")
+            })
+        }));
+        assert!(
+            spawned.is_err(),
+            "the factory's panic should reach the caller"
+        );
+        assert_eq!(manager.running_task_count(), 0);
+        assert!(manager.inner.lock().unwrap().tasks.is_empty());
+    }
+
+    #[tokio::test]
     async fn cancel_settles_to_cancelled_when_operation_honors_it() {
         let manager = TaskManager::new();
         let task = manager.spawn(TaskOptions::default(), |ctx| {
@@ -750,6 +853,61 @@ mod tests {
             manager.get_task(&task.task_id).unwrap().status(),
             TaskStatus::Cancelled
         );
+    }
+
+    #[tokio::test]
+    async fn abandoned_input_request_is_withdrawn() {
+        let manager = TaskManager::new();
+        let (gave_up_tx, gave_up_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let task = manager.spawn(TaskOptions::default(), |ctx| {
+            Box::pin(async move {
+                let request: InputRequest = serde_json::from_value(serde_json::json!({
+                    "method": "elicitation/create",
+                    "params": {
+                        "message": "Still there?",
+                        "requestedSchema": {"type": "object", "properties": {}}
+                    }
+                }))
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                let asked = ctx.request_input("ask-0", request);
+                let timed_out =
+                    tokio::time::timeout(std::time::Duration::from_millis(20), asked).await;
+                assert!(timed_out.is_err());
+                let _ = gave_up_tx.send(());
+                let _ = release_rx.await;
+                Ok(ok_result("done without an answer"))
+            })
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), gave_up_rx)
+            .await
+            .expect("operation should give up on the input request")
+            .expect("operation should signal that it gave up");
+
+        let detailed = manager.get_task(&task.task_id).unwrap();
+        assert_eq!(detailed.status(), TaskStatus::Working);
+        assert!(matches!(detailed.payload, TaskPayload::Working));
+
+        manager
+            .update_task(
+                &task.task_id,
+                [("ask-0".to_string(), serde_json::json!({"action": "accept"}))],
+            )
+            .unwrap();
+        assert_eq!(
+            manager.get_task(&task.task_id).unwrap().status(),
+            TaskStatus::Working
+        );
+
+        let _ = release_tx.send(());
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            if manager.get_task(&task.task_id).unwrap().status() == TaskStatus::Completed {
+                return;
+            }
+        }
+        panic!("task did not complete after giving up on its input request");
     }
 
     #[tokio::test]

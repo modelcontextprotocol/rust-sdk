@@ -72,9 +72,24 @@ impl Server {
     #[tool]
     #[allow(clippy::unused_async)]
     async fn doc_before_attribute_tool(&self) {}
+
+    #[tool(description = "A tool whose fn name is a keyword")]
+    async fn r#move(&self) -> String {
+        "moved".to_string()
+    }
 }
 
 const CONST_TOOL_DESCRIPTION: &str = "Description from a const";
+
+#[test]
+fn test_raw_identifier_fn_name_is_the_tool_name() {
+    let tool = Server::move_tool_attr();
+    assert_eq!(tool.name, "move");
+
+    let router = Server::tool_router();
+    assert!(router.has_route("move"));
+    assert!(!router.has_route("r#move"));
+}
 
 #[test]
 fn test_description_accepts_const_and_concat_exprs() {

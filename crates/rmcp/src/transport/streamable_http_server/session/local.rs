@@ -15,6 +15,7 @@ use tokio::{
     time::Instant,
 };
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::instrument;
 
 use crate::{
@@ -189,6 +190,14 @@ pub struct EventId {
     index: usize,
 }
 
+impl EventId {
+    /// The index of the first event to replay on resume. `Last-Event-ID`
+    /// names the last event the client received, so replay starts after it.
+    fn next_index(&self) -> usize {
+        self.index.saturating_add(1)
+    }
+}
+
 impl std::fmt::Display for EventId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.index)?;
@@ -269,7 +278,10 @@ impl CachedTx {
         session_id: &SessionId,
         event_store: Option<Arc<dyn EventStore>>,
     ) -> Self {
-        Self::new(tx, None, 0, format!("{session_id}:common"), event_store)
+        // Index 0 is the priming event that opens a standalone stream, which
+        // is not cached. Events start at 1, so `Last-Event-ID: 0` always
+        // means that no event has been read yet.
+        Self::new(tx, None, 1, format!("{session_id}:common"), event_store)
     }
 
     fn next_event_id(&self) -> EventId {
@@ -328,7 +340,8 @@ impl CachedTx {
         });
     }
 
-    async fn sync(&mut self, index: usize) -> Result<(), SessionError> {
+    /// Replays the cached events whose index is at least `from_index`.
+    async fn sync(&mut self, from_index: usize) -> Result<(), SessionError> {
         let Some(front) = self.cache.front() else {
             return Ok(());
         };
@@ -337,7 +350,7 @@ impl CachedTx {
             .as_deref()
             .unwrap_or_default()
             .parse::<EventId>()?;
-        let sync_index = index.saturating_sub(front_event_id.index);
+        let sync_index = from_index.saturating_sub(front_event_id.index);
         if sync_index > self.cache.len() {
             // invalid index
             return Err(SessionError::InvalidEventId);
@@ -381,6 +394,13 @@ pub struct LocalSessionWorker {
     event_rx: Receiver<SessionEvent>,
     session_config: SessionConfig,
     event_store: Option<Arc<dyn EventStore>>,
+    /// Cancelled by [`LocalSessionHandle::close`].
+    closing: CancellationToken,
+    /// Cancelled once initialization is done; see [`LocalSessionHandle::close`].
+    ready: CancellationToken,
+    /// Cancels the handle's `worker_done` when the worker is dropped. Declared last, so it is
+    /// dropped after every response-stream sender above.
+    _done: DropGuard,
 }
 
 impl LocalSessionWorker {
@@ -504,6 +524,10 @@ impl LocalSessionWorker {
                     .get(id)
                     .is_some_and(|channel| !channel.tx.tx.is_closed())
         })
+    }
+    /// Whether a client is still connected to a standalone stream.
+    fn has_standalone_listener(&self) -> bool {
+        !self.common.tx.is_closed() || self.shadow_txs.iter().any(|tx| !tx.is_closed())
     }
     fn next_idle_deadline(&self) -> Option<Instant> {
         self.session_config
@@ -698,8 +722,7 @@ impl LocalSessionWorker {
                 let is_completed = request_wise.completed_at.is_some();
                 let (tx, rx) = tokio::sync::mpsc::channel(self.session_config.channel_capacity);
                 request_wise.tx.tx = tx;
-                let index = last_event_id.index;
-                request_wise.tx.sync(index).await?;
+                request_wise.tx.sync(last_event_id.next_index()).await?;
                 if is_completed {
                     // Drop the sender after replaying so the stream ends
                     // instead of hanging indefinitely.
@@ -712,7 +735,7 @@ impl LocalSessionWorker {
                 })
             }
             None => {
-                self.resume_or_shadow_common(Some(last_event_id.index))
+                self.resume_or_shadow_common(Some(last_event_id.next_index()))
                     .await
             }
         }
@@ -721,8 +744,9 @@ impl LocalSessionWorker {
     async fn establish_common_channel(
         &mut self,
     ) -> Result<StreamableHttpMessageReceiver, SessionError> {
-        let last_event_index = self.event_store.is_none().then_some(0);
-        self.resume_or_shadow_common(last_event_index).await
+        // A new stream has read nothing: replay the whole cache.
+        let from_index = self.event_store.is_none().then_some(0);
+        self.resume_or_shadow_common(from_index).await
     }
 
     /// Resume the common channel, or create a shadow stream if the primary is
@@ -730,7 +754,7 @@ impl LocalSessionWorker {
     ///
     /// When the primary common channel is dead (receiver dropped), replace it
     /// so this stream becomes the new primary notification channel. Cached
-    /// messages are replayed from `last_event_index` so the client receives
+    /// messages are replayed from `from_index` so the client receives
     /// any events it missed (including server-initiated requests).
     ///
     /// When the primary is still active, create a "shadow" stream — an idle SSE
@@ -739,7 +763,7 @@ impl LocalSessionWorker {
     /// killing each other by repeatedly replacing the common channel sender.
     async fn resume_or_shadow_common(
         &mut self,
-        last_event_index: Option<usize>,
+        from_index: Option<usize>,
     ) -> Result<StreamableHttpMessageReceiver, SessionError> {
         let is_replacing_dead_primary = self.common.tx.is_closed();
         let capacity = if is_replacing_dead_primary {
@@ -752,8 +776,8 @@ impl LocalSessionWorker {
             // Primary common channel is dead — replace it.
             tracing::debug!("Replacing dead common channel with new primary");
             self.common.tx = tx;
-            if let Some(last_event_index) = last_event_index {
-                self.common.sync(last_event_index).await?;
+            if let Some(from_index) = from_index {
+                self.common.sync(from_index).await?;
             }
         } else {
             // Primary common channel is still active. Create a shadow stream
@@ -881,6 +905,10 @@ pub struct LocalSessionHandle {
     id: SessionId,
     // after all event_tx drop, inner task will be terminated
     event_tx: Sender<SessionEvent>,
+    closing: CancellationToken,
+    /// Cancelled by the worker once the session is initialized (it then takes session events).
+    ready: CancellationToken,
+    worker_done: CancellationToken,
 }
 
 impl LocalSessionHandle {
@@ -889,8 +917,16 @@ impl LocalSessionHandle {
         &self.id
     }
 
-    /// Close the session
+    /// Close the session. For an initialized session, returns once the session worker has
+    /// ended and dropped every response stream of the session, so nothing more is written for it
+    /// after the return. Before initialization it does not wait (a pending `initialize` still
+    /// gets its response).
     pub async fn close(&self) -> Result<(), SessionError> {
+        self.closing.cancel();
+        if self.ready.is_cancelled() {
+            self.worker_done.cancelled().await;
+            return Ok(());
+        }
         self.event_tx
             .send(SessionEvent::Close)
             .await
@@ -1136,8 +1172,15 @@ impl Worker for LocalSessionWorker {
             .send(Ok(()))
             .map_err(|_| WorkerQuitReason::HandlerTerminated)?;
         let ct = context.cancellation_token.clone();
+        let closing = self.closing.clone();
+        // Set before the first check below: a `close()` that saw it unset has already
+        // cancelled `closing`, so the check ends the worker before it takes any event.
+        self.ready.cancel();
         let mut idle_deadline = self.next_idle_deadline();
         loop {
+            if closing.is_cancelled() {
+                return Err(WorkerQuitReason::TransportClosed);
+            }
             self.evict_expired_channels();
             let next_eviction = self.next_completed_eviction_deadline();
             let event = tokio::select! {
@@ -1154,13 +1197,16 @@ impl Worker for LocalSessionWorker {
                 _ = ct.cancelled() => {
                     return Err(WorkerQuitReason::Cancelled)
                 }
+                _ = closing.cancelled() => {
+                    return Err(WorkerQuitReason::TransportClosed)
+                }
                 _ = async {
                     match idle_deadline {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
                         None => std::future::pending().await,
                     }
                 } => {
-                    if !self.has_awaited_request() {
+                    if !self.has_standalone_listener() && !self.has_awaited_request() {
                         return Err(WorkerQuitReason::IdleTimeout(
                             self.session_config.keep_alive.unwrap_or(Duration::MAX),
                         ))
@@ -1196,10 +1242,15 @@ impl Worker for LocalSessionWorker {
                             // no need to unregister resource
                         }
                     };
-                    let handle_result = self
-                        .handle_server_message(message)
+                    // A send blocked on a full response stream must not hold up a close.
+                    let Some(handle_result) = closing
+                        .run_until_cancelled(self.handle_server_message(message))
                         .await
-                        .map_err(LocalSessionWorkerError::FailToHandleMessage);
+                    else {
+                        return Err(WorkerQuitReason::TransportClosed);
+                    };
+                    let handle_result =
+                        handle_result.map_err(LocalSessionWorkerError::FailToHandleMessage);
                     let _ = responder.send(handle_result).inspect_err(|error| {
                         tracing::warn!(?error, "failed to send message to http service handler");
                     });
@@ -1222,16 +1273,33 @@ impl Worker for LocalSessionWorker {
                         }
                         _ => {}
                     }
-                    context.send_to_handler(json_rpc_message).await?;
+                    let Some(send_result) = closing
+                        .run_until_cancelled(context.send_to_handler(json_rpc_message))
+                        .await
+                    else {
+                        return Err(WorkerQuitReason::TransportClosed);
+                    };
+                    send_result?;
                 }
                 InnerEvent::FromHttpService(SessionEvent::EstablishRequestWiseChannel {
                     responder,
                 }) => {
-                    let handle_result = self.establish_request_wise_channel().await;
+                    // As for the sends above: no awaited step of the loop may hold up a close.
+                    let Some(handle_result) = closing
+                        .run_until_cancelled(self.establish_request_wise_channel())
+                        .await
+                    else {
+                        return Err(WorkerQuitReason::TransportClosed);
+                    };
                     let _ = responder.send(handle_result);
                 }
                 InnerEvent::FromHttpService(SessionEvent::EstablishCommonChannel { responder }) => {
-                    let handle_result = self.establish_common_channel().await;
+                    let Some(handle_result) = closing
+                        .run_until_cancelled(self.establish_common_channel())
+                        .await
+                    else {
+                        return Err(WorkerQuitReason::TransportClosed);
+                    };
                     let _ = responder.send(handle_result);
                 }
                 InnerEvent::FromHttpService(SessionEvent::CloseRequestWiseChannel {
@@ -1245,7 +1313,12 @@ impl Worker for LocalSessionWorker {
                     last_event_id,
                     responder,
                 }) => {
-                    let handle_result = self.resume(last_event_id).await;
+                    let Some(handle_result) = closing
+                        .run_until_cancelled(self.resume(last_event_id))
+                        .await
+                    else {
+                        return Err(WorkerQuitReason::TransportClosed);
+                    };
                     let _ = responder.send(handle_result);
                 }
                 InnerEvent::FromHttpService(SessionEvent::Close) => {
@@ -1256,8 +1329,14 @@ impl Worker for LocalSessionWorker {
                     retry_interval,
                     responder,
                 }) => {
-                    let handle_result =
-                        self.close_sse_stream(http_request_id, retry_interval).await;
+                    // The priming event of a disconnect can block on a full stream that the
+                    // client does not read.
+                    let Some(handle_result) = closing
+                        .run_until_cancelled(self.close_sse_stream(http_request_id, retry_interval))
+                        .await
+                    else {
+                        return Err(WorkerQuitReason::TransportClosed);
+                    };
                     let _ = responder.send(handle_result);
                 }
                 _ => {
@@ -1274,10 +1353,10 @@ pub struct SessionConfig {
     /// the capacity of the channel for the session. Default is 16.
     pub channel_capacity: usize,
     /// The session will be closed after this duration of inactivity.
-    /// An unanswered request extends the session for as long as the client
-    /// stays connected to that request's stream. Once the client disconnects,
-    /// the session closes within this duration even if the request never
-    /// completes.
+    /// A standalone (`GET`) stream or an unanswered request extends the
+    /// session for as long as the client stays connected to its stream. Once
+    /// the client disconnects, the session closes within this duration even
+    /// if the request never completes.
     ///
     /// This serves as a safety net for cleaning up sessions whose HTTP
     /// connections have silently dropped (e.g., due to an HTTP/2
@@ -1346,9 +1425,15 @@ fn create_local_session_with_event_store(
     let (common_tx, _) = tokio::sync::mpsc::channel(config.channel_capacity);
     let common = CachedTx::new_common(common_tx, &id, event_store.clone());
     tracing::info!(session_id = ?id, "create new session");
+    let closing = CancellationToken::new();
+    let ready = CancellationToken::new();
+    let worker_done = CancellationToken::new();
     let handle = LocalSessionHandle {
         event_tx,
         id: id.clone(),
+        closing: closing.clone(),
+        ready: ready.clone(),
+        worker_done: worker_done.clone(),
     };
     let session_worker = LocalSessionWorker {
         next_http_request_id: 0,
@@ -1360,6 +1445,9 @@ fn create_local_session_with_event_store(
         event_rx,
         session_config: config.clone(),
         event_store,
+        closing,
+        ready,
+        _done: worker_done.drop_guard(),
     };
     (handle, session_worker)
 }
@@ -1712,6 +1800,45 @@ mod completed_channel_resume_tests {
         tokio::task::yield_now().await;
     }
 
+    /// A disconnect whose priming event is blocked on a full stream that the client does not
+    /// read must not hold up a close of the session.
+    #[tokio::test(start_paused = true)]
+    async fn close_does_not_wait_for_a_disconnect_blocked_on_a_full_stream() {
+        const RETRY: Duration = Duration::from_millis(50);
+        let config = SessionConfig {
+            channel_capacity: 1,
+            keep_alive: None,
+            sse_retry: Some(RETRY),
+            ..SessionConfig::default()
+        };
+        let (handle, mut transport) = spawn_initialized_session(config).await;
+        // The stream's own priming event fills its one slot; the client does not read it.
+        let mut receiver = start_ping_request(&handle, &mut transport, RequestId::Number(2)).await;
+        let http_request_id = receiver.http_request_id.unwrap();
+
+        let disconnect = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.close_sse_stream(http_request_id, Some(RETRY)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !disconnect.is_finished(),
+            "the disconnect should be blocked on the full stream"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), handle.close())
+            .await
+            .expect("close must not wait for the blocked disconnect")
+            .unwrap();
+
+        assert!(disconnect.await.unwrap().is_err());
+        assert!(receiver.inner.recv().await.is_some());
+        assert!(
+            receiver.inner.recv().await.is_none(),
+            "the stream ends after the close, without the disconnect's priming event"
+        );
+    }
+
     const KEEP_ALIVE: Duration = Duration::from_secs(10);
 
     fn keep_alive_config() -> SessionConfig {
@@ -1746,6 +1873,39 @@ mod completed_channel_resume_tests {
     async fn keep_alive_should_close_session_when_client_abandons_request() {
         let (handle, mut transport) = spawn_initialized_session(keep_alive_config()).await;
         let receiver = start_ping_request(&handle, &mut transport, RequestId::Number(2)).await;
+
+        drop(receiver);
+        advance(KEEP_ALIVE).await;
+
+        assert!(handle.event_tx.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_should_not_close_session_when_client_holds_standalone_stream() {
+        let (handle, _transport) = spawn_initialized_session(keep_alive_config()).await;
+        let _receiver = handle.establish_common_channel().await.unwrap();
+
+        advance(KEEP_ALIVE * 3).await;
+
+        assert!(!handle.event_tx.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_should_not_close_session_when_client_holds_shadow_stream() {
+        let (handle, _transport) = spawn_initialized_session(keep_alive_config()).await;
+        let primary = handle.establish_common_channel().await.unwrap();
+        let _shadow = handle.establish_common_channel().await.unwrap();
+
+        drop(primary);
+        advance(KEEP_ALIVE * 3).await;
+
+        assert!(!handle.event_tx.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_should_close_session_when_client_drops_standalone_stream() {
+        let (handle, _transport) = spawn_initialized_session(keep_alive_config()).await;
+        let receiver = handle.establish_common_channel().await.unwrap();
 
         drop(receiver);
         advance(KEEP_ALIVE).await;
@@ -1961,5 +2121,130 @@ mod completed_channel_resume_tests {
             "idle keep_alive timeout must not be extended by cache eviction wakeup"
         );
         drop(handle);
+    }
+}
+
+#[cfg(test)]
+mod resume_replay_tests {
+    use super::*;
+    use crate::model::{NumberOrString, ProgressNotification, ToolListChangedNotification};
+
+    /// Takes what a resume has replayed. `sync` sends before `resume` returns,
+    /// so nothing is still on its way when this runs.
+    fn replayed_ids(receiver: &mut StreamableHttpMessageReceiver) -> Vec<String> {
+        let mut ids = Vec::new();
+        while let Ok(event) = receiver.inner.try_recv() {
+            ids.push(event.event_id.expect("cached events carry an id"));
+        }
+        ids
+    }
+
+    fn progress(token: &ProgressToken, progress: f64) -> ServerJsonRpcMessage {
+        ServerJsonRpcMessage::notification(
+            ProgressNotification::new(ProgressNotificationParam::new(token.clone(), progress))
+                .into(),
+        )
+    }
+
+    fn tool_list_changed() -> ServerJsonRpcMessage {
+        ServerJsonRpcMessage::notification(ToolListChangedNotification::default().into())
+    }
+
+    #[tokio::test]
+    async fn request_wise_resume_replays_only_events_after_last_event_id() {
+        let (_handle, mut worker) = create_local_session("test-session", SessionConfig::default());
+        let mut receiver = worker.establish_request_wise_channel().await.unwrap();
+        let http_request_id = receiver.http_request_id.unwrap();
+        let token = ProgressToken(NumberOrString::Number(9));
+        worker.register_resource(ResourceKey::ProgressToken(token.clone()), http_request_id);
+
+        worker
+            .handle_server_message(progress(&token, 1.0))
+            .await
+            .unwrap();
+        worker
+            .handle_server_message(progress(&token, 2.0))
+            .await
+            .unwrap();
+        // The priming event, then the two progress notifications.
+        assert_eq!(replayed_ids(&mut receiver), ["0/0", "1/0", "2/0"]);
+        drop(receiver);
+
+        // The client read up to the first progress notification.
+        let mut resumed = worker.resume("1/0".parse().unwrap()).await.unwrap();
+        assert_eq!(replayed_ids(&mut resumed), ["2/0"]);
+        drop(resumed);
+
+        // The client read everything: there is nothing to replay.
+        let mut resumed = worker.resume("2/0".parse().unwrap()).await.unwrap();
+        assert!(replayed_ids(&mut resumed).is_empty());
+        drop(resumed);
+
+        // The client read only the priming event.
+        let mut resumed = worker.resume("0/0".parse().unwrap()).await.unwrap();
+        assert_eq!(replayed_ids(&mut resumed), ["1/0", "2/0"]);
+    }
+
+    #[tokio::test]
+    async fn request_wise_resume_rejects_an_event_id_that_was_never_sent() {
+        let (_handle, mut worker) = create_local_session("test-session", SessionConfig::default());
+        let receiver = worker.establish_request_wise_channel().await.unwrap();
+        drop(receiver);
+
+        // Only the priming event `0/0` exists.
+        let result = worker.resume("1/0".parse().unwrap()).await;
+        assert!(matches!(result, Err(SessionError::InvalidEventId)));
+    }
+
+    #[tokio::test]
+    async fn common_resume_replays_only_events_after_last_event_id() {
+        let (_handle, mut worker) = create_local_session("test-session", SessionConfig::default());
+        let mut receiver = worker.establish_common_channel().await.unwrap();
+        worker
+            .handle_server_message(tool_list_changed())
+            .await
+            .unwrap();
+        worker
+            .handle_server_message(tool_list_changed())
+            .await
+            .unwrap();
+        let sent = replayed_ids(&mut receiver);
+        assert_eq!(sent.len(), 2);
+        // `0` is the id of the priming event that opens a standalone stream.
+        // An event must not share it, or `Last-Event-ID: 0` could not tell
+        // "read the priming event only" from "read the first event".
+        assert!(!sent.contains(&"0".to_owned()), "{sent:?}");
+        drop(receiver);
+
+        // The client read up to the first event.
+        let mut resumed = worker.resume(sent[0].parse().unwrap()).await.unwrap();
+        assert_eq!(replayed_ids(&mut resumed), [sent[1].as_str()]);
+        drop(resumed);
+
+        // The client read everything: there is nothing to replay.
+        let mut resumed = worker.resume(sent[1].parse().unwrap()).await.unwrap();
+        assert!(replayed_ids(&mut resumed).is_empty());
+        drop(resumed);
+
+        // The client read only the priming event.
+        let mut resumed = worker.resume("0".parse().unwrap()).await.unwrap();
+        assert_eq!(replayed_ids(&mut resumed), sent);
+    }
+
+    #[tokio::test]
+    async fn new_standalone_stream_replays_every_cached_event() {
+        let (_handle, mut worker) = create_local_session("test-session", SessionConfig::default());
+        // Sent before any standalone stream is open: cached for the first one.
+        worker
+            .handle_server_message(tool_list_changed())
+            .await
+            .unwrap();
+        worker
+            .handle_server_message(tool_list_changed())
+            .await
+            .unwrap();
+
+        let mut receiver = worker.establish_common_channel().await.unwrap();
+        assert_eq!(replayed_ids(&mut receiver).len(), 2);
     }
 }
