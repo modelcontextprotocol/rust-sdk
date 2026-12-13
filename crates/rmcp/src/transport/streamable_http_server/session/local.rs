@@ -1243,14 +1243,14 @@ impl Worker for LocalSessionWorker {
                         }
                     };
                     // A send blocked on a full response stream must not hold up a close.
-                    let handle_result = tokio::select! {
-                        result = self.handle_server_message(message) => {
-                            result.map_err(LocalSessionWorkerError::FailToHandleMessage)
-                        }
-                        _ = closing.cancelled() => {
-                            return Err(WorkerQuitReason::TransportClosed)
-                        }
+                    let Some(handle_result) = closing
+                        .run_until_cancelled(self.handle_server_message(message))
+                        .await
+                    else {
+                        return Err(WorkerQuitReason::TransportClosed);
                     };
+                    let handle_result =
+                        handle_result.map_err(LocalSessionWorkerError::FailToHandleMessage);
                     let _ = responder.send(handle_result).inspect_err(|error| {
                         tracing::warn!(?error, "failed to send message to http service handler");
                     });
@@ -1273,31 +1273,32 @@ impl Worker for LocalSessionWorker {
                         }
                         _ => {}
                     }
-                    tokio::select! {
-                        result = context.send_to_handler(json_rpc_message) => result?,
-                        _ = closing.cancelled() => {
-                            return Err(WorkerQuitReason::TransportClosed)
-                        }
-                    }
+                    let Some(send_result) = closing
+                        .run_until_cancelled(context.send_to_handler(json_rpc_message))
+                        .await
+                    else {
+                        return Err(WorkerQuitReason::TransportClosed);
+                    };
+                    send_result?;
                 }
                 InnerEvent::FromHttpService(SessionEvent::EstablishRequestWiseChannel {
                     responder,
                 }) => {
                     // As for the sends above: no awaited step of the loop may hold up a close.
-                    let handle_result = tokio::select! {
-                        result = self.establish_request_wise_channel() => result,
-                        _ = closing.cancelled() => {
-                            return Err(WorkerQuitReason::TransportClosed)
-                        }
+                    let Some(handle_result) = closing
+                        .run_until_cancelled(self.establish_request_wise_channel())
+                        .await
+                    else {
+                        return Err(WorkerQuitReason::TransportClosed);
                     };
                     let _ = responder.send(handle_result);
                 }
                 InnerEvent::FromHttpService(SessionEvent::EstablishCommonChannel { responder }) => {
-                    let handle_result = tokio::select! {
-                        result = self.establish_common_channel() => result,
-                        _ = closing.cancelled() => {
-                            return Err(WorkerQuitReason::TransportClosed)
-                        }
+                    let Some(handle_result) = closing
+                        .run_until_cancelled(self.establish_common_channel())
+                        .await
+                    else {
+                        return Err(WorkerQuitReason::TransportClosed);
                     };
                     let _ = responder.send(handle_result);
                 }
@@ -1312,11 +1313,11 @@ impl Worker for LocalSessionWorker {
                     last_event_id,
                     responder,
                 }) => {
-                    let handle_result = tokio::select! {
-                        result = self.resume(last_event_id) => result,
-                        _ = closing.cancelled() => {
-                            return Err(WorkerQuitReason::TransportClosed)
-                        }
+                    let Some(handle_result) = closing
+                        .run_until_cancelled(self.resume(last_event_id))
+                        .await
+                    else {
+                        return Err(WorkerQuitReason::TransportClosed);
                     };
                     let _ = responder.send(handle_result);
                 }
@@ -1330,11 +1331,11 @@ impl Worker for LocalSessionWorker {
                 }) => {
                     // The priming event of a disconnect can block on a full stream that the
                     // client does not read.
-                    let handle_result = tokio::select! {
-                        result = self.close_sse_stream(http_request_id, retry_interval) => result,
-                        _ = closing.cancelled() => {
-                            return Err(WorkerQuitReason::TransportClosed)
-                        }
+                    let Some(handle_result) = closing
+                        .run_until_cancelled(self.close_sse_stream(http_request_id, retry_interval))
+                        .await
+                    else {
+                        return Err(WorkerQuitReason::TransportClosed);
                     };
                     let _ = responder.send(handle_result);
                 }
@@ -1801,7 +1802,7 @@ mod completed_channel_resume_tests {
 
     /// A disconnect whose priming event is blocked on a full stream that the client does not
     /// read must not hold up a close of the session.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn close_does_not_wait_for_a_disconnect_blocked_on_a_full_stream() {
         const RETRY: Duration = Duration::from_millis(50);
         let config = SessionConfig {

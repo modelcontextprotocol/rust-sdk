@@ -3,20 +3,15 @@
     feature = "transport-streamable-http-server",
     not(feature = "local")
 ))]
-//! A session's HTTP DELETE is acknowledged before its worker has taken the close.
+//! A tool's progress or result must not reach its response stream after the session's DELETE
+//! is acknowledged.
 //!
 //! Streamable HTTP, legacy session mode, `LocalSessionManager` with a channel capacity of 2. A
 //! `tools/call` is in flight on the session; its tool has sent three progress notifications and
 //! the client has read none, so two are buffered in the request's SSE channel and the session
-//! worker is blocked handing over the third. The client sends `DELETE`; the server answers 202
-//! (`close_session` only queues `SessionEvent::Close`). Only then is the tool allowed to return.
-//! The client then reads the request's stream to its end.
-//!
-//! A result produced after the 202 must never reach the client: the session was closed before the
-//! tool returned. The worker's `select!` takes the queued `Close` or the tool's response in either
-//! order, so on the current code some of the trials deliver the result. Nor may an item be handed
-//! to the stream after the 202: the client read nothing before it, so at most `CAPACITY` items
-//! were in the channel then; a third progress notification was handed over after the 202.
+//! worker is blocked handing over the third. The client sends `DELETE` and gets 202; only then is
+//! the tool allowed to return. The client then reads the request's stream to its end and must see
+//! at most `CAPACITY` progress notifications and no result.
 
 use std::{sync::Arc, time::Duration};
 
