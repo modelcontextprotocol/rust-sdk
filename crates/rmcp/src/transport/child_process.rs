@@ -4,7 +4,10 @@ use futures::future::Future;
 use process_wrap::tokio::{ChildWrapper, CommandWrap};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 
-use super::{RxJsonRpcMessage, Transport, TxJsonRpcMessage, async_rw::AsyncRwTransport};
+use super::{
+    RxJsonRpcMessage, Transport, TxJsonRpcMessage,
+    async_rw::{AsyncRwTransport, DEFAULT_MAX_LINE_LENGTH},
+};
 use crate::RoleClient;
 
 const MAX_WAIT_ON_DROP_SECS: u64 = 3;
@@ -142,6 +145,7 @@ pub struct TokioChildProcessBuilder {
     stdin: Stdio,
     stdout: Stdio,
     stderr: Stdio,
+    max_line_length: usize,
 }
 
 impl TokioChildProcessBuilder {
@@ -151,6 +155,7 @@ impl TokioChildProcessBuilder {
             stdin: Stdio::piped(),
             stdout: Stdio::piped(),
             stderr: Stdio::inherit(),
+            max_line_length: DEFAULT_MAX_LINE_LENGTH,
         }
     }
 
@@ -170,6 +175,20 @@ impl TokioChildProcessBuilder {
         self
     }
 
+    /// Override the maximum size of a single line read from the child's stdout.
+    ///
+    /// Defaults to [`DEFAULT_MAX_LINE_LENGTH`]. See
+    /// [`AsyncRwTransport::with_max_line_length`] for details on behaviour
+    /// when the limit is exceeded.
+    pub fn max_line_length(mut self, max_line_length: usize) -> Self {
+        debug_assert!(
+            max_line_length > 0,
+            "max_line_length must be greater than zero"
+        );
+        self.max_line_length = max_line_length;
+        self
+    }
+
     /// Spawn the child process. Returns the transport plus an optional captured stderr handle.
     pub fn spawn(mut self) -> std::io::Result<(TokioChildProcess, Option<ChildStderr>)> {
         self.cmd
@@ -180,7 +199,8 @@ impl TokioChildProcessBuilder {
 
         let (child, stdout, stdin, stderr_opt) = child_process(self.cmd.spawn()?)?;
 
-        let transport = AsyncRwTransport::new(stdout, stdin);
+        let transport =
+            AsyncRwTransport::new(stdout, stdin).with_max_line_length(self.max_line_length);
         let proc = TokioChildProcess {
             child: ChildWithCleanup { inner: Some(child) },
             transport,

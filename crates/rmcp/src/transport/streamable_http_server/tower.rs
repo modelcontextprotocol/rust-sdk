@@ -25,17 +25,18 @@ use super::session::{
 use crate::{
     RoleServer,
     model::{
-        ClientCapabilities, ClientJsonRpcMessage, ClientNotification, ClientRequest, ErrorCode,
-        ErrorData, GetExtensions, GetMeta, Implementation, InitializeRequest,
-        InitializeRequestParams, InitializedNotification, JsonObject, JsonRpcError,
-        ProtocolVersion, RequestId, ServerConfig, ServerJsonRpcMessage, ServerResult,
+        ClientJsonRpcMessage, ClientNotification, ClientRequest, ErrorCode, ErrorData,
+        GetExtensions, GetMeta, InitializeRequest, InitializeRequestParams,
+        InitializedNotification, JsonObject, JsonRpcError, ProtocolVersion, RequestId,
+        ServerConfig, ServerJsonRpcMessage, ServerResult,
     },
     service::{
-        NotificationContext, RequestContext, Service, negotiate_protocol_version,
-        serve_directly_with_ct, serve_server_with_ct, uses_legacy_lifecycle,
+        NotificationContext, RequestContext, RxJsonRpcMessage, Service, TxJsonRpcMessage,
+        negotiate_protocol_version, serve_directly_with_ct, serve_server_with_ct,
+        uses_legacy_lifecycle,
     },
     transport::{
-        OneshotTransport, TransportAdapterIdentity,
+        OneshotTransport, Transport, TransportAdapterIdentity,
         common::{
             http_header::{
                 EVENT_STREAM_MIME_TYPE, HEADER_LAST_EVENT_ID, HEADER_MCP_METHOD,
@@ -217,7 +218,9 @@ type PendingRestores = Arc<tokio::sync::RwLock<HashMap<SessionId, RestoreResultS
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct StreamableHttpServerConfig {
-    /// The ping message duration for SSE connections.
+    /// The ping message duration for SSE connections. With `None`, a
+    /// silently dropped connection goes unnoticed, so its session is never
+    /// closed by `SessionConfig::keep_alive`.
     pub sse_keep_alive: Option<Duration>,
     /// The retry interval for SSE priming events.
     pub sse_retry: Option<Duration>,
@@ -1518,6 +1521,47 @@ where
     }
 }
 
+/// A session transport that reports when its input ends.
+///
+/// The input ends when the session is over, for example because its worker
+/// quit. The serve loop then still waits for running handlers, so
+/// `spawn_session_worker` uses this signal to close the session without
+/// waiting for them.
+struct InputClosedSignal<T> {
+    transport: T,
+    input_closed: CancellationToken,
+}
+
+impl<T> Transport<RoleServer> for InputClosedSignal<T>
+where
+    T: Transport<RoleServer>,
+{
+    type Error = T::Error;
+
+    fn name() -> Cow<'static, str> {
+        T::name()
+    }
+
+    fn send(
+        &mut self,
+        item: TxJsonRpcMessage<RoleServer>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        self.transport.send(item)
+    }
+
+    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
+        let message = self.transport.receive().await;
+        if message.is_none() {
+            self.input_closed.cancel();
+        }
+        message
+    }
+
+    fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.transport.close()
+    }
+}
+
 /// Guard used inside [`StreamableHttpService::try_restore_from_store`].
 ///
 /// Ensures the `pending_restores` map entry is always cleaned up — even when
@@ -1742,8 +1786,13 @@ where
             .map(|tool| tool.input_schema)
     }
 
-    /// Spawn a task that runs `serve_server_with_ct` for the given session,
-    /// waits for it to finish, and then calls `close_session`.
+    /// Spawn a task that runs `serve_server_with_ct` for the given session and
+    /// calls `close_session` once the session is over.
+    ///
+    /// The session is over when its transport's input ends or the serve loop
+    /// finishes, whichever comes first. After the input ends, the serve loop
+    /// may still wait for running handlers; the session is closed before that
+    /// wait, so that requests to it get `404 Not Found` in the meantime.
     ///
     /// The session inherits the server's cancellation token so cancelling the
     /// server terminates stateful sessions as well as their response streams.
@@ -1764,30 +1813,49 @@ where
         M: SessionManager,
     {
         tokio::spawn(async move {
-            let svc = serve_server_with_ct::<S, M::Transport, _, TransportAdapterIdentity>(
-                service,
+            let input_closed = CancellationToken::new();
+            let transport = InputClosedSignal {
                 transport,
-                cancellation_token,
-            )
+                input_closed: input_closed.clone(),
+            };
+            let svc = serve_server_with_ct::<
+                S,
+                InputClosedSignal<M::Transport>,
+                _,
+                TransportAdapterIdentity,
+            >(service, transport, cancellation_token)
             .await;
+            let close_session = async {
+                let _ = session_manager
+                    .close_session(&session_id)
+                    .await
+                    .inspect_err(|e| {
+                        tracing::error!("Failed to close session {session_id}: {e}");
+                    });
+            };
             match svc {
                 Ok(svc) => {
                     if let Some(tx) = init_done_tx {
                         let _ = tx.send(());
                     }
-                    let _ = svc.waiting().await;
+                    let mut waiting = std::pin::pin!(svc.waiting());
+                    let input_closed = tokio::select! {
+                        _ = input_closed.cancelled() => true,
+                        _ = &mut waiting => false,
+                    };
+                    // Close the session exactly once. A second call after the
+                    // wait could close a session restored under the same ID.
+                    close_session.await;
+                    if input_closed {
+                        let _ = waiting.await;
+                    }
                 }
                 Err(e) => {
                     tracing::error!("Failed to serve session: {e}");
                     // Dropping init_done_tx (if Some) signals failure to the caller.
+                    close_session.await;
                 }
             }
-            let _ = session_manager
-                .close_session(&session_id)
-                .await
-                .inspect_err(|e| {
-                    tracing::error!("Failed to close session {session_id}: {e}");
-                });
         });
     }
 
@@ -2416,12 +2484,6 @@ where
                             .serve_negotiated_request_directly(service, request, part)
                             .await;
                     }
-                    // Build a peer_info so context.protocol_version() works inside handlers.
-                    // serve_directly skips the handshake and receives None by default, making
-                    // protocol_version() always return None in stateless mode. We reconstruct it:
-                    // - initialize requests: version comes from the request body params
-                    // - all other requests: version comes from the MCP-Protocol-Version header
-                    //   (already validated above; absent header defaults to 2025-03-26)
                     let peer_info = Self::peer_info_for_stateless_request(&request, &part.headers);
                     request.request.extensions_mut().insert(part);
                     let (transport, mut receiver) =
@@ -2520,6 +2582,31 @@ where
         let Some(session_id) = session_id else {
             return Ok(session_id_required_response());
         };
+        // check if session exists
+        let has_session = self
+            .session_manager
+            .has_session(&session_id)
+            .await
+            .map_err(internal_error_response("check session"))?;
+        if !has_session {
+            // A session that another instance initialized is known only to
+            // the external store. It is deleted there below, not restored.
+            let in_store = match &self.config.session_store {
+                Some(store) => store
+                    .load(session_id.as_ref())
+                    .await
+                    .map_err(internal_error_response("load session"))?
+                    .is_some(),
+                None => false,
+            };
+            if !in_store {
+                // MCP spec: server MUST respond with 404 Not Found for terminated/unknown sessions
+                return Ok(Response::builder()
+                    .status(http::StatusCode::NOT_FOUND)
+                    .body(Full::new(Bytes::from("Not Found: Session not found")).boxed())
+                    .expect("valid response"));
+            }
+        }
         // Validate MCP-Protocol-Version header (per 2025-06-18 spec)
         validate_protocol_version_header(request.headers(), false)?;
         // close session
@@ -2537,33 +2624,32 @@ where
         Ok(accepted_response())
     }
 
-    /// Build a `InitializeRequestParams` (peer_info) for a stateless request so that
-    /// `context.protocol_version()` returns the correct value inside handlers.
+    /// Build the peer info that a stateless request has no handshake to supply.
     ///
-    /// `serve_directly` skips the MCP handshake and accepts `peer_info = None`,
-    /// which means `context.protocol_version()` is always `None` in stateless mode.
-    /// We reconstruct the protocol version from the available signal per request type:
-    /// - initialize: version is in the request body params (authoritative)
-    /// - all other requests: version is in the MCP-Protocol-Version header
-    ///   (validated before this point; absent header defaults to 2025-03-26)
+    /// `initialize` carries it in its params, minus the client's `_meta`. Other
+    /// requests carry the protocol version in a header and the client's identity
+    /// and capabilities in `_meta`; defaults fill in whatever is missing.
     fn peer_info_for_stateless_request(
         request: &crate::model::JsonRpcRequest<ClientRequest>,
         headers: &HeaderMap,
     ) -> Option<InitializeRequestParams> {
-        let version = if let ClientRequest::InitializeRequest(ref init) = request.request {
-            init.params.protocol_version.clone()
-        } else {
-            headers
-                .get(HEADER_MCP_PROTOCOL_VERSION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| serde_json::from_value(serde_json::Value::String(s.to_owned())).ok())
-                .unwrap_or(ProtocolVersion::V_2025_03_26)
-        };
+        if let ClientRequest::InitializeRequest(init) = &request.request {
+            return Some(InitializeRequestParams {
+                meta: None,
+                ..init.params.clone()
+            });
+        }
+        let protocol_version = headers
+            .get(HEADER_MCP_PROTOCOL_VERSION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| serde_json::from_value(serde_json::Value::String(s.to_owned())).ok())
+            .unwrap_or(ProtocolVersion::V_2025_03_26);
+        let meta = request.request.get_meta();
         Some(InitializeRequestParams {
             meta: None,
-            protocol_version: version,
-            capabilities: ClientCapabilities::default(),
-            client_info: Implementation::default(),
+            protocol_version,
+            capabilities: meta.client_capabilities().unwrap_or_default(),
+            client_info: meta.client_info().unwrap_or_default(),
         })
     }
 }

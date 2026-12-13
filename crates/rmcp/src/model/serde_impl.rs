@@ -55,6 +55,33 @@ pub(crate) mod json_float {
     }
 }
 
+/// Integer deserializer that also accepts integers in float form (`100.0`, `1e3`).
+pub(crate) mod json_integer {
+    use serde::{Deserialize, Deserializer, de::Error};
+    use serde_json::Number;
+
+    pub(crate) fn option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: TryFrom<u64> + TryFrom<i64>,
+    {
+        Option::<Number>::deserialize(deserializer)?
+            .map(|number| {
+                let value = match number.as_u64() {
+                    Some(unsigned) => T::try_from(unsigned).ok(),
+                    None => number
+                        .as_i64()
+                        .or_else(|| number.as_f64().and_then(crate::model::integral_f64_to_i64))
+                        .and_then(|signed| T::try_from(signed).ok()),
+                };
+                value.ok_or_else(|| {
+                    D::Error::custom(format_args!("expected an integer in range: {number}"))
+                })
+            })
+            .transpose()
+    }
+}
+
 /// Wire-side view of `params`: the `_meta` map plus the remaining fields.
 ///
 /// All metadata types are transparent wrappers over [`JsonObject`], so the
@@ -77,6 +104,11 @@ impl<P: Serialize> Serialize for WithMeta<'_, P> {
         // Serialize _rest to a Value so we can inspect and strip any duplicate _meta
         let mut rest_value =
             serde_json::to_value(&self._rest).map_err(serde::ser::Error::custom)?;
+
+        // Raw Value params (CustomRequest, CustomNotification) must be objects.
+        if !rest_value.is_object() && !rest_value.is_null() {
+            return Err(serde::ser::Error::custom("params must be an object"));
+        }
 
         // Extract _meta from the serialized params (if it's an object containing one)
         let params_meta: Option<JsonObject> = rest_value
@@ -421,12 +453,12 @@ impl Serialize for CustomRequest {
         S: serde::Serializer,
     {
         let _meta = request_meta(&self.extensions);
-        let params = self.params.as_ref();
+        let params = self.params.as_ref().filter(|v| !v.is_null());
 
         let params = if _meta.is_some() || params.is_some() {
             Some(WithMeta {
                 _meta,
-                _rest: &self.params,
+                _rest: params,
             })
         } else {
             None
@@ -469,12 +501,12 @@ impl Serialize for CustomNotification {
         S: serde::Serializer,
     {
         let _meta = notification_meta(&self.extensions);
-        let params = self.params.as_ref();
+        let params = self.params.as_ref().filter(|v| !v.is_null());
 
         let params = if _meta.is_some() || params.is_some() {
             Some(WithMeta {
                 _meta,
-                _rest: &self.params,
+                _rest: params,
             })
         } else {
             None
@@ -809,6 +841,52 @@ mod test {
         assert_eq!(
             serde_json::to_value(&req).unwrap(),
             json!({ "method": "custom/empty", "params": {} })
+        );
+
+        // Explicit JSON null params are treated like None (omitted unless _meta is present).
+        let req = CustomRequest::new("custom/null", Some(serde_json::Value::Null));
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            json!({ "method": "custom/null" })
+        );
+        let notification =
+            CustomNotification::new("notifications/null", Some(serde_json::Value::Null));
+        assert_eq!(
+            serde_json::to_value(&notification).unwrap(),
+            json!({ "method": "notifications/null" })
+        );
+    }
+
+    #[test]
+    fn test_custom_request_rejects_non_object_params() {
+        // Non-object params cannot be read back by the deserializer, so they
+        // must not be silently replaced with an empty object.
+        let req = CustomRequest::new("custom/echo", Some(json!([1, 2, 3])));
+        let err = serde_json::to_value(&req).unwrap_err();
+        assert!(err.to_string().contains("params must be an object"));
+
+        let notification = CustomNotification::new("notifications/custom", Some(json!("payload")));
+        assert!(serde_json::to_value(&notification).is_err());
+
+        // Object params, with and without _meta, keep the existing wire shape.
+        let req = CustomRequest::new("custom/echo", Some(json!({ "foo": "bar" })));
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            json!({ "method": "custom/echo", "params": { "foo": "bar" } })
+        );
+        let req = CustomRequest::new(
+            "custom/echo",
+            Some(json!({ "_meta": { "progressToken": 99 }, "foo": "bar" })),
+        );
+        assert_eq!(
+            serde_json::to_value(&req).unwrap()["params"]["_meta"]["progressToken"],
+            json!(99)
+        );
+
+        let req = CustomRequest::new("custom/no-params", None);
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            json!({ "method": "custom/no-params" })
         );
     }
 

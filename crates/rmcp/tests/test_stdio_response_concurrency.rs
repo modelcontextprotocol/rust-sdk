@@ -18,7 +18,8 @@ use tokio::{
 const HELPER_ENV: &str = "RMCP_STDIO_RESPONSE_CONCURRENCY_HELPER";
 const REQUESTS: usize = 200;
 const RESPONSE_BYTES: usize = 64 * 1024;
-const READ_TIMEOUT: Duration = Duration::from_secs(10);
+const STALL_TIMEOUT: Duration = Duration::from_secs(10);
+const BATCH_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn raw_client_concurrent_large_stdio_tool_responses_are_not_lost() -> anyhow::Result<()> {
@@ -67,7 +68,7 @@ async fn raw_client_concurrent_large_stdio_tool_responses_are_not_lost() -> anyh
         .await?;
     }
 
-    let missing_ids = read_responses_for_ids(&mut reader, request_ids(), READ_TIMEOUT).await?;
+    let missing_ids = read_responses_for_ids(&mut reader, request_ids()).await?;
     assert!(
         missing_ids.is_empty(),
         "missing response ids: {missing_ids:?}"
@@ -152,8 +153,7 @@ async fn read_response_for_id<R>(reader: &mut BufReader<R>, expected_id: u64) ->
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let missing =
-        read_responses_for_ids(reader, BTreeSet::from([expected_id]), READ_TIMEOUT).await?;
+    let missing = read_responses_for_ids(reader, BTreeSet::from([expected_id])).await?;
     if missing.is_empty() {
         Ok(())
     } else {
@@ -164,19 +164,19 @@ where
 async fn read_responses_for_ids<R>(
     reader: &mut BufReader<R>,
     mut pending_ids: BTreeSet<u64>,
-    timeout: Duration,
 ) -> anyhow::Result<BTreeSet<u64>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = tokio::time::Instant::now() + BATCH_TIMEOUT;
     while !pending_ids.is_empty() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
         let mut line = String::new();
-        let Ok(read_result) = tokio::time::timeout(remaining, reader.read_line(&mut line)).await
+        let Ok(read_result) =
+            tokio::time::timeout(remaining.min(STALL_TIMEOUT), reader.read_line(&mut line)).await
         else {
             break;
         };

@@ -28,7 +28,10 @@ impl ServerHandler for Server {
         context
             .peer
             .send_notification(ServerNotification::CustomNotification(
-                CustomNotification::new(NOTIFICATION_METHOD, Some(NOTIFICATION_PARAMS.into())),
+                CustomNotification::new(
+                    NOTIFICATION_METHOD,
+                    Some(serde_json::json!({ "value": NOTIFICATION_PARAMS })),
+                ),
             ))
             .await
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
