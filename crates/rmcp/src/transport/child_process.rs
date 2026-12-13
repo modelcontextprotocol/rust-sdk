@@ -191,6 +191,20 @@ impl TokioChildProcessBuilder {
 
     /// Spawn the child process. Returns the transport plus an optional captured stderr handle.
     pub fn spawn(mut self) -> std::io::Result<(TokioChildProcess, Option<ChildStderr>)> {
+        // A launcher such as `npx` keeps the real server as its own child. Unless the caller
+        // chose a grouping, group the launcher with its descendants so that the SIGTERM and
+        // kill steps of shutdown reach the server too.
+        #[cfg(unix)]
+        if !self.cmd.has_wrap::<process_wrap::tokio::ProcessGroup>()
+            && !self.cmd.has_wrap::<process_wrap::tokio::ProcessSession>()
+        {
+            self.cmd.wrap(process_wrap::tokio::ProcessGroup::leader());
+        }
+        #[cfg(windows)]
+        if !self.cmd.has_wrap::<process_wrap::tokio::JobObject>() {
+            self.cmd.wrap(process_wrap::tokio::JobObject);
+        }
+
         self.cmd
             .command_mut()
             .stdin(self.stdin)
@@ -400,6 +414,45 @@ mod tests {
             !status.success(),
             "Process with PID {} survived a cancelled graceful_shutdown",
             id
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tokio_child_process_graceful_shutdown_kills_a_launched_server() {
+        // A launcher that keeps the server as its own child, as `npx` does. The server ignores
+        // both stdin EOF and the launcher's exit.
+        let pid_file = std::env::temp_dir().join(format!(
+            "rmcp-launched-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+        let mut child_process = TokioChildProcess::new(Command::new("sh").configure(|cmd| {
+            cmd.arg("-c").arg(script);
+        }))
+        .unwrap();
+        let server_pid = loop {
+            match tokio::fs::read_to_string(&pid_file).await {
+                Ok(pid) if pid.ends_with('\n') => break pid.trim().to_owned(),
+                _ => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+            }
+        };
+
+        child_process.graceful_shutdown().await.unwrap();
+        let _ = tokio::fs::remove_file(&pid_file).await;
+
+        let status = Command::new("ps")
+            .arg("-p")
+            .arg(&server_pid)
+            .status()
+            .await
+            .unwrap();
+        assert!(
+            !status.success(),
+            "Server with PID {server_pid} outlived its launcher"
         );
     }
 
