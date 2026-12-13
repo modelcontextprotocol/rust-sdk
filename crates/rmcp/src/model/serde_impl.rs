@@ -55,6 +55,33 @@ pub(crate) mod json_float {
     }
 }
 
+/// Integer deserializer that also accepts integers in float form (`100.0`, `1e3`).
+pub(crate) mod json_integer {
+    use serde::{Deserialize, Deserializer, de::Error};
+    use serde_json::Number;
+
+    pub(crate) fn option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: TryFrom<u64> + TryFrom<i64>,
+    {
+        Option::<Number>::deserialize(deserializer)?
+            .map(|number| {
+                let value = match number.as_u64() {
+                    Some(unsigned) => T::try_from(unsigned).ok(),
+                    None => number
+                        .as_i64()
+                        .or_else(|| number.as_f64().and_then(crate::model::integral_f64_to_i64))
+                        .and_then(|signed| T::try_from(signed).ok()),
+                };
+                value.ok_or_else(|| {
+                    D::Error::custom(format_args!("expected an integer in range: {number}"))
+                })
+            })
+            .transpose()
+    }
+}
+
 /// Wire-side view of `params`: the `_meta` map plus the remaining fields.
 ///
 /// All metadata types are transparent wrappers over [`JsonObject`], so the

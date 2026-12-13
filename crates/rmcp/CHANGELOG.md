@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- *(model)* accept integer bounds written in float form ([#1581](https://github.com/modelcontextprotocol/rust-sdk/issues/1581))
+
 ## [3.13.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.12.1...rmcp-v3.13.0) - 2026-12-09
 
 ### Added
