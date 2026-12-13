@@ -1129,16 +1129,11 @@ impl Peer<RoleServer> {
         if let Some(client_info) = self.peer_info() {
             if let Some(elicit_capability) = &client_info.capabilities.elicitation {
                 let mut modes = HashSet::new();
-                // Backward compatibility: if neither form nor url is specified, assume form
-                if elicit_capability.form.is_none() && elicit_capability.url.is_none() {
+                if elicit_capability.supports_form() {
                     modes.insert(ElicitationMode::Form);
-                } else {
-                    if elicit_capability.form.is_some() {
-                        modes.insert(ElicitationMode::Form);
-                    }
-                    if elicit_capability.url.is_some() {
-                        modes.insert(ElicitationMode::Url);
-                    }
+                }
+                if elicit_capability.supports_url() {
+                    modes.insert(ElicitationMode::Url);
                 }
                 modes
             } else {
