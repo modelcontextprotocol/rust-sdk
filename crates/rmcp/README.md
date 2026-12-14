@@ -13,7 +13,7 @@
 
 The official Rust SDK for the [Model Context Protocol](https://modelcontextprotocol.io/specification/2026-07-28). Build MCP servers that expose tools, resources, and prompts to AI assistants — or build clients that connect to them.
 
-For **getting started**, **usage guides**, and **full MCP feature documentation** (resources, prompts, sampling, roots, logging, completions, subscriptions, etc.), see the [main README](../../README.md).
+For **getting started**, **usage guides**, and **full MCP feature documentation** (resources, prompts, sampling, roots, logging, completions, subscriptions, etc.), see the [main README](https://github.com/modelcontextprotocol/rust-sdk/blob/main/README.md).
 
 ## Feature Flags
 
@@ -21,7 +21,7 @@ For **getting started**, **usage guides**, and **full MCP feature documentation*
 |---------|-------------|---------|
 | `server` | Server functionality and the tool system | ✅ |
 | `client` | Client functionality | |
-| `macros` | `#[tool]` / `#[prompt]` macros (re-exports [`rmcp-macros`](../rmcp-macros)) | ✅ |
+| `macros` | `#[tool]` / `#[prompt]` macros (re-exports [`rmcp-macros`](https://docs.rs/rmcp-macros)) | ✅ |
 | `schemars` | JSON Schema generation for tool definitions | |
 | `chrono` | `chrono::DateTime` arguments for `Annotations::for_resource` and `with_timestamp`, and schemars' `chrono04` support | ✅ |
 | `auth` | OAuth 2.0 authentication support | |
@@ -51,7 +51,7 @@ The client transports include `client`, and the Streamable HTTP server transport
 | `reqwest-tls-no-provider` | Uses rustls without a default crypto provider (bring your own) |
 
 For enterprise-managed authorization, enable `auth-enterprise-managed` and a TLS
-backend such as `reqwest`. See the [EMA/XAA guide](../../docs/OAUTH_SUPPORT.md#enterprise-managed-authorization-emaxaa)
+backend such as `reqwest`. See the [EMA/XAA guide](https://github.com/modelcontextprotocol/rust-sdk/blob/main/docs/OAUTH_SUPPORT.md#enterprise-managed-authorization-emaxaa)
 for client authentication and an MCP connection example.
 
 ### Building without chrono
@@ -89,4 +89,4 @@ Any type that implements the [`Transport`](crate::transport::Transport) trait ca
 
 ## License
 
-This project is licensed under the terms specified in the repository's [LICENSE](../../LICENSE) file.
+This project is licensed under the terms specified in the repository's [LICENSE](https://github.com/modelcontextprotocol/rust-sdk/blob/main/LICENSE) file.
