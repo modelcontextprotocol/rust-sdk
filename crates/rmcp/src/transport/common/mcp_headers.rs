@@ -347,7 +347,8 @@ pub(crate) fn validate_request_headers(
         return Ok(());
     };
     let params = request.get("params");
-    // Mcp-Method is required on requests; the spec leaves notifications undefined.
+    // The spec defines these headers for requests and leaves notifications undefined,
+    // so a notification only has a present Mcp-Method checked against its body.
     let is_notification = request.get("id").is_none();
 
     match header_str(headers, HEADER_MCP_METHOD)? {
@@ -359,6 +360,9 @@ pub(crate) fn validate_request_headers(
             ));
         }
         Some(_) => {}
+    }
+    if is_notification {
+        return Ok(());
     }
 
     if let Some(expected) = extract_name(method, params) {
@@ -478,7 +482,7 @@ mod tests {
             HeaderValue::from_bytes(b"\xff").unwrap(),
         );
         let request = json!({
-            "method": "tools/call",
+            "id": 1, "method": "tools/call",
             "params": { "name": "t", "arguments": {} }
         });
         assert!(validate_request_headers(&headers, &request, Some(&schema)).is_err());
@@ -492,7 +496,7 @@ mod tests {
             ("Mcp-Param-P", header),
         ]);
         let request = json!({
-            "method": "tools/call",
+            "id": 1, "method": "tools/call",
             "params": { "name": "t", "arguments": { "p": body } }
         });
         validate_request_headers(&headers, &request, Some(&schema))
@@ -1082,6 +1086,24 @@ mod tests {
             let notification = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled" });
             let headers = header_map(&[("Mcp-Method", "tools/list")]);
             assert!(validate_request_headers(&headers, &notification, None).is_err());
+        }
+
+        #[test]
+        fn accepts_name_carrying_notification_without_headers() {
+            let read = json!({
+                "jsonrpc": "2.0", "method": "resources/read",
+                "params": { "uri": "file:///x" }
+            });
+            assert!(validate_request_headers(&HeaderMap::new(), &read, None).is_ok());
+
+            let call = json!({
+                "jsonrpc": "2.0", "method": "tools/call",
+                "params": { "name": "deploy", "arguments": { "region": "eu" } }
+            });
+            let schema = schema_with(json!({
+                "region": { "type": "string", "x-mcp-header": "Region" },
+            }));
+            assert!(validate_request_headers(&HeaderMap::new(), &call, Some(&schema)).is_ok());
         }
 
         #[test]

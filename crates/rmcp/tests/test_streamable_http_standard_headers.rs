@@ -203,6 +203,16 @@ async fn post_notification(
         "method": "notifications/cancelled",
         "params": { "requestId": 1 }
     });
+    post_notification_body(client, url, body, mcp_method).await
+}
+
+/// POSTs `body` as a notification with an optional `Mcp-Method` header.
+async fn post_notification_body(
+    client: &reqwest::Client,
+    url: &str,
+    body: serde_json::Value,
+    mcp_method: Option<&str>,
+) -> reqwest::Response {
     let mut req = client
         .post(url)
         .header("Content-Type", "application/json")
@@ -223,6 +233,24 @@ async fn accepts_notification_without_method_header() -> anyhow::Result<()> {
     assert_eq!(response.status(), 202);
 
     let response = post_notification(&client, &url, None).await;
+    let status = response.status();
+    let body = response.text().await?;
+    assert_eq!(status, 202, "body: {body}");
+
+    ct.cancel();
+    Ok(())
+}
+
+#[tokio::test]
+async fn accepts_name_carrying_notification_without_headers() -> anyhow::Result<()> {
+    let (client, url, ct) = spawn_server().await;
+
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "resources/read",
+        "params": { "uri": "file:///x" }
+    });
+    let response = post_notification_body(&client, &url, body, None).await;
     let status = response.status();
     let body = response.text().await?;
     assert_eq!(status, 202, "body: {body}");
