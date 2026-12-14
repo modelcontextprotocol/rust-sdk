@@ -2844,8 +2844,14 @@ impl AuthorizationManager {
         expected_issuer: Option<&str>,
     ) -> Result<Option<AuthorizationMetadata>, AuthError> {
         for discovery_url in Self::generate_discovery_urls(base_url) {
+            let Some(expected_issuer) = expected_issuer
+                .map(str::to_owned)
+                .or_else(|| Self::expected_issuer_for_authorization_metadata_url(&discovery_url))
+            else {
+                continue;
+            };
             if let Some(metadata) = self
-                .fetch_authorization_metadata(&discovery_url, expected_issuer)
+                .fetch_authorization_metadata(&discovery_url, &expected_issuer)
                 .await?
             {
                 return Ok(Some(metadata));
@@ -2857,7 +2863,7 @@ impl AuthorizationManager {
     async fn fetch_authorization_metadata(
         &self,
         discovery_url: &Url,
-        expected_issuer: Option<&str>,
+        expected_issuer: &str,
     ) -> Result<Option<AuthorizationMetadata>, AuthError> {
         debug!("discovery url: {:?}", discovery_url);
         let response = self
@@ -2872,11 +2878,7 @@ impl AuthorizationManager {
 
         match serde_json::from_slice::<AuthorizationMetadata>(response.body()) {
             Ok(metadata) => {
-                self.validate_authorization_metadata_issuer(
-                    discovery_url,
-                    expected_issuer,
-                    &metadata,
-                )?;
+                self.validate_authorization_metadata_issuer(expected_issuer, &metadata)?;
                 Ok(Some(metadata))
             }
             Err(err) => {
@@ -2891,6 +2893,8 @@ impl AuthorizationManager {
         let oauth_prefix = "/.well-known/oauth-authorization-server";
         let oidc_prefix = "/.well-known/openid-configuration";
 
+        let appended_path = path.strip_suffix('/').unwrap_or(path);
+
         let issuer_path = if path == oauth_prefix || path == oidc_prefix {
             ""
         } else if let Some(suffix) = path.strip_prefix(&format!("{oauth_prefix}/")) {
@@ -2899,8 +2903,11 @@ impl AuthorizationManager {
         } else if let Some(suffix) = path.strip_prefix(&format!("{oidc_prefix}/")) {
             // MCP-required OpenID Connect path-insertion compatibility form
             suffix
-        } else if let Some(prefix) = path.strip_suffix(oidc_prefix) {
-            // OpenID Connect path-appended form
+        } else if let Some(prefix) = appended_path
+            .strip_suffix(oidc_prefix)
+            .or_else(|| appended_path.strip_suffix(oauth_prefix))
+        {
+            // Path-appended form, as served by OpenID Connect providers, Okta and Keycloak
             prefix.trim_start_matches('/')
         } else {
             return None;
@@ -2917,11 +2924,11 @@ impl AuthorizationManager {
         Some(issuer.to_string())
     }
 
-    /// Derive the issuer from a metadata URL as it was advertised, keeping its scheme and
-    /// authority as written (e.g. an explicit default port) for the RFC 8414 string comparison.
+    /// Rewrite a derived issuer with the scheme and authority of the metadata URL as it was
+    /// advertised (e.g. an explicit default port), for the RFC 8414 string comparison.
     fn advertised_issuer_for_authorization_metadata_url(
         advertised: &str,
-        discovery_url: &Url,
+        derived_issuer: &str,
     ) -> Option<String> {
         fn authority_end(url: &str) -> Option<usize> {
             let start = url.find("://")? + 3;
@@ -2932,9 +2939,8 @@ impl AuthorizationManager {
             )
         }
 
-        let normalized = Self::expected_issuer_for_authorization_metadata_url(discovery_url)?;
         let advertised_origin = &advertised[..authority_end(advertised)?];
-        let issuer_path = &normalized[authority_end(&normalized)?..];
+        let issuer_path = &derived_issuer[authority_end(derived_issuer)?..];
         Some(format!("{advertised_origin}{issuer_path}"))
     }
 
@@ -2960,25 +2966,20 @@ impl AuthorizationManager {
 
     fn validate_authorization_metadata_issuer(
         &self,
-        discovery_url: &Url,
-        expected_issuer: Option<&str>,
+        expected_issuer: &str,
         metadata: &AuthorizationMetadata,
     ) -> Result<(), AuthError> {
-        let expected_issuer = expected_issuer
-            .map(str::to_owned)
-            .or_else(|| Self::expected_issuer_for_authorization_metadata_url(discovery_url));
-        let Some(expected_issuer) = expected_issuer else {
-            return Ok(());
-        };
         let Some(received_issuer) = metadata.issuer.as_deref() else {
             if self.allow_missing_issuer {
                 return Ok(());
             }
-            return Err(AuthError::AuthorizationServerMissingIssuer { expected_issuer });
+            return Err(AuthError::AuthorizationServerMissingIssuer {
+                expected_issuer: expected_issuer.to_string(),
+            });
         };
-        if !Self::issuer_identifiers_match(received_issuer, &expected_issuer) {
+        if !Self::issuer_identifiers_match(received_issuer, expected_issuer) {
             return Err(AuthError::AuthorizationServerMismatch {
-                expected_issuer,
+                expected_issuer: expected_issuer.to_string(),
                 received_issuer: received_issuer.to_string(),
             });
         }
@@ -3098,14 +3099,24 @@ impl AuthorizationManager {
             }
 
             if candidate_url.path().contains("/.well-known/") {
-                let expected_issuer = advertised_issuer.and_then(|advertised| {
-                    Self::advertised_issuer_for_authorization_metadata_url(
-                        advertised,
-                        &candidate_url,
-                    )
-                });
+                let Some(derived_issuer) =
+                    Self::expected_issuer_for_authorization_metadata_url(&candidate_url)
+                else {
+                    warn!(
+                        "rejecting authorization server metadata URL `{candidate_url}`: no issuer can be derived from its path"
+                    );
+                    continue;
+                };
+                let expected_issuer = advertised_issuer
+                    .and_then(|advertised| {
+                        Self::advertised_issuer_for_authorization_metadata_url(
+                            advertised,
+                            &derived_issuer,
+                        )
+                    })
+                    .unwrap_or(derived_issuer);
                 if let Some(metadata) = self
-                    .fetch_authorization_metadata(&candidate_url, expected_issuer.as_deref())
+                    .fetch_authorization_metadata(&candidate_url, &expected_issuer)
                     .await?
                 {
                     return Ok(Some(metadata));
@@ -5404,24 +5415,93 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn authorization_metadata_accepts_oidc_path_appended_issuer() {
-        let discovery_url =
-            Url::parse("https://auth.example.com/tenant1/.well-known/openid-configuration")
-                .unwrap();
-        let metadata = AuthorizationMetadata {
-            issuer: Some("https://auth.example.com/tenant1".to_string()),
-            authorization_endpoint: "https://auth.example.com/tenant1/authorize".to_string(),
-            token_endpoint: "https://auth.example.com/tenant1/token".to_string(),
-            ..Default::default()
-        };
-        let manager = AuthorizationManager::new("https://mcp.example.com/")
-            .await
-            .unwrap();
+    #[rstest]
+    #[case::oidc_path_appended(
+        "https://auth.example.com/tenant1/.well-known/openid-configuration",
+        "https://auth.example.com/tenant1"
+    )]
+    #[case::oidc_path_appended_trailing_slash(
+        "https://auth.example.com/tenant1/.well-known/openid-configuration/",
+        "https://auth.example.com/tenant1"
+    )]
+    #[case::oauth_path_appended(
+        "https://example.okta.com/oauth2/default/.well-known/oauth-authorization-server",
+        "https://example.okta.com/oauth2/default"
+    )]
+    #[case::oidc_path_inserted(
+        "https://auth.example.com/.well-known/openid-configuration/tenant1",
+        "https://auth.example.com/tenant1"
+    )]
+    fn expected_issuer_is_derived_from_metadata_url(
+        #[case] discovery_url: &str,
+        #[case] expected_issuer: &str,
+    ) {
+        let discovery_url = Url::parse(discovery_url).unwrap();
 
-        manager
-            .validate_authorization_metadata_issuer(&discovery_url, None, &metadata)
-            .unwrap();
+        assert_eq!(
+            AuthorizationManager::expected_issuer_for_authorization_metadata_url(&discovery_url)
+                .as_deref(),
+            Some(expected_issuer)
+        );
+    }
+
+    #[rstest]
+    #[case::extra_suffix("https://auth.example.com/.well-known/oauth-authorization-server.json")]
+    #[case::unrelated_document("https://auth.example.com/.well-known/jwks.json")]
+    fn expected_issuer_is_not_derived_from_unrecognized_well_known_url(
+        #[case] discovery_url: &str,
+    ) {
+        let discovery_url = Url::parse(discovery_url).unwrap();
+
+        assert_eq!(
+            AuthorizationManager::expected_issuer_for_authorization_metadata_url(&discovery_url),
+            None
+        );
+    }
+
+    #[rstest]
+    #[case::extra_suffix("https://auth.example.com/.well-known/oauth-authorization-server.json")]
+    #[case::unrelated_document("https://auth.example.com/.well-known/jwks.json")]
+    #[tokio::test]
+    async fn authorization_metadata_skips_well_known_url_without_derivable_issuer(
+        #[case] unrecognized_url: &str,
+    ) {
+        let client = RecordingOAuthHttpClient::with_responses(vec![
+            empty_response(401),
+            http_response(
+                200,
+                serde_json::json!({
+                    "resource": "https://mcp.example.com/",
+                    "authorization_servers": [unrecognized_url, "https://good.example.com"]
+                }),
+            ),
+            http_response(
+                200,
+                serde_json::json!({
+                    "issuer": "https://good.example.com",
+                    "authorization_endpoint": "https://good.example.com/authorize",
+                    "token_endpoint": "https://good.example.com/token"
+                }),
+            ),
+        ]);
+        let recorder = client.clone();
+        let manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+
+        let metadata = manager.resolve_metadata().await.unwrap().metadata;
+
+        assert_eq!(metadata.issuer.as_deref(), Some("https://good.example.com"));
+        assert!(
+            recorder
+                .requests()
+                .iter()
+                .all(|request| request.uri != unrecognized_url),
+            "fetched metadata from a URL with no derivable issuer"
+        );
     }
 
     #[test]
@@ -5437,30 +5517,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authorization_metadata_accepts_oidc_path_inserted_issuer() {
-        let discovery_url =
-            Url::parse("https://auth.example.com/.well-known/openid-configuration/tenant1")
-                .unwrap();
-        let metadata = AuthorizationMetadata {
-            issuer: Some("https://auth.example.com/tenant1".to_string()),
-            authorization_endpoint: "https://auth.example.com/tenant1/authorize".to_string(),
-            token_endpoint: "https://auth.example.com/tenant1/token".to_string(),
-            ..Default::default()
-        };
-        let manager = AuthorizationManager::new("https://mcp.example.com/")
-            .await
-            .unwrap();
-
-        manager
-            .validate_authorization_metadata_issuer(&discovery_url, None, &metadata)
-            .unwrap();
-    }
-
-    #[tokio::test]
     async fn authorization_metadata_allows_missing_issuer_when_configured() {
-        let discovery_url =
-            Url::parse("https://auth.example.com/.well-known/openid-configuration/tenant1")
-                .unwrap();
         let metadata = AuthorizationMetadata {
             issuer: None,
             authorization_endpoint: "https://auth.example.com/tenant1/authorize".to_string(),
@@ -5474,15 +5531,12 @@ mod tests {
         manager.set_allow_missing_issuer(true);
 
         manager
-            .validate_authorization_metadata_issuer(&discovery_url, None, &metadata)
+            .validate_authorization_metadata_issuer("https://auth.example.com/tenant1", &metadata)
             .unwrap();
     }
 
     #[tokio::test]
     async fn authorization_metadata_rejects_missing_issuer_by_default() {
-        let discovery_url =
-            Url::parse("https://auth.example.com/.well-known/openid-configuration/tenant1")
-                .unwrap();
         let metadata = AuthorizationMetadata {
             issuer: None,
             authorization_endpoint: "https://auth.example.com/tenant1/authorize".to_string(),
@@ -5494,7 +5548,7 @@ mod tests {
             .unwrap();
 
         let error = manager
-            .validate_authorization_metadata_issuer(&discovery_url, None, &metadata)
+            .validate_authorization_metadata_issuer("https://auth.example.com/tenant1", &metadata)
             .unwrap_err();
 
         assert!(
