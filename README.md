@@ -174,8 +174,9 @@ for input or EOF; see [Tokio's stdin documentation](https://docs.rs/tokio/latest
 `serve()` puts no limit on the startup wait. A client can keep it pending by
 sending only requests that establish no lifecycle, such as `ping`. If the server
 accepts connections from peers you do not trust, wrap the call in
-`tokio::time::timeout` or cancel the token; both drop the transport. The
-Streamable HTTP server already limits this wait with `SessionConfig::init_timeout`.
+`tokio::time::timeout`, or start it with `serve_with_ct()` and cancel that token;
+both drop the transport. Streamable HTTP creates a session only for an
+`initialize` request, so this wait does not arise there.
 
 For example, build the counter server from the repository root, then let the
 MCP Inspector CLI launch it and list its tools:
