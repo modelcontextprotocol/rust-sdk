@@ -90,12 +90,10 @@ fn process_group_exists(pgid: libc::pid_t) -> bool {
     rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-/// Wait up to `MAX_WAIT_ON_DROP_SECS` for the process group to empty.
-/// Returns `false` if a process is still in it when the timeout expires.
+/// Wait until `deadline` for the process group to empty.
+/// Returns `false` if a process is still in it when the deadline passes.
 #[cfg(unix)]
-async fn wait_for_process_group_exit(pgid: libc::pid_t) -> bool {
-    let deadline =
-        tokio::time::Instant::now() + std::time::Duration::from_secs(MAX_WAIT_ON_DROP_SECS);
+async fn wait_for_process_group_exit(pgid: libc::pid_t, deadline: tokio::time::Instant) -> bool {
     while process_group_exists(pgid) {
         if tokio::time::Instant::now() >= deadline {
             return false;
@@ -149,8 +147,18 @@ impl TokioChildProcess {
         #[cfg(not(unix))]
         let descendants_running = || false;
 
+        #[cfg(unix)]
+        let timeout = std::time::Duration::from_secs(MAX_WAIT_ON_DROP_SECS);
+        #[cfg(unix)]
+        let deadline = tokio::time::Instant::now() + timeout;
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut exited = wait_for_exit(child).await?.is_some();
+        // A server whose launcher is already gone gets the rest of the same grace period to
+        // finish on its own before any signal is sent.
+        #[cfg(unix)]
+        if let (true, Some(pgid)) = (exited, pgid) {
+            wait_for_process_group_exit(pgid, deadline).await;
+        }
         if exited && !descendants_running() {
             self.child.inner = None;
             return Ok(());
@@ -163,7 +171,10 @@ impl TokioChildProcess {
                     exited = wait_for_exit(child).await?.is_some();
                 }
                 let group_exited = match pgid {
-                    Some(pgid) => wait_for_process_group_exit(pgid).await,
+                    Some(pgid) => {
+                        let deadline = tokio::time::Instant::now() + timeout;
+                        wait_for_process_group_exit(pgid, deadline).await
+                    }
                     None => true,
                 };
                 if exited && group_exited {
@@ -589,6 +600,38 @@ mod tests {
         assert!(
             !survived,
             "Server with PID {server_pid} survived by ignoring SIGTERM"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tokio_child_process_graceful_shutdown_lets_a_launched_server_finish() {
+        // The launcher exits straight away. The server it started needs a moment after stdin
+        // EOF to finish, and must get that moment before any signal is sent.
+        let pid_file = temp_path("finishing");
+        let done_file = temp_path("finished");
+        // `\$\$` reaches the inner shell as `$$`, so the file holds the server's own PID.
+        let server = format!(
+            "trap 'exit 1' TERM; echo \\$\\$ > '{}'; cat >/dev/null; sleep 0.5; echo done > '{}'",
+            pid_file.display(),
+            done_file.display()
+        );
+        // The server reads the launcher's stdin through fd 3, since a background command
+        // would otherwise get /dev/null.
+        let script = format!("exec 3<&0; sh -c \"{server}\" <&3 3<&- >/dev/null 2>&1 &");
+        let mut child_process = TokioChildProcess::new(Command::new("sh").configure(|cmd| {
+            cmd.arg("-c").arg(script);
+        }))
+        .unwrap();
+        let server_pid = read_pid(&pid_file).await;
+
+        child_process.graceful_shutdown().await.unwrap();
+        let finished = tokio::fs::try_exists(&done_file).await.unwrap();
+        let _ = tokio::fs::remove_file(&pid_file).await;
+        let _ = tokio::fs::remove_file(&done_file).await;
+
+        assert!(
+            finished,
+            "Server with PID {server_pid} was signalled before it could finish on its own"
         );
     }
 
