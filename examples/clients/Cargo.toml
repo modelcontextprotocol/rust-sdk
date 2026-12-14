@@ -75,5 +75,4 @@ path = "src/subscriptions_streamhttp.rs"
 
 [[example]]
 name = "clients_skills_stdio"
-required-features = ["rmcp/skill-digest"]
 path = "src/skills_stdio.rs"
