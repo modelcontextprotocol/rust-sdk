@@ -11,9 +11,10 @@ use rmcp::{
         ClientJsonRpcMessage, DiscoverResult, ProtocolVersion, ServerCapabilities, ServerConfig,
         ServerJsonRpcMessage, ServerResult,
     },
-    service::RequestContext,
+    service::{RequestContext, ServerInitializeError},
     transport::{IntoTransport, Transport},
 };
+use tokio_util::sync::CancellationToken;
 
 fn msg(raw: &str) -> ClientJsonRpcMessage {
     serde_json::from_str(raw).expect("invalid test message JSON")
@@ -741,4 +742,64 @@ async fn pre_init_cancelled_notification_is_ignored_and_server_continues() {
         .unwrap()
         .expect("server should remain running and complete initialization");
     service.cancel().await.unwrap();
+}
+
+const STARTUP_DEADLINE: Duration = Duration::from_millis(50);
+
+/// Never selects a lifecycle: answers every pong with another ping until the
+/// server hangs up.
+async fn ping_until_disconnected(mut client: impl Transport<rmcp::RoleClient>) {
+    for id in 0.. {
+        if client.send(ping_request(id)).await.is_err() || client.receive().await.is_none() {
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn startup_deadline_elapses_while_client_only_pings() {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+    tokio::spawn(ping_until_disconnected(client));
+
+    let startup =
+        tokio::time::timeout(STARTUP_DEADLINE, TestServer::new().serve(server_transport)).await;
+
+    assert!(
+        startup.is_err(),
+        "a client that only pings must not outlast the startup deadline"
+    );
+}
+
+#[tokio::test]
+async fn abandoning_startup_disconnects_client() {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+    let pinger = tokio::spawn(ping_until_disconnected(client));
+
+    let _elapsed =
+        tokio::time::timeout(STARTUP_DEADLINE, TestServer::new().serve(server_transport)).await;
+
+    let disconnected = tokio::time::timeout(Duration::from_secs(5), pinger).await;
+    assert!(
+        disconnected.is_ok(),
+        "the client should see the transport close once startup is abandoned"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_startup_token_ends_bootstrap_after_pre_init_ping() {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let ct = CancellationToken::new();
+    let startup = tokio::spawn(TestServer::new().serve_with_ct(server_transport, ct.clone()));
+    let mut client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+    client.send(ping_request(1)).await.unwrap();
+    let _pong = client.receive().await.unwrap();
+
+    ct.cancel();
+
+    assert!(matches!(
+        startup.await.unwrap(),
+        Err(ServerInitializeError::Cancelled)
+    ));
 }
