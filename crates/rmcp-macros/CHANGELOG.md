@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.14.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-macros-v3.13.0...rmcp-macros-v3.14.0) - 2026-12-14
+
+### Fixed
+
+- *(client)* reject elicitation requests for undeclared modes with -32602 ([#1597](https://github.com/modelcontextprotocol/rust-sdk/pull/1597))
+- *(macros)* drop the r# prefix from default tool and prompt names ([#1619](https://github.com/modelcontextprotocol/rust-sdk/pull/1619))
+
+### Other
+
+- add rmcp-codemode to related projects ([#1632](https://github.com/modelcontextprotocol/rust-sdk/pull/1632))
+
 ## [3.13.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-macros-v3.12.1...rmcp-macros-v3.13.0) - 2026-12-09
 
 ### Fixed
