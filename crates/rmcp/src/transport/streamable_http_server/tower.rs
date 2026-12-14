@@ -25,10 +25,10 @@ use super::session::{
 use crate::{
     RoleServer,
     model::{
-        ClientCapabilities, ClientJsonRpcMessage, ClientNotification, ClientRequest, ErrorCode,
-        ErrorData, GetExtensions, GetMeta, Implementation, InitializeRequest,
-        InitializeRequestParams, InitializedNotification, JsonObject, JsonRpcError,
-        ProtocolVersion, RequestId, ServerConfig, ServerJsonRpcMessage, ServerResult,
+        ClientJsonRpcMessage, ClientNotification, ClientRequest, ErrorCode, ErrorData,
+        GetExtensions, GetMeta, InitializeRequest, InitializeRequestParams,
+        InitializedNotification, JsonObject, JsonRpcError, ProtocolVersion, RequestId,
+        ServerConfig, ServerJsonRpcMessage, ServerResult,
     },
     service::{
         NotificationContext, RequestContext, Service, negotiate_protocol_version,
@@ -225,8 +225,8 @@ pub struct StreamableHttpServerConfig {
     ///
     /// Governs `initialize`, standalone `GET /mcp`, and stateless SSE streams,
     /// and is forwarded as the per-service default to
-    /// [`SessionManager::create_session_with_default_sse_retry`](super::SessionManager::create_session_with_default_sse_retry)
-    /// and [`SessionManager::restore_session_with_default_sse_retry`](super::SessionManager::restore_session_with_default_sse_retry)
+    /// [`SessionManager::create_session_with_defaults`](super::SessionManager::create_session_with_defaults)
+    /// and [`SessionManager::restore_session_with_defaults`](super::SessionManager::restore_session_with_defaults)
     /// so [`LocalSessionManager`](super::session::local::LocalSessionManager)
     /// request-wise streams inherit it unless overridden via
     /// [`SessionConfig::with_sse_retry`](super::session::local::SessionConfig::with_sse_retry).
@@ -1877,7 +1877,12 @@ where
         // --- Step 4: ask the session manager to allocate an in-memory worker ---
         let transport = match self
             .session_manager
-            .restore_session_with_default_sse_retry(session_id.clone(), self.config.sse_retry)
+            .restore_session_with_defaults(
+                session_id.clone(),
+                super::SessionDefaults {
+                    sse_retry: self.config.sse_retry,
+                },
+            )
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))
         {
@@ -2326,7 +2331,9 @@ where
                     .map_err(internal_error_response("get service"))?;
                 let (session_id, transport) = self
                     .session_manager
-                    .create_session_with_default_sse_retry(self.config.sse_retry)
+                    .create_session_with_defaults(super::SessionDefaults {
+                        sse_retry: self.config.sse_retry,
+                    })
                     .await
                     .map_err(internal_error_response("create session"))?;
                 // spawn a task to serve the session
@@ -2429,12 +2436,6 @@ where
                             .serve_negotiated_request_directly(service, request, part)
                             .await;
                     }
-                    // Build a peer_info so context.protocol_version() works inside handlers.
-                    // serve_directly skips the handshake and receives None by default, making
-                    // protocol_version() always return None in stateless mode. We reconstruct it:
-                    // - initialize requests: version comes from the request body params
-                    // - all other requests: version comes from the MCP-Protocol-Version header
-                    //   (already validated above; absent header defaults to 2025-03-26)
                     let peer_info = Self::peer_info_for_stateless_request(&request, &part.headers);
                     request.request.extensions_mut().insert(part);
                     let (transport, mut receiver) =
@@ -2533,6 +2534,31 @@ where
         let Some(session_id) = session_id else {
             return Ok(session_id_required_response());
         };
+        // check if session exists
+        let has_session = self
+            .session_manager
+            .has_session(&session_id)
+            .await
+            .map_err(internal_error_response("check session"))?;
+        if !has_session {
+            // A session that another instance initialized is known only to
+            // the external store. It is deleted there below, not restored.
+            let in_store = match &self.config.session_store {
+                Some(store) => store
+                    .load(session_id.as_ref())
+                    .await
+                    .map_err(internal_error_response("load session"))?
+                    .is_some(),
+                None => false,
+            };
+            if !in_store {
+                // MCP spec: server MUST respond with 404 Not Found for terminated/unknown sessions
+                return Ok(Response::builder()
+                    .status(http::StatusCode::NOT_FOUND)
+                    .body(Full::new(Bytes::from("Not Found: Session not found")).boxed())
+                    .expect("valid response"));
+            }
+        }
         // Validate MCP-Protocol-Version header (per 2025-06-18 spec)
         validate_protocol_version_header(request.headers(), false)?;
         // close session
@@ -2550,33 +2576,32 @@ where
         Ok(accepted_response())
     }
 
-    /// Build a `InitializeRequestParams` (peer_info) for a stateless request so that
-    /// `context.protocol_version()` returns the correct value inside handlers.
+    /// Build the peer info that a stateless request has no handshake to supply.
     ///
-    /// `serve_directly` skips the MCP handshake and accepts `peer_info = None`,
-    /// which means `context.protocol_version()` is always `None` in stateless mode.
-    /// We reconstruct the protocol version from the available signal per request type:
-    /// - initialize: version is in the request body params (authoritative)
-    /// - all other requests: version is in the MCP-Protocol-Version header
-    ///   (validated before this point; absent header defaults to 2025-03-26)
+    /// `initialize` carries it in its params, minus the client's `_meta`. Other
+    /// requests carry the protocol version in a header and the client's identity
+    /// and capabilities in `_meta`; defaults fill in whatever is missing.
     fn peer_info_for_stateless_request(
         request: &crate::model::JsonRpcRequest<ClientRequest>,
         headers: &HeaderMap,
     ) -> Option<InitializeRequestParams> {
-        let version = if let ClientRequest::InitializeRequest(ref init) = request.request {
-            init.params.protocol_version.clone()
-        } else {
-            headers
-                .get(HEADER_MCP_PROTOCOL_VERSION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| serde_json::from_value(serde_json::Value::String(s.to_owned())).ok())
-                .unwrap_or(ProtocolVersion::V_2025_03_26)
-        };
+        if let ClientRequest::InitializeRequest(init) = &request.request {
+            return Some(InitializeRequestParams {
+                meta: None,
+                ..init.params.clone()
+            });
+        }
+        let protocol_version = headers
+            .get(HEADER_MCP_PROTOCOL_VERSION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| serde_json::from_value(serde_json::Value::String(s.to_owned())).ok())
+            .unwrap_or(ProtocolVersion::V_2025_03_26);
+        let meta = request.request.get_meta();
         Some(InitializeRequestParams {
             meta: None,
-            protocol_version: version,
-            capabilities: ClientCapabilities::default(),
-            client_info: Implementation::default(),
+            protocol_version,
+            capabilities: meta.client_capabilities().unwrap_or_default(),
+            client_info: meta.client_info().unwrap_or_default(),
         })
     }
 }

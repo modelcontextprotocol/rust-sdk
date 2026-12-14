@@ -836,12 +836,24 @@ match action {
 ### Client-side
 
 Implement `ClientHandler::create_elicitation()`, matching on the request variant
-to handle form vs. URL mode:
+to handle form vs. URL mode. Declare the modes you support in `get_info()`
+(`ClientCapabilities::elicitation`): requests for an undeclared mode are rejected
+with `-32602` before your handler runs.
 
 ```rust,ignore
 use rmcp::{ClientHandler, model::*, service::{RequestContext, RoleClient}};
 
 impl ClientHandler for MyClient {
+    fn get_info(&self) -> ClientConfig {
+        let mut info = ClientConfig::default();
+        info.capabilities.elicitation = Some(
+            ElicitationCapability::new()
+                .with_form(FormElicitationCapability::new())
+                .with_url(UrlElicitationCapability::new()),
+        );
+        info
+    }
+
     async fn create_elicitation(
         &self,
         request: ElicitRequestParams,
@@ -1882,6 +1894,7 @@ See [Oauth_support](docs/OAUTH_SUPPORT.md) for details.
 
 - [rmcp-actix-web](https://gitlab.com/lx-industries/rmcp-actix-web) - An `actix_web` backend for `rmcp`
 - [rmcp-apps](https://gitlab.com/lx-industries/rmcp-apps) - Typed MCP Apps extension (`io.modelcontextprotocol/ui`) for `rmcp`
+- [rmcp-codemode](https://github.com/driftcell/rmcp-codemode) - Code Mode middleware for `rmcp` with BM25F tool search, `.d.ts` generation, and sandboxed QuickJS execution
 - [rmcp-openapi](https://gitlab.com/lx-industries/rmcp-openapi) - Transform OpenAPI definition endpoints into MCP tools
 
 ### Built with `rmcp`

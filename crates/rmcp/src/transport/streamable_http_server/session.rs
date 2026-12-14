@@ -54,6 +54,31 @@ pub struct SessionRestoreMarker {
     pub id: SessionId,
 }
 
+/// Service-level defaults passed to [`SessionManager::create_session_with_defaults`]
+/// and [`SessionManager::restore_session_with_defaults`].
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct SessionDefaults {
+    /// Default SSE priming retry interval from `StreamableHttpServerConfig::sse_retry`.
+    pub sse_retry: Option<std::time::Duration>,
+}
+
+impl SessionDefaults {
+    /// Set the default SSE priming retry interval.
+    pub fn with_sse_retry(mut self, duration: Option<std::time::Duration>) -> Self {
+        self.sse_retry = duration;
+        self
+    }
+}
+
+impl Default for SessionDefaults {
+    fn default() -> Self {
+        Self {
+            sse_retry: Some(local::SessionConfig::DEFAULT_SSE_RETRY),
+        }
+    }
+}
+
 /// The outcome of a [`SessionManager::restore_session`] call.
 #[non_exhaustive]
 #[derive(Debug)]
@@ -172,27 +197,24 @@ pub trait SessionManager: Send + Sync + 'static {
         None
     }
 
-    /// Create a new session using the calling service's default SSE priming
-    /// retry interval when the session manager has not been configured with an
-    /// explicit override.
+    /// Create a new session with defaults from the calling service.
     ///
     /// Defaults to [`SessionManager::create_session`].
-    fn create_session_with_default_sse_retry(
+    fn create_session_with_defaults(
         &self,
-        _default_sse_retry: Option<std::time::Duration>,
+        _defaults: SessionDefaults,
     ) -> impl Future<Output = Result<(SessionId, Self::Transport), Self::Error>> + Send {
         self.create_session()
     }
 
-    /// Restore a previously-known session from external state using the calling
-    /// service's default SSE priming retry interval when the session manager
-    /// has not been configured with an explicit override.
+    /// Restore a previously-known session from external state with defaults
+    /// from the calling service.
     ///
     /// Defaults to [`SessionManager::restore_session`].
-    fn restore_session_with_default_sse_retry(
+    fn restore_session_with_defaults(
         &self,
         id: SessionId,
-        _default_sse_retry: Option<std::time::Duration>,
+        _defaults: SessionDefaults,
     ) -> impl Future<Output = Result<RestoreOutcome<Self::Transport>, Self::Error>> + Send {
         self.restore_session(id)
     }

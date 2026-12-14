@@ -12,11 +12,13 @@ use crate::{
     model::{ClientJsonRpcMessage, JsonRpcMessage, ServerJsonRpcMessage},
     transport::{
         common::{
-            client_side_http::{media_type_is, read_bounded_body, read_truncated_body},
+            client_side_http::{
+                extract_scope_from_header, json_rpc_parse_error_message, legacy_discover_response,
+                media_type_is, read_bounded_body, read_truncated_body, validate_custom_header,
+            },
             client_side_sse::{DEFAULT_MAX_SSE_EVENT_SIZE, bounded_sse_stream},
             http_header::{
                 EVENT_STREAM_MIME_TYPE, HEADER_LAST_EVENT_ID, HEADER_SESSION_ID, JSON_MIME_TYPE,
-                extract_scope_from_header, validate_custom_header,
             },
         },
         streamable_http_client::*,

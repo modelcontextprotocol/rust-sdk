@@ -11,10 +11,10 @@ use std::{collections::BTreeSet, process::Stdio, time::Duration};
 use rmcp::{
     ClientHandler, RoleClient,
     model::{
-        CancelledNotification, CancelledNotificationParam, ClientJsonRpcMessage, ClientRequest,
-        ClientResult, ElicitRequest, ElicitRequestParams, ElicitResult, ElicitationAction,
-        ElicitationSchema, PingRequest, RequestId, ServerJsonRpcMessage, ServerNotification,
-        ServerRequest, ServerResult,
+        CancelledNotification, CancelledNotificationParam, ClientCapabilities, ClientConfig,
+        ClientJsonRpcMessage, ClientRequest, ClientResult, ElicitRequest, ElicitRequestParams,
+        ElicitResult, ElicitationAction, ElicitationSchema, Implementation, PingRequest, RequestId,
+        ServerJsonRpcMessage, ServerNotification, ServerRequest, ServerResult,
     },
     service::{PeerRequestOptions, QuitReason, serve_directly},
     transport::{IntoTransport, Transport},
@@ -175,6 +175,13 @@ struct WaitForReverseCancelClient {
 
 #[cfg(all(feature = "client", not(feature = "local")))]
 impl ClientHandler for WaitForReverseCancelClient {
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::new(
+            ClientCapabilities::builder().enable_elicitation().build(),
+            Implementation::new("reverse-cancel-test-client", "0.0.0"),
+        )
+    }
+
     async fn create_elicitation(
         &self,
         _request: ElicitRequestParams,

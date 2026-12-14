@@ -1020,11 +1020,16 @@ impl<T: DeserializeOwned> Decoder for JsonRpcMessageCodec<T> {
                     let line = buf.split_to(newline_index + 1);
                     let line = &line[..line.len() - 1];
                     let line = without_carriage_return(line);
+                    // A blank line carries no message; skip it, as the stdio
+                    // transport's own reader does, instead of failing to parse "".
+                    if line.is_empty() {
+                        continue;
+                    }
 
                     // Use compatibility handling function
                     let item = match try_parse_with_compatibility(line, "decode")? {
                         Some(item) => item,
-                        None => return Ok(None), // Skip non-standard message
+                        None => continue, // Skip non-standard message
                     };
                     return Ok(Some(item));
                 }
@@ -1073,7 +1078,11 @@ impl<T: Serialize> Encoder<T> for JsonRpcMessageCodec<T> {
     type Error = JsonRpcMessageCodecError;
 
     fn encode(&mut self, item: T, buf: &mut BytesMut) -> Result<(), JsonRpcMessageCodecError> {
-        serde_json::to_writer(buf.writer(), &item)?;
+        let start_len = buf.len();
+        if let Err(err) = serde_json::to_writer(buf.writer(), &item) {
+            buf.truncate(start_len);
+            return Err(err.into());
+        }
         buf.put_u8(b'\n');
         Ok(())
     }
@@ -1289,6 +1298,52 @@ mod test {
         });
 
         assert!(should_ignore_notification(&notification, method));
+    }
+
+    #[test]
+    fn decode_returns_the_message_after_an_ignored_line() {
+        use crate::model::{ClientJsonRpcMessage, JsonRpcMessage};
+
+        let mut codec = JsonRpcMessageCodec::<ClientJsonRpcMessage>::default();
+        let mut buf = BytesMut::from(
+            &b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/custom\",\"params\":[1]}\n\
+               {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"[..],
+        );
+
+        let message = codec.decode(&mut buf).unwrap();
+
+        assert!(matches!(message, Some(JsonRpcMessage::Request(_))));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn decode_skips_blank_lines_between_messages() {
+        use crate::model::{ClientJsonRpcMessage, JsonRpcMessage};
+
+        let mut codec = JsonRpcMessageCodec::<ClientJsonRpcMessage>::default();
+        let mut buf =
+            BytesMut::from(&b"\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\r\n"[..]);
+
+        let message = codec.decode(&mut buf).unwrap();
+        assert!(matches!(message, Some(JsonRpcMessage::Request(_))));
+        assert!(codec.decode(&mut buf).unwrap().is_none());
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn decode_drains_only_ignored_lines() {
+        use crate::model::ClientJsonRpcMessage;
+
+        let mut codec = JsonRpcMessageCodec::<ClientJsonRpcMessage>::default();
+        let mut buf = BytesMut::from(
+            &b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/custom\",\"params\":[1]}\n\
+               {\"jsonrpc\":\"2.0\",\"method\":\"notifications/custom\",\"params\":[2]}\n"[..],
+        );
+
+        let message = codec.decode(&mut buf).unwrap();
+
+        assert!(message.is_none());
+        assert!(buf.is_empty());
     }
 
     #[test]
@@ -1558,5 +1613,36 @@ mod test {
                 "error": {"code": -32600, "message": "Invalid request"},
             }),
         );
+    }
+
+    #[test]
+    fn encode_error_does_not_leave_partial_frame_in_buffer() {
+        use crate::model::{CustomNotification, JsonRpcNotification, ServerNotification};
+
+        let mut codec = JsonRpcMessageCodec::<JsonRpcNotification<ServerNotification>>::default();
+        let mut buf = BytesMut::new();
+
+        let bad = JsonRpcNotification {
+            jsonrpc: crate::model::JsonRpcVersion2_0,
+            notification: ServerNotification::CustomNotification(CustomNotification::new(
+                "notifications/bad",
+                Some(serde_json::json!([1, 2, 3])),
+            )),
+        };
+        assert!(codec.encode(bad, &mut buf).is_err());
+        assert!(buf.is_empty());
+
+        let good = JsonRpcNotification {
+            jsonrpc: crate::model::JsonRpcVersion2_0,
+            notification: ServerNotification::CustomNotification(CustomNotification::new(
+                "notifications/good",
+                Some(serde_json::json!({ "ok": true })),
+            )),
+        };
+        codec.encode(good, &mut buf).unwrap();
+        let line = std::str::from_utf8(&buf).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
+        assert_eq!(parsed["method"], "notifications/good");
+        assert_eq!(parsed["params"], serde_json::json!({ "ok": true }));
     }
 }

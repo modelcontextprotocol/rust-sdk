@@ -732,7 +732,7 @@ impl ErrorData {
         Self::new(ErrorCode::INTERNAL_ERROR, message, data)
     }
 
-    #[cfg(all(feature = "transport-streamable-http-client", feature = "client"))]
+    #[cfg(feature = "transport-streamable-http-client")]
     pub(crate) fn transport_closed(message: impl Into<Cow<'static, str>>) -> Self {
         let mut data = JsonObject::new();
         data.insert(
@@ -784,7 +784,8 @@ impl ErrorData {
         Self::internal_error(
             format!(
                 "Incoming response exceeded the maximum line length ({max_line_length} bytes); \
-                 raise it with AsyncRwTransport::with_max_line_length"
+                 raise it with AsyncRwTransport::with_max_line_length \
+                 (or TokioChildProcessBuilder::max_line_length for a child process)"
             ),
             Some(Value::Object(data)),
         )
@@ -5513,7 +5514,7 @@ mod tests {
         assert!(ProtocolVersion::known_up_to(&ancient).is_empty());
     }
 
-    #[cfg(all(feature = "transport-streamable-http-client", feature = "client"))]
+    #[cfg(feature = "transport-streamable-http-client")]
     #[test]
     fn transport_closed_marker_accepts_only_the_process_local_token() {
         let local = ErrorData::transport_closed("closed");

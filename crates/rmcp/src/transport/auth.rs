@@ -32,6 +32,7 @@ use crate::transport::common::http_header::HEADER_MCP_PROTOCOL_VERSION;
 #[cfg(feature = "auth-enterprise-managed")]
 pub mod enterprise;
 mod metadata_resolver;
+pub use metadata_resolver::OAuthAddressPolicy;
 
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
@@ -125,7 +126,7 @@ pub fn default_oauth_http_client() -> Result<impl OAuthHttpClient, AuthError> {
 struct ReqwestOAuthHttpClient {
     follow_redirects: ReqwestClient,
     stop_redirects: ReqwestClient,
-    address_policy: Option<Arc<metadata_resolver::MetadataAddressResolver>>,
+    address_policy: Option<OAuthAddressPolicy>,
 }
 
 impl ReqwestOAuthHttpClient {
@@ -155,7 +156,7 @@ impl ReqwestOAuthHttpClient {
                 .build()
                 .map_err(|error| AuthError::InternalError(error.to_string()))
         };
-        let policy = resolver.clone();
+        let policy = resolver.policy;
         let follow = reqwest::redirect::Policy::custom(move |attempt| {
             if !policy.allows_url(attempt.url()) {
                 let error = OAuthHttpError::DisallowedAddress(attempt.url().clone());
@@ -170,7 +171,7 @@ impl ReqwestOAuthHttpClient {
         Ok(Self {
             follow_redirects: build(follow)?,
             stop_redirects: build(reqwest::redirect::Policy::none())?,
-            address_policy: Some(resolver),
+            address_policy: Some(policy),
         })
     }
 }
@@ -1004,6 +1005,14 @@ impl AuthorizationRequest {
     /// Set the HTTPS URL of a Client ID Metadata Document (SEP-991). Used when
     /// the authorization server advertises support and no pre-registered
     /// client is configured.
+    ///
+    /// The URL is sent as the `client_id` exactly as written, so it must match
+    /// the `client_id` in the hosted document. Any URL that is valid under
+    /// draft-ietf-oauth-client-id-metadata-document-00 section 3 is accepted as
+    /// written, including an uppercase host or an explicit `:443`. Authorization
+    /// fails with [`AuthError::RegistrationFailed`] if the URL has a username or
+    /// password, a fragment, a `.` or `..` path segment (`%2e` included) or an
+    /// encoded slash (`%2f`, `%5c`) in its path.
     pub fn with_client_metadata_url(mut self, client_metadata_url: impl Into<String>) -> Self {
         self.client_metadata_url = Some(client_metadata_url.into());
         self
@@ -1316,6 +1325,41 @@ fn is_https_url(value: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Validate a Client ID Metadata Document URL before it is sent as the `client_id`.
+/// On top of [`is_https_url`], draft-ietf-oauth-client-id-metadata-document-00
+/// section 3 forbids a username or password, a fragment and `.` or `..` path
+/// segments. It does not require a normalized URL, and the `client_id` is sent
+/// as written, so these are checked on the URL as written: parsing drops an
+/// empty userinfo and removes dot segments.
+fn is_client_id_metadata_url(value: &str) -> bool {
+    // Parsing strips or rewrites these, which could hide a forbidden part
+    // (`/.<TAB>./` parses as `/../`, `\` as `/`).
+    if value.bytes().any(|b| b <= b' ' || b == 0x7f || b == b'\\') {
+        return false;
+    }
+    let rest = match value.get(..8) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("https://") => &value[8..],
+        _ => return false,
+    };
+    let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let path = path
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    is_https_url(value)
+        && !authority.is_empty()
+        && !authority.contains('@')
+        && !value.contains('#')
+        // a server that decodes `%2f` or `%5c` before resolving the path would
+        // see them as separators
+        && !path.contains("%2f")
+        && !path.contains("%5c")
+        && path
+            .split('/')
+            .all(|segment| !matches!(segment.replace("%2e", ".").as_str(), "." | ".."))
+}
+
 #[cfg(feature = "auth-client-credentials-jwt")]
 fn is_allowed_client_credentials_endpoint(resource: &Url, token_endpoint: &Url) -> bool {
     token_endpoint.scheme() == "https"
@@ -1548,6 +1592,7 @@ impl AuthorizationManager {
     ///
     /// The client's own network policy decides which resolved addresses it
     /// connects to; the SDK checks only the host strings of discovered URLs.
+    /// Use [`OAuthAddressPolicy`] to apply the default client's address checks.
     pub async fn new_with_oauth_http_client<U: IntoUrl>(
         base_url: U,
         http_client: Arc<dyn OAuthHttpClient>,
@@ -2872,6 +2917,27 @@ impl AuthorizationManager {
         Some(issuer.to_string())
     }
 
+    /// Derive the issuer from a metadata URL as it was advertised, keeping its scheme and
+    /// authority as written (e.g. an explicit default port) for the RFC 8414 string comparison.
+    fn advertised_issuer_for_authorization_metadata_url(
+        advertised: &str,
+        discovery_url: &Url,
+    ) -> Option<String> {
+        fn authority_end(url: &str) -> Option<usize> {
+            let start = url.find("://")? + 3;
+            Some(
+                url[start..]
+                    .find(['/', '?', '#'])
+                    .map_or(url.len(), |offset| start + offset),
+            )
+        }
+
+        let normalized = Self::expected_issuer_for_authorization_metadata_url(discovery_url)?;
+        let advertised_origin = &advertised[..authority_end(advertised)?];
+        let issuer_path = &normalized[authority_end(&normalized)?..];
+        Some(format!("{advertised_origin}{issuer_path}"))
+    }
+
     fn issuer_identifiers_match(received_issuer: &str, expected_issuer: &str) -> bool {
         if received_issuer == expected_issuer {
             return true;
@@ -3008,10 +3074,13 @@ impl AuthorizationManager {
         }
 
         for candidate in &candidates {
-            let candidate_url = match Url::parse(candidate) {
-                Ok(url) => url,
+            // `Url` normalizes the identifier (e.g. drops an explicit default port), but
+            // RFC 8414 compares issuers as strings, so keep the advertised form when it
+            // is already absolute.
+            let (candidate_url, advertised_issuer) = match Url::parse(candidate) {
+                Ok(url) => (url, Some(candidate.as_str())),
                 Err(_) => match resource_metadata_url.join(candidate) {
-                    Ok(url) => url,
+                    Ok(url) => (url, None),
                     Err(e) => {
                         debug!("Failed to resolve authorization server URL `{candidate}`: {e}");
                         continue;
@@ -3029,8 +3098,14 @@ impl AuthorizationManager {
             }
 
             if candidate_url.path().contains("/.well-known/") {
+                let expected_issuer = advertised_issuer.and_then(|advertised| {
+                    Self::advertised_issuer_for_authorization_metadata_url(
+                        advertised,
+                        &candidate_url,
+                    )
+                });
                 if let Some(metadata) = self
-                    .fetch_authorization_metadata(&candidate_url, None)
+                    .fetch_authorization_metadata(&candidate_url, expected_issuer.as_deref())
                     .await?
                 {
                     return Ok(Some(metadata));
@@ -3041,7 +3116,10 @@ impl AuthorizationManager {
             // Discovery URL construction removes a non-root trailing slash. Keep the issuer
             // advertised by protected resource metadata for the exact RFC 8414 comparison.
             if let Some(metadata) = self
-                .try_discover_oauth_server(&candidate_url, Some(candidate_url.as_str()))
+                .try_discover_oauth_server(
+                    &candidate_url,
+                    Some(advertised_issuer.unwrap_or(candidate_url.as_str())),
+                )
                 .await?
             {
                 return Ok(Some(metadata));
@@ -4034,13 +4112,14 @@ impl AuthorizationSession {
         } else if let Some(client_metadata_url) = request.client_metadata_url.as_deref()
             && supports_url_based_client_id
         {
-            if !is_https_url(client_metadata_url) {
+            if !is_client_id_metadata_url(client_metadata_url) {
                 return Err((
                     auth_manager,
-                    AuthError::RegistrationFailed(format!(
-                        "client_metadata_url must be a valid HTTPS URL with a non-root pathname, got: {}",
-                        client_metadata_url
-                    )),
+                    AuthError::RegistrationFailed(
+                        "client_metadata_url must be a valid HTTPS URL with a non-root pathname \
+                         and no username, password, fragment, dot segments or encoded slashes"
+                            .to_string(),
+                    ),
                 ));
             }
             // SEP-991: URL-based Client IDs - use URL as client_id directly.
@@ -4581,7 +4660,7 @@ mod tests {
         InitialScopeState, OAuthClientConfig, OAuthHttpClient, OAuthHttpClientError,
         OAuthHttpClientFuture, OAuthHttpRedirectPolicy, OAuthHttpRequest,
         ProtectedResourceMetadataInvalidReason, ResourceMetadataUrlOrigin, ScopeUpgradeConfig,
-        StateStore, StoredAuthorizationState, is_https_url,
+        StateStore, StoredAuthorizationState, is_client_id_metadata_url, is_https_url,
     };
     use crate::transport::auth::VendorExtraTokenFields;
 
@@ -4756,15 +4835,17 @@ mod tests {
             "unexpected discovery error: {error}"
         );
         let mut sources = Vec::new();
+        let mut refused = false;
         let mut source = error.source();
         while let Some(cause) = source {
+            refused |= cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused);
             sources.push(cause.to_string());
             source = cause.source();
         }
         assert!(
-            sources
-                .iter()
-                .any(|source| source.to_ascii_lowercase().contains("connection refused")),
+            refused,
             "connection failure source should remain available: {sources:?}"
         );
     }
@@ -5163,6 +5244,114 @@ mod tests {
                 Some("https://auth.example.com/tenant1/"),
                 Some("https://auth.example.com/.well-known/oauth-authorization-server/tenant1"),
             )
+        );
+    }
+
+    #[tokio::test]
+    async fn protected_resource_metadata_preserves_explicit_default_port_in_issuer() {
+        let client = RecordingOAuthHttpClient::with_responses(vec![
+            empty_response(401),
+            http_response(
+                200,
+                serde_json::json!({
+                    "resource": "https://mcp.example.com/",
+                    "authorization_servers": ["https://auth.example.com:443/tenant1"]
+                }),
+            ),
+            http_response(
+                200,
+                serde_json::json!({
+                    "issuer": "https://auth.example.com:443/tenant1",
+                    "authorization_endpoint": "https://auth.example.com/tenant1/authorize",
+                    "token_endpoint": "https://auth.example.com/tenant1/token"
+                }),
+            ),
+        ]);
+        let manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/",
+            Arc::new(client.clone()),
+        )
+        .await
+        .unwrap();
+
+        let metadata = manager.resolve_metadata().await.unwrap().metadata;
+
+        assert_eq!(
+            (
+                metadata.issuer.as_deref(),
+                client.requests().last().map(|request| request.uri.as_str()),
+            ),
+            (
+                Some("https://auth.example.com:443/tenant1"),
+                Some("https://auth.example.com/.well-known/oauth-authorization-server/tenant1"),
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn protected_resource_metadata_rejects_issuer_that_only_drops_advertised_port() {
+        let client = RecordingOAuthHttpClient::with_responses(vec![
+            empty_response(401),
+            http_response(
+                200,
+                serde_json::json!({
+                    "resource": "https://mcp.example.com/",
+                    "authorization_servers": ["https://auth.example.com:443/tenant1"]
+                }),
+            ),
+            http_response(
+                200,
+                serde_json::json!({
+                    "issuer": "https://auth.example.com/tenant1",
+                    "authorization_endpoint": "https://auth.example.com/tenant1/authorize",
+                    "token_endpoint": "https://auth.example.com/tenant1/token"
+                }),
+            ),
+        ]);
+        let manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/",
+            Arc::new(client.clone()),
+        )
+        .await
+        .unwrap();
+
+        assert!(manager.resolve_metadata().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn protected_resource_metadata_preserves_explicit_default_port_in_well_known_url() {
+        let client = RecordingOAuthHttpClient::with_responses(vec![
+            empty_response(401),
+            http_response(
+                200,
+                serde_json::json!({
+                    "resource": "https://mcp.example.com/",
+                    "authorization_servers": [
+                        "https://auth.example.com:443/.well-known/oauth-authorization-server/tenant1"
+                    ]
+                }),
+            ),
+            http_response(
+                200,
+                serde_json::json!({
+                    "issuer": "https://auth.example.com:443/tenant1",
+                    "authorization_endpoint": "https://auth.example.com/tenant1/authorize",
+                    "token_endpoint": "https://auth.example.com/tenant1/token"
+                }),
+            ),
+        ]);
+        let manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/",
+            Arc::new(client.clone()),
+        )
+        .await
+        .unwrap();
+
+        let metadata = manager.resolve_metadata().await.unwrap().metadata;
+
+        assert_eq!(
+            metadata.issuer.as_deref(),
+            Some("https://auth.example.com:443/tenant1")
         );
     }
 
@@ -6680,6 +6869,29 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::uppercase_host("https://CLIENT.example.com/client.json")]
+    #[case::default_port("https://client.example.com:443/client.json")]
+    #[tokio::test]
+    async fn cimd_sends_client_metadata_url_as_written(#[case] client_metadata_url: &str) {
+        let client = RecordingOAuthHttpClient::with_responses(cimd_discovery_responses());
+        let mut state = super::OAuthState::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client.clone()),
+        )
+        .await
+        .unwrap();
+
+        let request = AuthorizationRequest::new("http://localhost:8080/callback")
+            .with_client_metadata_url(client_metadata_url)
+            .with_scopes(["read"]);
+        state.start_authorization(request).await.unwrap();
+
+        let auth_url = state.get_authorization_url().await.unwrap();
+        let query = auth_url_query(&auth_url);
+        assert_eq!(query.get("client_id").unwrap(), client_metadata_url);
+    }
+
     #[tokio::test]
     async fn cimd_falls_back_to_dcr_when_server_lacks_support() {
         // server does not advertise client_id_metadata_document_supported, so
@@ -6799,6 +7011,91 @@ mod tests {
             matches!(state, super::OAuthState::Unauthorized(_)),
             "state should return to Unauthorized after a registration failure"
         );
+    }
+
+    #[rstest]
+    #[case::userinfo("https://app:secret@client.example.com/client-metadata.json")]
+    #[case::username_only("https://app@client.example.com/client-metadata.json")]
+    #[case::empty_userinfo("https://@client.example.com/client-metadata.json")]
+    #[case::fragment("https://client.example.com/client-metadata.json#app")]
+    #[case::empty_fragment("https://client.example.com/client-metadata.json#")]
+    #[case::single_dot_segment("https://client.example.com/clients/./client-metadata.json")]
+    #[case::double_dot_segment("https://client.example.com/clients/../client-metadata.json")]
+    #[case::encoded_dot_segment("https://client.example.com/clients/%2E%2e/client-metadata.json")]
+    #[tokio::test]
+    async fn cimd_rejects_client_metadata_url_with_parts_cimd_forbids(
+        #[case] client_metadata_url: &str,
+    ) {
+        let client = RecordingOAuthHttpClient::with_responses(cimd_discovery_responses());
+        let mut state = super::OAuthState::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client.clone()),
+        )
+        .await
+        .unwrap();
+
+        let request = AuthorizationRequest::new("http://localhost:8080/callback")
+            .with_client_metadata_url(client_metadata_url)
+            .with_scopes(["read"]);
+        let err = state.start_authorization(request).await.unwrap_err();
+        assert!(matches!(err, AuthError::RegistrationFailed(_)), "{err:?}");
+        assert!(
+            !err.to_string().contains("secret"),
+            "the error should not repeat the URL's password: {err}"
+        );
+        assert!(
+            matches!(state, super::OAuthState::Unauthorized(_)),
+            "state should return to Unauthorized after a registration failure"
+        );
+    }
+
+    #[test]
+    fn test_is_client_id_metadata_url_scenarios() {
+        for url in [
+            "https://client.example.com/client-metadata.json",
+            "https://client.example.com:8443/apps/client.json",
+            "https://client.example.com/client.json?version=1",
+            "https://client.example.com/a.b/..c/.well-known/client.json",
+            "https://client.example.com/...",
+            "https://client.example.com/clients/foo%2ebar",
+            "https://client.example.com/@app/client.json?owner=a@b.example",
+            "https://client.example.com/client%20metadata.json",
+            // valid as written, though parsing lowercases the scheme and host
+            // and drops the default port
+            "https://CLIENT.example.com/client.json",
+            "https://client.example.com:443/client.json",
+            "HTTPS://client.example.com/client.json",
+        ] {
+            assert!(is_client_id_metadata_url(url), "{url} should be accepted");
+        }
+        for url in [
+            "http://client.example.com/client-metadata.json",
+            "https://client.example.com/",
+            "https://app:secret@client.example.com/client.json",
+            "https://app@client.example.com/client.json",
+            "https://:secret@client.example.com/client.json",
+            "https://@client.example.com/client.json",
+            "https:/@client.example.com/client.json",
+            "https://client.example.com/client.json#app",
+            "https://client.example.com/client.json#",
+            "https://client.example.com/clients/./client.json",
+            "https://client.example.com/clients/../client.json",
+            "https://client.example.com/clients/%2E%2e/client.json",
+            "https://client.example.com/clients/.%2E/client.json",
+            "https://client.example.com/clients/%2e/client.json",
+            "https://client.example.com/clients\\..\\client.json",
+            "https://client.example.com/client.json/..",
+            "https://client.example.com/clients%2f..%2fclient.json",
+            "https://client.example.com/clients%5C..%5Cclient.json",
+            "https:///client.example.com/client.json",
+            " https://client.example.com/client.json",
+            // rejected for the whitespace itself: URL parsing strips it, which would
+            // otherwise turn these into dot segments the raw check cannot see
+            "https://client.example.com/clients/.\t./client.json",
+            "https://client.example.com/clients/sub/.. ",
+        ] {
+            assert!(!is_client_id_metadata_url(url), "{url} should be rejected");
+        }
     }
 
     #[tokio::test]

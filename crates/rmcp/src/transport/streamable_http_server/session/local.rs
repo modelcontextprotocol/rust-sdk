@@ -59,16 +59,10 @@ impl LocalSessionManager {
         self
     }
 
-    fn effective_session_config(
-        &self,
-        server_sse_retry: Option<Option<Duration>>,
-    ) -> SessionConfig {
+    fn effective_session_config(&self, server_sse_retry: Option<Duration>) -> SessionConfig {
         let mut config = self.session_config.clone();
-        if !config.sse_retry_configured
-            && config.sse_retry == Some(SessionConfig::DEFAULT_SSE_RETRY)
-            && let Some(server_retry) = server_sse_retry
-        {
-            config.sse_retry = server_retry;
+        if config.sse_retry == Some(SessionConfig::DEFAULT_SSE_RETRY) {
+            config.sse_retry = server_sse_retry;
         }
         config
     }
@@ -129,15 +123,15 @@ impl SessionManager for LocalSessionManager {
     type Error = LocalSessionManagerError;
     type Transport = WorkerTransport<LocalSessionWorker>;
     async fn create_session(&self) -> Result<(SessionId, Self::Transport), Self::Error> {
-        self.create_session_with_config(self.effective_session_config(None))
+        self.create_session_with_config(self.session_config.clone())
             .await
     }
 
-    async fn create_session_with_default_sse_retry(
+    async fn create_session_with_defaults(
         &self,
-        default_sse_retry: Option<Duration>,
+        defaults: super::SessionDefaults,
     ) -> Result<(SessionId, Self::Transport), Self::Error> {
-        self.create_session_with_config(self.effective_session_config(Some(default_sse_retry)))
+        self.create_session_with_config(self.effective_session_config(defaults.sse_retry))
             .await
     }
     async fn initialize_session(
@@ -219,16 +213,16 @@ impl SessionManager for LocalSessionManager {
         &self,
         id: SessionId,
     ) -> Result<RestoreOutcome<Self::Transport>, Self::Error> {
-        self.restore_session_with_config(id, self.effective_session_config(None))
+        self.restore_session_with_config(id, self.session_config.clone())
             .await
     }
 
-    async fn restore_session_with_default_sse_retry(
+    async fn restore_session_with_defaults(
         &self,
         id: SessionId,
-        default_sse_retry: Option<Duration>,
+        defaults: super::SessionDefaults,
     ) -> Result<RestoreOutcome<Self::Transport>, Self::Error> {
-        self.restore_session_with_config(id, self.effective_session_config(Some(default_sse_retry)))
+        self.restore_session_with_config(id, self.effective_session_config(defaults.sse_retry))
             .await
     }
 
@@ -1366,12 +1360,11 @@ pub struct SessionConfig {
     /// Default is 3 seconds, matching `StreamableHttpServerConfig::default()`.
     ///
     /// When used through [`LocalSessionManager`] with `StreamableHttpService`,
-    /// an unconfigured default inherits `StreamableHttpServerConfig::sse_retry`,
-    /// while calling [`SessionConfig::with_sse_retry`] (or mutating `sse_retry`
-    /// away from `DEFAULT_SSE_RETRY`) overrides the server-level setting for
-    /// request-wise streams.
+    /// leaving this at `Some(SessionConfig::DEFAULT_SSE_RETRY)` inherits
+    /// `StreamableHttpServerConfig::sse_retry`, while setting any other value
+    /// (including `None`) overrides the server-level setting for request-wise
+    /// streams.
     pub sse_retry: Option<Duration>,
-    sse_retry_configured: bool,
     /// How long to retain completed request-wise channel caches for late
     /// resume requests. After this duration, completed entries are evicted
     /// and resume will return an error. Default is 60 seconds.
@@ -1405,7 +1398,6 @@ impl SessionConfig {
     /// overriding any server-level default from `StreamableHttpServerConfig`.
     pub fn with_sse_retry(mut self, duration: Option<Duration>) -> Self {
         self.sse_retry = duration;
-        self.sse_retry_configured = true;
         self
     }
 
@@ -1429,7 +1421,6 @@ impl Default for SessionConfig {
             channel_capacity: Self::DEFAULT_CHANNEL_CAPACITY,
             keep_alive: Some(Self::DEFAULT_KEEP_ALIVE),
             sse_retry: Some(Self::DEFAULT_SSE_RETRY),
-            sse_retry_configured: false,
             completed_cache_ttl: Self::DEFAULT_COMPLETED_CACHE_TTL,
             init_timeout: Some(Self::DEFAULT_INIT_TIMEOUT),
         }

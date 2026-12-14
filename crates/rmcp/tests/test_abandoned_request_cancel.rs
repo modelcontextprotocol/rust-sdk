@@ -148,6 +148,13 @@ struct ProbeClient {
 }
 
 impl ClientHandler for ProbeClient {
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::new(
+            ClientCapabilities::builder().enable_elicitation().build(),
+            Implementation::new("abandoned-request-test-client", "0.0.0"),
+        )
+    }
+
     async fn create_elicitation(
         &self,
         request: ElicitRequestParams,

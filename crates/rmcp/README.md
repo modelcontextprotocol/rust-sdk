@@ -40,6 +40,8 @@ For **getting started**, **usage guides**, and **full MCP feature documentation*
 | `transport-streamable-http-client-reqwest` | Streamable HTTP client with default `reqwest` backend |
 | `transport-streamable-http-server` | Streamable HTTP server transport |
 
+The client transports include `client`, and the Streamable HTTP server transport includes `server`.
+
 ### TLS backend options (for HTTP transports)
 
 | Feature | Description |

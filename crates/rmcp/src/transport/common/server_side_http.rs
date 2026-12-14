@@ -140,10 +140,19 @@ pub(crate) fn sse_stream_response(
     use futures::StreamExt;
     let cancelled = ct.clone();
     let stream = stream
-        .map(|message| {
+        .filter_map(|message| {
             let mut sse = if let Some(ref msg) = message.message {
-                let data = serde_json::to_string(msg.as_ref()).expect("valid message");
-                Sse::default().data(data)
+                match serde_json::to_string(msg.as_ref()) {
+                    Ok(data) => Sse::default().data(data),
+                    Err(err) => {
+                        tracing::error!(
+                            error = %err,
+                            event_id = ?message.event_id,
+                            "failed to serialize SSE message, skipping"
+                        );
+                        return futures::future::ready(None);
+                    }
+                }
             } else {
                 // Priming event: empty data per SEP-1699 (just "data:\n")
                 Sse::default().data("")
@@ -155,7 +164,7 @@ pub(crate) fn sse_stream_response(
                 sse.retry = Some(retry.as_millis() as u64);
             }
 
-            Result::<Sse, Infallible>::Ok(sse)
+            futures::future::ready(Some(Result::<Sse, Infallible>::Ok(sse)))
         })
         .take_until(async move { cancelled.cancelled().await });
     let stream = CancelOnDropStream {
@@ -421,5 +430,37 @@ mod tests {
             assert_eq!(error.id, id, "{body}");
             assert_eq!(error.error.code, ErrorCode::INVALID_REQUEST, "{body}");
         }
+    }
+
+    #[tokio::test]
+    async fn sse_stream_response_skips_unserializable_message() {
+        let bad_msg = ServerJsonRpcMessage::notification(
+            crate::model::ServerNotification::CustomNotification(
+                crate::model::CustomNotification::new(
+                    "notifications/bad",
+                    Some(serde_json::json!("not-an-object")),
+                ),
+            ),
+        );
+        let good_msg = dummy_message();
+        let expected_good = serde_json::to_string(&good_msg).unwrap();
+
+        let messages = stream::iter([
+            ServerSseMessage::new("bad-1", bad_msg),
+            ServerSseMessage::new("good-2", good_msg),
+        ]);
+        let response = sse_stream_response(messages, None, CancellationToken::new());
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+
+        assert!(
+            !text.contains("bad-1"),
+            "bad event should be skipped: {text}"
+        );
+        assert!(text.contains("id: good-2"), "good event id missing: {text}");
+        assert!(
+            text.contains(&expected_good),
+            "good event payload missing: {text}"
+        );
     }
 }

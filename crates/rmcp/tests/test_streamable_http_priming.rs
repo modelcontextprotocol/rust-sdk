@@ -859,7 +859,7 @@ async fn test_custom_server_sse_retry_propagates_to_request_wise_streams() -> an
 async fn test_explicit_session_config_sse_retry_overrides_server_config() -> anyhow::Result<()> {
     let ct = CancellationToken::new();
     let manager =
-        Arc::new(LocalSessionManager::default().with_sse_retry(Some(Duration::from_secs(3))));
+        Arc::new(LocalSessionManager::default().with_sse_retry(Some(Duration::from_millis(4500))));
     let service: StreamableHttpService<Calculator, LocalSessionManager> =
         StreamableHttpService::new(
             || Ok(Calculator::new()),
@@ -920,7 +920,7 @@ async fn test_explicit_session_config_sse_retry_overrides_server_config() -> any
         .text()
         .await?;
     assert!(
-        list_body.contains("retry: 3000"),
+        list_body.contains("retry: 4500"),
         "explicit manager builder should override server None: {list_body}"
     );
 
