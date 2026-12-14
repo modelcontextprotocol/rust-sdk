@@ -167,14 +167,13 @@ impl TokioChildProcess {
         #[cfg(unix)]
         match child.signal(libc::SIGTERM) {
             Ok(()) => {
+                // One deadline for the child and its group, so SIGKILL is not delayed twice.
+                let deadline = tokio::time::Instant::now() + timeout;
                 if !exited {
                     exited = wait_for_exit(child).await?.is_some();
                 }
                 let group_exited = match pgid {
-                    Some(pgid) => {
-                        let deadline = tokio::time::Instant::now() + timeout;
-                        wait_for_process_group_exit(pgid, deadline).await
-                    }
+                    Some(pgid) => wait_for_process_group_exit(pgid, deadline).await,
                     None => true,
                 };
                 if exited && group_exited {
@@ -632,6 +631,28 @@ mod tests {
         assert!(
             finished,
             "Server with PID {server_pid} was signalled before it could finish on its own"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tokio_child_process_graceful_shutdown_kills_a_stubborn_child_on_time() {
+        // A directly spawned server that ignores stdin EOF and SIGTERM. It is alone in its
+        // group, so the group must not add a third wait before SIGKILL.
+        let mut child_process = TokioChildProcess::new(Command::new("sh").configure(|cmd| {
+            cmd.arg("-c")
+                .arg("trap '' TERM; while :; do sleep 0.1; done");
+        }))
+        .unwrap();
+        // Give the shell a moment to install the trap.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let started = std::time::Instant::now();
+        child_process.graceful_shutdown().await.unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_millis(2 * MAX_WAIT_ON_DROP_SECS * 1000 + 1500),
+            "shutdown took {elapsed:?}, longer than the two grace periods"
         );
     }
 
