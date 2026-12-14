@@ -1078,10 +1078,12 @@ impl From<EmptyResult> for () {
 /// compatibility, clients MUST treat an absent field as `"complete"`.
 ///
 /// Ordinary results model the field as `Option<ResultType>`: `None` means the
-/// field is absent on the wire. Constructors default to `Some(COMPLETE)`, and
-/// the server handler strips the `"complete"` discriminator before responding
-/// to peers that negotiated a protocol version older than `2026-07-28`, so
-/// legacy sessions keep their historical wire shape (see
+/// field is absent on the wire. Constructors default to `Some(COMPLETE)`. The
+/// server handler fills in a missing value before responding to peers that
+/// negotiated `2026-07-28` or later (see
+/// [`ServerResult::fill_missing_result_type`]), and strips the `"complete"`
+/// discriminator before responding to peers on an older version, so legacy
+/// sessions keep their historical wire shape (see
 /// [`ServerResult::strip_result_type_for_legacy_peer`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -5235,20 +5237,59 @@ impl ServerResult {
     /// assert!(json.get("resultType").is_none());
     /// ```
     pub fn strip_result_type_for_legacy_peer(&mut self) {
-        let result_type = match self {
-            ServerResult::CompleteResult(r) => &mut r.result_type,
-            ServerResult::GetPromptResult(r) => &mut r.result_type,
-            ServerResult::ListPromptsResult(r) => &mut r.result_type,
-            ServerResult::ListResourcesResult(r) => &mut r.result_type,
-            ServerResult::ListResourceTemplatesResult(r) => &mut r.result_type,
-            ServerResult::ReadResourceResult(r) => &mut r.result_type,
-            ServerResult::ListToolsResult(r) => &mut r.result_type,
-            ServerResult::CallToolResult(r) => &mut r.result_type,
-            ServerResult::ListSkillsResult(r) => &mut r.result_type,
-            ServerResult::GetSkillResult(r) => &mut r.result_type,
-            _ => return,
-        };
-        result_type.take_if(|result_type| result_type.is_complete());
+        if let Some(result_type) = self.result_type_mut() {
+            result_type.take_if(|result_type| result_type.is_complete());
+        }
+    }
+
+    /// Fill in the SEP-2322 `resultType: "complete"` discriminator a result is
+    /// missing.
+    ///
+    /// Protocol version `2026-07-28` requires `resultType` on every result. The
+    /// server handler calls this before responding to a peer on that version,
+    /// so a result without the field, such as one a proxy deserialized from an
+    /// upstream server on an older version, still goes out conformant.
+    ///
+    /// A missing discriminator becomes `"complete"`, the value the spec tells
+    /// clients to assume when it is absent. Values the handler set are kept.
+    /// `EmptyResult` and custom results are left as they are.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rmcp::model::{CallToolResult, ServerResult};
+    /// use serde_json::json;
+    ///
+    /// let upstream = json!({ "content": [], "isError": false });
+    /// let forwarded: CallToolResult = serde_json::from_value(upstream).unwrap();
+    ///
+    /// let mut result = ServerResult::CallToolResult(forwarded);
+    /// result.fill_missing_result_type();
+    ///
+    /// let json = serde_json::to_value(&result).unwrap();
+    /// assert_eq!(json["resultType"], "complete");
+    /// ```
+    pub fn fill_missing_result_type(&mut self) {
+        if let Some(result_type) = self.result_type_mut() {
+            result_type.get_or_insert(ResultType::COMPLETE);
+        }
+    }
+
+    /// The optional `resultType` of an ordinary result.
+    fn result_type_mut(&mut self) -> Option<&mut Option<ResultType>> {
+        match self {
+            ServerResult::CompleteResult(r) => Some(&mut r.result_type),
+            ServerResult::GetPromptResult(r) => Some(&mut r.result_type),
+            ServerResult::ListPromptsResult(r) => Some(&mut r.result_type),
+            ServerResult::ListResourcesResult(r) => Some(&mut r.result_type),
+            ServerResult::ListResourceTemplatesResult(r) => Some(&mut r.result_type),
+            ServerResult::ReadResourceResult(r) => Some(&mut r.result_type),
+            ServerResult::ListToolsResult(r) => Some(&mut r.result_type),
+            ServerResult::CallToolResult(r) => Some(&mut r.result_type),
+            ServerResult::ListSkillsResult(r) => Some(&mut r.result_type),
+            ServerResult::GetSkillResult(r) => Some(&mut r.result_type),
+            _ => None,
+        }
     }
 
     /// Drop the SEP-2549 caching hints so the result keeps the wire shape
