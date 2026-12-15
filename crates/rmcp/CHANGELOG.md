@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.15.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.14.0...rmcp-v3.15.0) - 2026-12-15
+
+### Added
+
+- *(deps)* make sha2 optional behind a default feature ([#1508](https://github.com/modelcontextprotocol/rust-sdk/pull/1508))
+
+### Fixed
+
+- *(auth)* read well-known metadata before probing the resource ([#1634](https://github.com/modelcontextprotocol/rust-sdk/pull/1634))
+- *(server)* add missing resultType on 2026-07-28 ([#1658](https://github.com/modelcontextprotocol/rust-sdk/pull/1658))
+- *(deps)* pin rmcp-macros to exact workspace version ([#1660](https://github.com/modelcontextprotocol/rust-sdk/pull/1660))
+- *(transport)* release stdio buffers after large messages ([#1657](https://github.com/modelcontextprotocol/rust-sdk/pull/1657))
+- *(auth)* check the issuer of every authorization metadata URL ([#1645](https://github.com/modelcontextprotocol/rust-sdk/pull/1645))
+
+### Other
+
+- *(service)* explain how to bound server startup ([#1635](https://github.com/modelcontextprotocol/rust-sdk/pull/1635))
+
 ## [3.14.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.13.0...rmcp-v3.14.0) - 2026-12-14
 
 ### Added
