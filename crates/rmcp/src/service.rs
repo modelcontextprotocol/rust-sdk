@@ -312,6 +312,8 @@ pub(crate) fn originating_protocol_version() -> Option<ProtocolVersion> {
 /// lose it and such requests fall back to the standalone stream with a warning.
 /// The association is task-local and does not cross `tokio::spawn`, so use the
 /// task manager for long-running work.
+///
+/// The client receive-side mirror is [`InboundStreamOrigin`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(clippy::exhaustive_structs, reason = "intentionally exhaustive")]
 pub struct OriginatingRequestId(pub RequestId);
@@ -322,7 +324,6 @@ pub struct OriginatingRequestId(pub RequestId);
 /// field).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "intentionally exhaustive")]
-#[deprecated(note = "rmcp no longer uses this: 2026-07-28 has no server-to-client requests")]
 pub enum InboundStreamOrigin {
     /// The standalone GET stream, or a POST response stream not tied to an
     /// outbound request.
