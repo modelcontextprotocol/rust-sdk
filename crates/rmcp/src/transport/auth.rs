@@ -3259,12 +3259,30 @@ impl AuthorizationManager {
                 self.well_known_resource_metadata(&mut requested).await
             }
             ResourceProbe::LastResort => {
-                if let Some(found) = self.well_known_resource_metadata(&mut requested).await? {
+                let well_known = self.well_known_resource_metadata(&mut requested).await?;
+                if let Some(found) = well_known
+                    .as_ref()
+                    .filter(|(_, metadata)| self.names_base_url(metadata))
+                {
+                    return Ok(Some(found.clone()));
+                }
+                // A document for a parent path may be meant for another resource on the
+                // same host, so the one the resource advertises takes precedence.
+                if let Some(found) = self.advertised_resource_metadata(&mut requested).await? {
                     return Ok(Some(found));
                 }
-                self.advertised_resource_metadata(&mut requested).await
+                Ok(well_known)
             }
         }
+    }
+
+    /// Whether validated metadata names the base url itself rather than a parent path.
+    fn names_base_url(&self, metadata: &ResourceServerMetadata) -> bool {
+        metadata
+            .resource
+            .as_deref()
+            .and_then(|resource| Url::parse(resource).ok())
+            .is_some_and(|resource| resource.path() == self.base_url.path())
     }
 
     /// Ask the resource endpoint for a challenge and read the document it points at.
@@ -8703,6 +8721,87 @@ mod tests {
                 "https://mcp.example.com/.well-known/oauth-protected-resource",
                 "https://mcp.example.com/mcp",
                 "https://mcp.example.com/prm",
+                "https://auth.example.com/.well-known/oauth-authorization-server",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_from_store_prefers_advertised_metadata_over_a_parent_path_document() {
+        let mut responses = vec![
+            empty_response(404),
+            empty_response(404),
+            http_response(
+                200,
+                serde_json::json!({
+                    "resource": "https://mcp.example.com/",
+                    "authorization_servers": ["https://other-auth.example.com"]
+                }),
+            ),
+            challenge_response(r#"Bearer resource_metadata="https://mcp.example.com/prm""#),
+        ];
+        responses.extend(published_metadata_responses());
+        let client = RecordingOAuthHttpClient::with_responses(responses);
+        let recorder = client.clone();
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+        manager.set_credential_store(store_with_saved_token().await);
+
+        let initialized = manager.initialize_from_store().await.unwrap();
+
+        assert!(initialized);
+        assert_eq!(
+            requested_uris(&recorder),
+            [
+                "https://mcp.example.com/.well-known/oauth-protected-resource/mcp",
+                "https://mcp.example.com/mcp/.well-known/oauth-protected-resource",
+                "https://mcp.example.com/.well-known/oauth-protected-resource",
+                "https://mcp.example.com/mcp",
+                "https://mcp.example.com/prm",
+                "https://auth.example.com/.well-known/oauth-authorization-server",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_from_store_uses_a_parent_path_document_when_nothing_is_advertised() {
+        let authorization_server_metadata = published_metadata_responses().pop().unwrap();
+        let client = RecordingOAuthHttpClient::with_responses(vec![
+            empty_response(404),
+            empty_response(404),
+            http_response(
+                200,
+                serde_json::json!({
+                    "resource": "https://mcp.example.com/",
+                    "authorization_servers": ["https://auth.example.com"]
+                }),
+            ),
+            empty_response(406),
+            authorization_server_metadata,
+        ]);
+        let recorder = client.clone();
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+        manager.set_credential_store(store_with_saved_token().await);
+
+        let initialized = manager.initialize_from_store().await.unwrap();
+
+        assert!(initialized);
+        assert_eq!(
+            requested_uris(&recorder),
+            [
+                "https://mcp.example.com/.well-known/oauth-protected-resource/mcp",
+                "https://mcp.example.com/mcp/.well-known/oauth-protected-resource",
+                "https://mcp.example.com/.well-known/oauth-protected-resource",
+                "https://mcp.example.com/mcp",
                 "https://auth.example.com/.well-known/oauth-authorization-server",
             ]
         );
