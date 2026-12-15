@@ -241,15 +241,13 @@ pub trait ServiceRole: std::fmt::Debug + Send + Sync + 'static + Copy + Clone {
         Ok(())
     }
 
-    /// SEP-2260 says clients receiving a server-to-client request with no
-    /// associated outbound request should reject it with invalid params. An
-    /// error return is sent back to the peer instead of dispatching to the
-    /// handler.
+    /// Rejects inbound peer requests that the negotiated protocol does not
+    /// define. An error return is sent back to the peer instead of
+    /// dispatching to the handler.
     #[doc(hidden)]
-    fn enforce_peer_request_association(
+    fn enforce_peer_request(
         _peer_request: &Self::PeerReq,
         _peer_info: Option<&Self::PeerInfo>,
-        _association: PeerRequestAssociation,
     ) -> Result<(), McpError> {
         Ok(())
     }
@@ -270,6 +268,7 @@ pub trait ServiceRole: std::fmt::Debug + Send + Sync + 'static + Copy + Clone {
 /// [`Self::Unknown`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "intentionally exhaustive")]
+#[deprecated(note = "rmcp no longer uses this: 2026-07-28 has no server-to-client requests")]
 pub enum PeerRequestAssociation {
     /// Arrived on the response stream of an in-flight outbound request.
     Associated,
@@ -286,25 +285,6 @@ pub(crate) fn uses_legacy_lifecycle(
     uses_discover_lifecycle: bool,
 ) -> bool {
     !uses_discover_lifecycle && protocol_version.is_none_or(ProtocolVersion::has_initialize)
-}
-
-pub(crate) fn peer_request_association<Req: crate::model::GetExtensions, V>(
-    request: &Req,
-    local_responder_pool: &std::collections::HashMap<RequestId, V>,
-) -> PeerRequestAssociation {
-    match request.extensions().get::<InboundStreamOrigin>() {
-        None => PeerRequestAssociation::Unknown {
-            has_pending_outbound_request: !local_responder_pool.is_empty(),
-        },
-        Some(InboundStreamOrigin::Unassociated) => PeerRequestAssociation::Unassociated,
-        Some(InboundStreamOrigin::OutboundRequest(id)) => {
-            if local_responder_pool.contains_key(id) {
-                PeerRequestAssociation::Associated
-            } else {
-                PeerRequestAssociation::Unassociated
-            }
-        }
-    }
 }
 
 tokio::task_local! {
@@ -332,8 +312,6 @@ pub(crate) fn originating_protocol_version() -> Option<ProtocolVersion> {
 /// lose it and such requests fall back to the standalone stream with a warning.
 /// The association is task-local and does not cross `tokio::spawn`, so use the
 /// task manager for long-running work.
-///
-/// The client receive-side mirror is [`InboundStreamOrigin`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(clippy::exhaustive_structs, reason = "intentionally exhaustive")]
 pub struct OriginatingRequestId(pub RequestId);
@@ -341,9 +319,10 @@ pub struct OriginatingRequestId(pub RequestId);
 /// Marker in an inbound request's non-serialized [`Extensions`] recording
 /// which HTTP response stream it arrived on: the receive-side mirror of
 /// [`OriginatingRequestId`]. Never on the wire (SEP-2260 defines no wire
-/// field); when absent, the coarse in-flight check applies.
+/// field).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "intentionally exhaustive")]
+#[deprecated(note = "rmcp no longer uses this: 2026-07-28 has no server-to-client requests")]
 pub enum InboundStreamOrigin {
     /// The standalone GET stream, or a POST response stream not tied to an
     /// outbound request.
@@ -2128,13 +2107,9 @@ where
                 })) => {
                     tracing::debug!(%id, method = R::peer_request_method(&request), "received request");
                     tracing::trace!(%id, ?request, "received request payload");
-                    let association = peer_request_association(&request, &local_responder_pool.lock());
-                    if let Err(error) = R::enforce_peer_request_association(
-                        &request,
-                        peer.peer_info().as_deref(),
-                        association,
-                    )
-                    .and_then(|()| R::validate_peer_request(&request))
+                    if let Err(error) =
+                        R::enforce_peer_request(&request, peer.peer_info().as_deref())
+                            .and_then(|()| R::validate_peer_request(&request))
                     {
                         tracing::warn!(%id, message = %error.message, "rejected peer request");
                         // send directly: the sink proxy path would drop the
@@ -2519,75 +2494,6 @@ mod sep2260_marker_tests {
     async fn outbound_request_has_no_marker_outside_scope() {
         let request = send_and_capture(None).await;
         assert!(request.extensions().get::<OriginatingRequestId>().is_none());
-    }
-
-    #[test]
-    #[expect(
-        deprecated,
-        reason = "Sampling is deprecated by SEP-2577 but remains the canonical restricted request"
-    )]
-    fn peer_request_association_maps_stream_origin() {
-        use std::collections::HashMap;
-
-        use crate::model::{
-            CreateMessageRequest, CreateMessageRequestParams, SamplingMessage, ServerRequest,
-        };
-
-        fn sampling(origin: Option<InboundStreamOrigin>) -> ServerRequest {
-            let mut request = CreateMessageRequest::new(CreateMessageRequestParams::new(
-                vec![SamplingMessage::user_text("hi")],
-                16,
-            ));
-            if let Some(origin) = origin {
-                request.extensions.insert(origin);
-            }
-            ServerRequest::CreateMessageRequest(request)
-        }
-
-        let empty: HashMap<RequestId, ()> = HashMap::new();
-        let in_flight: HashMap<RequestId, ()> = HashMap::from([(RequestId::Number(7), ())]);
-
-        // No marker (stdio): coarse signal.
-        assert_eq!(
-            peer_request_association(&sampling(None), &in_flight),
-            PeerRequestAssociation::Unknown {
-                has_pending_outbound_request: true
-            }
-        );
-        assert_eq!(
-            peer_request_association(&sampling(None), &empty),
-            PeerRequestAssociation::Unknown {
-                has_pending_outbound_request: false
-            }
-        );
-        // Standalone GET stream: unassociated even with requests in flight.
-        assert_eq!(
-            peer_request_association(
-                &sampling(Some(InboundStreamOrigin::Unassociated)),
-                &in_flight
-            ),
-            PeerRequestAssociation::Unassociated
-        );
-        // Originating POST stream of an in-flight request: associated.
-        assert_eq!(
-            peer_request_association(
-                &sampling(Some(InboundStreamOrigin::OutboundRequest(
-                    RequestId::Number(7)
-                ))),
-                &in_flight
-            ),
-            PeerRequestAssociation::Associated
-        );
-        // Stream of a request that is no longer in flight: unassociated.
-        assert_eq!(
-            peer_request_association(
-                &sampling(Some(InboundStreamOrigin::OutboundRequest(
-                    RequestId::Number(8)
-                ))),
-                &in_flight
-            ),
-            PeerRequestAssociation::Unassociated
-        );
     }
 }
 

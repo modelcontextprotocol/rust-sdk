@@ -397,7 +397,7 @@ fn raw_sampling_request(id: u32) -> Value {
 }
 
 #[tokio::test]
-async fn unassociated_server_request_rejected_with_invalid_params() -> anyhow::Result<()> {
+async fn server_request_rejected_with_method_not_found_on_modern_protocol() -> anyhow::Result<()> {
     let (client_io, server_io) = tokio::io::duplex(4096);
     let raw = tokio::spawn(async move {
         let mut server = raw_initialize(server_io, "2026-07-28").await?;
@@ -406,17 +406,14 @@ async fn unassociated_server_request_rejected_with_invalid_params() -> anyhow::R
 
     let client = SamplingClient.serve(client_io).await?;
     let response = raw.await??;
-    assert_eq!(
-        response["error"]["code"], -32602,
-        "SEP-2260: unassociated server-to-client request must be rejected with invalid params, got {response}"
-    );
+    assert_eq!(response["error"]["code"], -32601, "got {response}");
 
     client.cancel().await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn unassociated_server_request_allowed_on_legacy_protocol() -> anyhow::Result<()> {
+async fn server_request_answered_on_legacy_protocol() -> anyhow::Result<()> {
     let (client_io, server_io) = tokio::io::duplex(4096);
     let raw = tokio::spawn(async move {
         let mut server = raw_initialize(server_io, "2025-11-25").await?;
@@ -435,7 +432,7 @@ async fn unassociated_server_request_allowed_on_legacy_protocol() -> anyhow::Res
 }
 
 #[tokio::test]
-async fn unassociated_ping_allowed() -> anyhow::Result<()> {
+async fn ping_rejected_with_method_not_found_on_modern_protocol() -> anyhow::Result<()> {
     let (client_io, server_io) = tokio::io::duplex(4096);
     let raw = tokio::spawn(async move {
         let mut server = raw_initialize(server_io, "2026-07-28").await?;
@@ -448,9 +445,51 @@ async fn unassociated_ping_allowed() -> anyhow::Result<()> {
 
     let client = SamplingClient.serve(client_io).await?;
     let response = raw.await??;
-    assert!(
-        response.get("error").is_none(),
-        "SEP-2260 excepts ping from request association, got {response}"
+    assert_eq!(response["error"]["code"], -32601, "got {response}");
+
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn server_requests_rejected_while_client_request_in_flight() -> anyhow::Result<()> {
+    let (client_io, server_io) = tokio::io::duplex(4096);
+    let raw = tokio::spawn(async move {
+        let (mut lines, mut write) = raw_initialize(server_io, "2026-07-28").await?;
+        let tools_list: Value =
+            serde_json::from_str(&lines.next_line().await?.expect("tools/list"))?;
+        assert_eq!(tools_list["method"], "tools/list");
+
+        for request in [
+            json!({ "jsonrpc": "2.0", "id": 900, "method": "ping" }),
+            json!({ "jsonrpc": "2.0", "id": 901, "method": "roots/list" }),
+            raw_sampling_request(902),
+        ] {
+            write.write_all(format!("{request}\n").as_bytes()).await?;
+        }
+        let mut codes = Vec::new();
+        for _ in 0..3 {
+            let response: Value =
+                serde_json::from_str(&lines.next_line().await?.expect("response"))?;
+            codes.push((response["id"].as_u64(), response["error"]["code"].as_i64()));
+        }
+        codes.sort_unstable();
+
+        let reply = json!({ "jsonrpc": "2.0", "id": tools_list["id"], "result": { "tools": [] } });
+        write.write_all(format!("{reply}\n").as_bytes()).await?;
+        anyhow::Ok(codes)
+    });
+
+    let client = SamplingClient.serve(client_io).await?;
+    client.peer().list_tools(None).await?;
+    let codes = raw.await??;
+    assert_eq!(
+        codes,
+        [
+            (Some(900), Some(-32601)),
+            (Some(901), Some(-32601)),
+            (Some(902), Some(-32601)),
+        ]
     );
 
     client.cancel().await?;
