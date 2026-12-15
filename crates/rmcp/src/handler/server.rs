@@ -92,11 +92,11 @@ pub(crate) fn shape_result_for_protocol_version(
                 None,
             ))
         } else {
-            // 2026-07-28 requires caching hints on cacheable results; older
-            // peers keep the legacy shape without them, without
-            // `resultType: "complete"` and without non-object tool output
-            // (SEP-2106).
+            // 2026-07-28 requires `resultType` on every result and caching
+            // hints on cacheable results; older peers keep the legacy shape
+            // without them and without non-object tool output (SEP-2106).
             if is_2026_07_28_or_later {
+                result.fill_missing_result_type();
                 result.fill_missing_cache_hints();
             } else {
                 result.strip_result_type_for_legacy_peer();
