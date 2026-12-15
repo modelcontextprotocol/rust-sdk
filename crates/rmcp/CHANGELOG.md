@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - *(auth)* read well-known metadata before probing the resource ([#1634](https://github.com/modelcontextprotocol/rust-sdk/pull/1634))
 - *(server)* add missing resultType on 2026-07-28 ([#1658](https://github.com/modelcontextprotocol/rust-sdk/pull/1658))
+- *(deps)* pin rmcp-macros to exact workspace version ([#1660](https://github.com/modelcontextprotocol/rust-sdk/pull/1660))
 - *(transport)* release stdio buffers after large messages ([#1657](https://github.com/modelcontextprotocol/rust-sdk/pull/1657))
 - *(auth)* check the issuer of every authorization metadata URL ([#1645](https://github.com/modelcontextprotocol/rust-sdk/pull/1645))
 
