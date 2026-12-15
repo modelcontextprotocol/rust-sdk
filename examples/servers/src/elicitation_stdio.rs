@@ -158,20 +158,23 @@ impl ServerHandler for ElicitationServer {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Write logs and the banner to stderr; stdout carries MCP protocol messages.
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
         .init();
 
-    println!("Simple MCP Elicitation Demo");
+    eprintln!("Simple MCP Elicitation Demo");
 
     // Get current executable path for Inspector
     let current_exe = std::env::current_exe()
         .map(|path| path.display().to_string())
         .unwrap();
 
-    println!("To test with MCP Inspector:");
-    println!("1. Run: npx @modelcontextprotocol/inspector");
-    println!("2. Enter server command: {}", current_exe);
+    eprintln!("To test with MCP Inspector:");
+    eprintln!("1. Run: npx @modelcontextprotocol/inspector");
+    eprintln!("2. Enter server command: {}", current_exe);
 
     let service = ElicitationServer::new()
         .serve(stdio())
