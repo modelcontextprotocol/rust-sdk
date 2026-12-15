@@ -21,20 +21,21 @@ use crate::{
         CallToolResult, CancelTaskParams, CancelTaskRequest, CancelledNotification,
         CancelledNotificationParam, ClientConfig, ClientJsonRpcMessage, ClientNotification,
         ClientRequest, ClientResult, CompleteRequest, CompleteRequestParams, CompleteResult,
-        CompletionContext, CompletionInfo, ConstString, DEFAULT_LIST_ALL_MAX_PAGES,
-        DEFAULT_MRTR_MAX_ROUNDS, DiscoverRequest, DiscoverRequestMethod, DiscoverRequestParams,
-        DiscoverResult, ErrorCode, ErrorData, GetExtensions, GetMeta, GetPromptRequest,
-        GetPromptRequestParams, GetPromptResponse, GetPromptResult, GetSkillRequest,
-        GetSkillRequestMethod, GetSkillRequestParams, GetSkillResult, GetTaskParams,
-        GetTaskRequest, GetTaskResult, InitializeRequest, InitializeRequestParams,
+        CompletionContext, CompletionInfo, ConstString, CreateMessageRequestMethod,
+        DEFAULT_LIST_ALL_MAX_PAGES, DEFAULT_MRTR_MAX_ROUNDS, DiscoverRequest,
+        DiscoverRequestMethod, DiscoverRequestParams, DiscoverResult,
+        ElicitationCreateRequestMethod, ErrorCode, ErrorData, GetExtensions, GetMeta,
+        GetPromptRequest, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
+        GetSkillRequest, GetSkillRequestMethod, GetSkillRequestParams, GetSkillResult,
+        GetTaskParams, GetTaskRequest, GetTaskResult, InitializeRequest, InitializeRequestParams,
         InitializeResult, InitializeResultMethod, InitializedNotification, InputRequest,
         InputRequiredResult, InputResponses, JsonRpcResponse, ListPromptsRequest,
         ListPromptsRequestMethod, ListPromptsResult, ListResourceTemplatesRequest,
         ListResourceTemplatesRequestMethod, ListResourceTemplatesResult, ListResourcesRequest,
-        ListResourcesRequestMethod, ListResourcesResult, ListSkillsRequest,
+        ListResourcesRequestMethod, ListResourcesResult, ListRootsRequestMethod, ListSkillsRequest,
         ListSkillsRequestMethod, ListSkillsResult, ListToolsRequest, ListToolsRequestMethod,
         ListToolsResult, MetaObject, NumberOrString, PaginatedRequestParams, PaginatedResult,
-        ProgressNotification, ProgressNotificationParam, ProtocolVersion,
+        PingRequestMethod, ProgressNotification, ProgressNotificationParam, ProtocolVersion,
         ReadResourceDirectoryRequest, ReadResourceDirectoryRequestMethod,
         ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult, ReadResourceRequest,
         ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Reference, RequestId,
@@ -483,18 +484,26 @@ impl ServiceRole for RoleClient {
     }
 
     // 2026-07-28 removed every server-to-client request (SEP-2575, SEP-2322).
+    // Match by name: a malformed built-in request deserializes as `CustomRequest`.
     fn enforce_peer_request(
         peer_request: &Self::PeerReq,
         peer_info: Option<&Self::PeerInfo>,
     ) -> Result<(), ErrorData> {
-        if matches!(peer_request, ServerRequest::CustomRequest(_))
+        const REMOVED: [&str; 4] = [
+            PingRequestMethod::VALUE,
+            ListRootsRequestMethod::VALUE,
+            CreateMessageRequestMethod::VALUE,
+            ElicitationCreateRequestMethod::VALUE,
+        ];
+        let method = peer_request.method();
+        if !REMOVED.contains(&method)
             || peer_info.is_none_or(|info| info.protocol_version < ProtocolVersion::V_2026_07_28)
         {
             return Ok(());
         }
         Err(ErrorData::new(
             ErrorCode::METHOD_NOT_FOUND,
-            peer_request.method().to_owned(),
+            method.to_owned(),
             None,
         ))
     }
@@ -3566,6 +3575,19 @@ mod enforce_peer_request_tests {
     fn accepts_custom_request_on_2026_07_28() {
         let request = ServerRequest::CustomRequest(CustomRequest::new("x/custom", None));
         assert_eq!(enforce_on(ProtocolVersion::V_2026_07_28, &request), Ok(()));
+    }
+
+    #[test]
+    fn rejects_malformed_sampling_on_2026_07_28_with_method_not_found() {
+        let request: ServerRequest =
+            serde_json::from_value(serde_json::json!({ "method": "sampling/createMessage" }))
+                .unwrap();
+        assert!(matches!(request, ServerRequest::CustomRequest(_)));
+        let error = enforce_on(ProtocolVersion::V_2026_07_28, &request).unwrap_err();
+        assert_eq!(
+            error,
+            ErrorData::new(ErrorCode::METHOD_NOT_FOUND, "sampling/createMessage", None)
+        );
     }
 
     #[test]
