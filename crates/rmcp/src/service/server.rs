@@ -719,6 +719,7 @@ where
                     peer,
                     peer_rx,
                     VecDeque::from([ClientJsonRpcMessage::request(request, id)]),
+                    false,
                     ct,
                 ));
             }
@@ -838,48 +839,13 @@ where
     // before initialized is processed normally.
     Ok(serve_inner(
         service,
-        FusedInput {
-            transport,
-            ended: !inbound_open,
-        },
+        transport,
         peer,
         peer_rx,
         received_during_replay,
+        !inbound_open,
         ct,
     ))
-}
-
-struct FusedInput<T> {
-    transport: T,
-    ended: bool,
-}
-
-impl<T: Transport<RoleServer>> Transport<RoleServer> for FusedInput<T> {
-    type Error = T::Error;
-
-    fn name() -> Cow<'static, str> {
-        T::name()
-    }
-
-    fn send(
-        &mut self,
-        item: ServerJsonRpcMessage,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        self.transport.send(item)
-    }
-
-    async fn receive(&mut self) -> Option<ClientJsonRpcMessage> {
-        if self.ended {
-            return None;
-        }
-        let message = self.transport.receive().await;
-        self.ended = message.is_none();
-        message
-    }
-
-    fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        self.transport.close()
-    }
 }
 
 macro_rules! method {
