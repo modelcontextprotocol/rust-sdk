@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.15.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-macros-v3.14.0...rmcp-macros-v3.15.0) - 2026-12-15
+
+### Other
+
+- *(service)* explain how to bound server startup ([#1635](https://github.com/modelcontextprotocol/rust-sdk/pull/1635))
+
 ## [3.14.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-macros-v3.13.0...rmcp-macros-v3.14.0) - 2026-12-14
 
 ### Fixed
