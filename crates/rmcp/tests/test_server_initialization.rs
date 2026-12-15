@@ -896,6 +896,52 @@ async fn queued_notifications_do_not_block_a_client_that_writes_before_reading()
     server.await.unwrap().unwrap().cancel().await.unwrap();
 }
 
+#[tokio::test]
+async fn input_ending_while_queued_notifications_are_written_closes_the_session() {
+    use futures::StreamExt;
+
+    let (output_tx, mut output_rx) = futures::channel::mpsc::channel::<ServerJsonRpcMessage>(1);
+    let (input_ended_tx, input_ended_rx) = tokio::sync::oneshot::channel();
+    let input = futures::stream::unfold(
+        (Some(init_request()), Some(input_ended_tx)),
+        |(request, input_ended)| async move {
+            match request {
+                Some(request) => Some((request, (None, input_ended))),
+                None => {
+                    if let Some(input_ended) = input_ended {
+                        let _ = input_ended.send(());
+                    }
+                    None
+                }
+            }
+        },
+    );
+    let notifications = 3;
+    let server = tokio::spawn(async move {
+        PeerUsingInitializeServer { notifications }
+            .serve((output_tx, Box::pin(input)))
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), input_ended_rx)
+        .await
+        .expect("server did not read its input while writing queued notifications")
+        .unwrap();
+    for _ in 0..=notifications {
+        assert!(output_rx.next().await.is_some());
+    }
+    let quit_reason = tokio::time::timeout(
+        Duration::from_secs(10),
+        server.await.unwrap().unwrap().waiting(),
+    )
+    .await
+    .expect("session did not end after its input ended");
+    assert!(
+        matches!(quit_reason, Ok(rmcp::service::QuitReason::Closed)),
+        "{quit_reason:?}"
+    );
+}
+
 const SEQUENCE_METHOD: &str = "notifications/test/sequence";
 const SEQUENCE_LENGTH: u64 = 40;
 
