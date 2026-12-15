@@ -3259,19 +3259,21 @@ impl AuthorizationManager {
                 self.well_known_resource_metadata(&mut requested).await
             }
             ResourceProbe::LastResort => {
-                let well_known = self.well_known_resource_metadata(&mut requested).await?;
-                if let Some(found) = well_known
-                    .as_ref()
-                    .filter(|(_, metadata)| self.names_base_url(metadata))
+                let well_known = self.well_known_resource_metadata(&mut requested).await;
+                if let Ok(Some((_, metadata))) = &well_known
+                    && self.names_base_url(metadata)
                 {
-                    return Ok(Some(found.clone()));
+                    return well_known;
                 }
                 // A document for a parent path may be meant for another resource on the
-                // same host, so the one the resource advertises takes precedence.
-                if let Some(found) = self.advertised_resource_metadata(&mut requested).await? {
-                    return Ok(Some(found));
+                // same host, and a failed guess says nothing about the url the resource
+                // advertises, so the resource is asked before either is settled on.
+                match self.advertised_resource_metadata(&mut requested).await {
+                    Ok(Some(found)) => Ok(Some(found)),
+                    Ok(None) => well_known,
+                    // A well-known failure came first, so it is the one reported.
+                    Err(error) => well_known.and(Err(error)),
                 }
-                Ok(well_known)
             }
         }
     }
@@ -8765,6 +8767,60 @@ mod tests {
                 "https://auth.example.com/.well-known/oauth-authorization-server",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn initialize_from_store_probes_the_resource_when_a_well_known_request_fails() {
+        let mut responses = vec![
+            empty_response(500),
+            challenge_response(r#"Bearer resource_metadata="https://mcp.example.com/prm""#),
+        ];
+        responses.extend(published_metadata_responses());
+        let client = RecordingOAuthHttpClient::with_responses(responses);
+        let recorder = client.clone();
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+        manager.set_credential_store(store_with_saved_token().await);
+
+        let initialized = manager.initialize_from_store().await.unwrap();
+
+        assert!(initialized);
+        assert_eq!(
+            requested_uris(&recorder),
+            [
+                "https://mcp.example.com/.well-known/oauth-protected-resource/mcp",
+                "https://mcp.example.com/mcp",
+                "https://mcp.example.com/prm",
+                "https://auth.example.com/.well-known/oauth-authorization-server",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_from_store_reports_the_well_known_failure_when_nothing_is_advertised() {
+        let client = RecordingOAuthHttpClient::with_responses(vec![
+            empty_response(500),
+            empty_response(406),
+        ]);
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+        manager.set_credential_store(store_with_saved_token().await);
+
+        let error = manager.initialize_from_store().await.unwrap_err();
+
+        assert!(matches!(
+            error,
+            AuthError::DiscoveryRequestFailed { url, .. }
+                if url.as_str() == "https://mcp.example.com/.well-known/oauth-protected-resource/mcp"
+        ));
     }
 
     #[tokio::test]
