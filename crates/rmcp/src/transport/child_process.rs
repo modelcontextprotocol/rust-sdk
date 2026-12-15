@@ -64,14 +64,21 @@ pub struct ChildWithCleanup {
 
 impl Drop for ChildWithCleanup {
     fn drop(&mut self) {
-        // We should not use start_kill(), instead we should use kill() to avoid zombies
         if let Some(mut inner) = self.inner.take() {
-            // We don't care about the result, just try to kill it
-            tokio::spawn(async move {
-                if let Err(e) = Box::into_pin(inner.kill()).await {
-                    tracing::warn!("Error killing child process: {}", e);
-                }
-            });
+            // Start the kill here, not in the task below: a task spawned while the runtime shuts
+            // down never runs, and outside a runtime there is nothing to spawn it on.
+            if let Err(e) = inner.start_kill() {
+                tracing::warn!("Error killing child process: {e}");
+            }
+            // With a running runtime, reap the child in the background so no zombie is left.
+            // During shutdown or outside a runtime, tokio reaps it on a best-effort basis.
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    if let Err(e) = inner.wait().await {
+                        tracing::warn!("Error waiting for child process: {e}");
+                    }
+                });
+            }
         }
     }
 }
@@ -303,6 +310,100 @@ mod tests_which {
         let result = super::which_command("this_binary_definitely_does_not_exist_12345");
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+}
+
+#[cfg(test)]
+mod tests_drop {
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    use tokio::process::Command;
+
+    use super::*;
+
+    /// A server that does not exit when its stdin closes, and writes nothing.
+    fn unresponsive_server() -> Command {
+        #[cfg(windows)]
+        let command = Command::new("powershell").configure(|cmd| {
+            cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 30",
+            ]);
+        });
+        #[cfg(not(windows))]
+        let command = Command::new("sleep").configure(|cmd| {
+            cmd.arg("30");
+        });
+        command
+    }
+
+    /// Spawn [`unresponsive_server`] with its stderr on a pipe, which closes when the server
+    /// exits. The receiver gets the time at which that happened.
+    fn spawn_unresponsive_server() -> (TokioChildProcess, mpsc::Receiver<Instant>) {
+        let (mut stderr, stderr_writer) = std::io::pipe().unwrap();
+        let (child_process, _) = TokioChildProcess::builder(unresponsive_server())
+            .stderr(stderr_writer)
+            .spawn()
+            .unwrap();
+        let (exited_tx, exited_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+            let _ = exited_tx.send(Instant::now());
+        });
+        (child_process, exited_rx)
+    }
+
+    fn current_thread_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// A runtime that shuts down drops its tasks, so a transport owned by one, as a client
+    /// service's is, must still kill the child. On Windows the shutdown also waits for the
+    /// pending read of the child's stdout, so it lasts until the child exits.
+    #[test]
+    fn test_tokio_child_process_dropped_by_runtime_shutdown_kills_the_child() {
+        let runtime = current_thread_runtime();
+        let exited = runtime.block_on(async {
+            let (mut child_process, exited) = spawn_unresponsive_server();
+            tokio::spawn(async move {
+                let _ = child_process.receive().await;
+                std::future::pending::<()>().await
+            });
+            // Let the task start reading.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            exited
+        });
+
+        let dropped_at = Instant::now();
+        drop(runtime);
+        let exited_at = exited
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the child kept running after its runtime shut down");
+        let exited_after = exited_at.duration_since(dropped_at);
+        assert!(
+            exited_after < Duration::from_secs(10),
+            "the child was not killed when its runtime shut down, it exited {exited_after:?} later"
+        );
+    }
+
+    #[test]
+    fn test_tokio_child_process_dropped_outside_a_runtime_kills_the_child() {
+        let runtime = current_thread_runtime();
+        let (child_process, exited) = runtime.block_on(async { spawn_unresponsive_server() });
+        drop(runtime);
+
+        drop(child_process);
+        exited
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the child kept running after the transport was dropped outside a runtime");
     }
 }
 
