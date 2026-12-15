@@ -1357,6 +1357,25 @@ fn validate_dns_rebinding_headers(
     Ok(())
 }
 
+/// Rejects a request that carries `Mcp-Session-Id` or `MCP-Protocol-Version`
+/// more than once.
+///
+/// Each carries a single value, and the handlers read the first field line. An
+/// intermediary that resolves duplicates differently (last line, joined
+/// values) would route on a session or version this server never uses, so the
+/// ambiguity is rejected, as `header_str` does for the SEP-2243 headers.
+fn reject_duplicate_singleton_headers(headers: &HeaderMap) -> HttpResult<()> {
+    for name in [HEADER_SESSION_ID, HEADER_MCP_PROTOCOL_VERSION] {
+        if headers.get_all(name).iter().nth(1).is_some() {
+            tracing::warn!(header = name, "rejected request with duplicate header");
+            return Err(
+                bad_request_response(&format!("Bad Request: duplicate {name} header")).into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn validate_origin_header(
     headers: &HeaderMap,
     config: &StreamableHttpServerConfig,
@@ -2027,6 +2046,7 @@ where
     {
         if let Err(response) =
             validate_dns_rebinding_headers(request.uri(), request.headers(), &self.config)
+                .and_then(|()| reject_duplicate_singleton_headers(request.headers()))
         {
             return response.into_response();
         }
