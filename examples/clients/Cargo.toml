@@ -10,6 +10,7 @@ publish = false
 rmcp = { workspace = true, features = [
     "client",
     "reqwest",
+    "skill-digest",
     "transport-streamable-http-client-reqwest",
     "transport-child-process",
     "tower",
