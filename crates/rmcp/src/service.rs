@@ -634,21 +634,60 @@ struct PendingResponse<T> {
     responder: Responder<T>,
     is_subscription: bool,
 }
-/// Shared with response waiters so timeout cleanup does not depend on a write.
+/// The requests of this side in flight. The three parts change together, so
+/// they are kept behind one lock.
 #[derive(Debug)]
-struct PeerState<T, N> {
-    responses: std::sync::Mutex<HashMap<RequestId, PendingResponse<T>>>,
+struct Responses<T> {
+    /// The waiters of the requests that are still pending.
+    pending: HashMap<RequestId, PendingResponse<T>>,
     /// Requests of this side that lost their response waiter while still
     /// pending: the waiter timed out or the subscription lagged, and a
     /// cancellation was queued; or the service loop stopped reading. That
     /// cancellation is still due. The service loop forgets a request when it
     /// hands the cancellation to the transport, reads a response, or fails to
-    /// send the request. Locked only while `responses` is held, so the two
-    /// change together.
-    unanswered: std::sync::Mutex<HashSet<RequestId>>,
-    /// Set when the service loop ends, while `responses` is held. No request
-    /// is marked unanswered afterwards: nothing would forget it.
-    ended: AtomicBool,
+    /// send the request.
+    unanswered: HashSet<RequestId>,
+    /// Set when the service loop ends. No request is marked unanswered
+    /// afterwards: nothing would forget it.
+    ended: bool,
+}
+
+impl<T> Default for Responses<T> {
+    fn default() -> Self {
+        Self {
+            pending: HashMap::new(),
+            unanswered: HashSet::new(),
+            ended: false,
+        }
+    }
+}
+
+impl<T> Responses<T> {
+    /// See [`PeerState::settle`].
+    fn settle(&mut self, response_id: &RequestId) -> Option<PendingResponse<T>> {
+        remove_unanswered_request(&mut self.unanswered, response_id);
+        remove_pending_request(&mut self.pending, response_id)
+    }
+
+    /// See [`PeerState::cancellation_due`].
+    fn cancellation_due(&mut self, id: &RequestId) -> bool {
+        let unanswered = self.unanswered.remove(id);
+        unanswered || self.pending.contains_key(id)
+    }
+
+    /// Marks a request that lost its waiter while still pending, for a caller
+    /// that has queued the cancellation.
+    fn mark_unanswered(&mut self, id: RequestId) {
+        if !self.ended {
+            self.unanswered.insert(id);
+        }
+    }
+}
+
+/// Shared with response waiters so timeout cleanup does not depend on a write.
+#[derive(Debug)]
+struct PeerState<T, N> {
+    responses: std::sync::Mutex<Responses<T>>,
     subscription_channels: std::sync::RwLock<SubscriptionChannelMap<N>>,
     timeout_cancellation_semaphore: OnceLock<Arc<Semaphore>>,
 }
@@ -657,14 +696,12 @@ impl<T, N> PeerState<T, N> {
     fn new() -> Self {
         Self {
             responses: Default::default(),
-            unanswered: Default::default(),
-            ended: AtomicBool::new(false),
             subscription_channels: Default::default(),
             timeout_cancellation_semaphore: OnceLock::new(),
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<RequestId, PendingResponse<T>>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Responses<T>> {
         match self.responses.lock() {
             Ok(responses) => responses,
             Err(poisoned) => poisoned.into_inner(),
@@ -674,9 +711,7 @@ impl<T, N> PeerState<T, N> {
     /// Takes the waiter of the request that a response with this id answers.
     /// A cancellation of that request is no longer due.
     fn settle(&self, response_id: &RequestId) -> Option<PendingResponse<T>> {
-        let mut responses = self.lock();
-        remove_unanswered_request(&mut self.unanswered(&responses), response_id);
-        remove_pending_request(&mut responses, response_id)
+        self.lock().settle(response_id)
     }
 
     /// Whether a cancellation that this side created for its own request is
@@ -687,32 +722,7 @@ impl<T, N> PeerState<T, N> {
     /// sending an earlier cancellation; or the request lost its waiter and no
     /// cancellation could be queued for it.
     fn cancellation_due(&self, id: &RequestId) -> bool {
-        let responses = self.lock();
-        let unanswered = self.unanswered(&responses).remove(id);
-        unanswered || responses.contains_key(id)
-    }
-
-    /// Marks a request that lost its waiter while still pending, for a caller
-    /// that holds the lock on `responses` and has queued the cancellation.
-    fn mark_unanswered(
-        &self,
-        responses: &std::sync::MutexGuard<'_, HashMap<RequestId, PendingResponse<T>>>,
-        id: RequestId,
-    ) {
-        if !self.ended.load(Ordering::Acquire) {
-            self.unanswered(responses).insert(id);
-        }
-    }
-
-    /// The `unanswered` set, for a caller that holds the lock on `responses`.
-    fn unanswered(
-        &self,
-        _responses: &std::sync::MutexGuard<'_, HashMap<RequestId, PendingResponse<T>>>,
-    ) -> std::sync::MutexGuard<'_, HashSet<RequestId>> {
-        match self.unanswered.lock() {
-            Ok(unanswered) => unanswered,
-            Err(poisoned) => poisoned.into_inner(),
-        }
+        self.lock().cancellation_due(id)
     }
 }
 
@@ -722,13 +732,15 @@ struct PendingResponsesGuard<T, N>(Arc<PeerState<T, N>>);
 
 impl<T, N> Drop for PendingResponsesGuard<T, N> {
     fn drop(&mut self) {
-        let (responses, unanswered) = {
+        let (pending, unanswered) = {
             let mut responses = self.0.lock();
-            self.0.ended.store(true, Ordering::Release);
-            let unanswered = std::mem::take(&mut *self.0.unanswered(&responses));
-            (std::mem::take(&mut *responses), unanswered)
+            responses.ended = true;
+            (
+                std::mem::take(&mut responses.pending),
+                std::mem::take(&mut responses.unanswered),
+            )
         };
-        drop((responses, unanswered));
+        drop((pending, unanswered));
     }
 }
 
@@ -1051,10 +1063,11 @@ impl<R: ServiceRole> RequestHandle<R> {
         registration.timed_out.store(true, Ordering::Release);
         // The public receiver may have been moved to another waiter.
         let unanswered = if responses
+            .pending
             .get(&registration.id)
             .is_some_and(|response| response.responder.is_closed())
         {
-            responses.remove(&registration.id);
+            responses.pending.remove(&registration.id);
             true
         } else {
             // A request the loop has not taken yet is sent without its
@@ -1066,7 +1079,7 @@ impl<R: ServiceRole> RequestHandle<R> {
         // that the loop sends the queued cancellation unless it reads a
         // response first.
         if queued && unanswered && original {
-            state.mark_unanswered(&responses, id);
+            responses.mark_unanswered(id);
         }
     }
 
@@ -2082,8 +2095,8 @@ where
                     // The requests of this side stay unanswered, so a
                     // cancellation of one of them is still sent.
                     let mut responses = local_responder_pool.lock();
-                    let ended = responses.drain().map(|(id, _)| id).collect::<Vec<_>>();
-                    local_responder_pool.unanswered(&responses).extend(ended);
+                    let ended = responses.pending.drain().map(|(id, _)| id).collect::<Vec<_>>();
+                    responses.unanswered.extend(ended);
                 }
                 Event::SendTaskResult(SendTaskResult::Request { id, result }) => {
                     if let Err(e) = result {
@@ -2091,8 +2104,8 @@ where
                             let mut responses = local_responder_pool.lock();
                             // The request failed to send and its caller is told
                             // so: it is no longer pending.
-                            local_responder_pool.unanswered(&responses).remove(&id);
-                            responses.remove(&id)
+                            responses.unanswered.remove(&id);
+                            responses.pending.remove(&id)
                         };
                         if let Some(responder) = responder {
                             let _ = responder.responder.send(Err(ServiceError::TransportSend(e)));
@@ -2113,7 +2126,7 @@ where
                     let _ = responder.send(response);
                     if let Some(param) = cancellation_param
                         && let Some(request_id) = &param.request_id
-                            && let Some(responder) = local_responder_pool.lock().remove(request_id) {
+                            && let Some(responder) = local_responder_pool.lock().pending.remove(request_id) {
                                 tracing::info!(id = %request_id, reason = param.reason, "cancelled");
                                 let _response_result = responder.responder.send(Err(ServiceError::Cancelled {
                                     reason: param.reason.clone(),
@@ -2160,9 +2173,9 @@ where
                     if draining.is_some() {
                         {
                             // The request ends here, unsent: no cancellation is due.
-                            let responses = local_responder_pool.lock();
+                            let mut responses = local_responder_pool.lock();
                             registration.taken.store(true, Ordering::Release);
-                            local_responder_pool.unanswered(&responses).remove(&id);
+                            responses.unanswered.remove(&id);
                         }
                         let _ = responder.send(Err(ServiceError::TransportClosed));
                         continue;
@@ -2175,7 +2188,7 @@ where
                         // queued request must not resurrect a timed-out responder,
                         // unless its public receiver was transferred to a live waiter.
                         if !registration.timed_out.load(Ordering::Acquire) || !responder.is_closed() {
-                            responses.insert(id.clone(), PendingResponse {
+                            responses.pending.insert(id.clone(), PendingResponse {
                                 responder,
                                 is_subscription,
                             });
@@ -2279,7 +2292,7 @@ where
                 })) => {
                     tracing::debug!(%id, method = R::peer_request_method(&request), "received request");
                     tracing::trace!(%id, ?request, "received request payload");
-                    let association = peer_request_association(&request, &local_responder_pool.lock());
+                    let association = peer_request_association(&request, &local_responder_pool.lock().pending);
                     if let Err(error) = R::enforce_peer_request_association(
                         &request,
                         peer.peer_info().as_deref(),
@@ -2365,9 +2378,9 @@ where
                             if R::peer_cancels_subscriptions(&peer) {
                                 if let Some(request_id) = request_id.as_ref() {
                                     let mut responses = local_responder_pool.lock();
-                                    if responses.get(request_id)
+                                    if responses.pending.get(request_id)
                                         .is_some_and(|pending| pending.is_subscription)
-                                        && let Some(pending) = responses.remove(request_id)
+                                        && let Some(pending) = responses.pending.remove(request_id)
                                     {
                                         let _ = pending.responder.send(Err(ServiceError::Cancelled {
                                             reason: cancelled.reason.clone(),
@@ -2407,7 +2420,7 @@ where
                                 let reason = Some("subscription notification buffer full".to_owned());
                                 let mut responses = local_responder_pool.lock();
                                 let lagged = if R::IS_CLIENT {
-                                    responses.remove(&subscription_id)
+                                    responses.pending.remove(&subscription_id)
                                 } else {
                                     None
                                 };
@@ -2418,8 +2431,7 @@ where
                                     // The request has lost its waiter while still
                                     // pending: the queued cancellation stays due.
                                     if queued {
-                                        local_responder_pool
-                                            .mark_unanswered(&responses, subscription_id);
+                                        responses.mark_unanswered(subscription_id);
                                     }
                                 }
                             }
@@ -2760,8 +2772,7 @@ mod cancellation_due_tests {
     }
 
     fn lose_waiter_while_pending(state: &State, id: &RequestId) {
-        let responses = state.lock();
-        state.mark_unanswered(&responses, id.clone());
+        state.lock().mark_unanswered(id.clone());
     }
 
     #[test]
@@ -2769,7 +2780,7 @@ mod cancellation_due_tests {
         let state = State::new();
         let id = RequestId::Number(1);
         assert!(!state.cancellation_due(&id));
-        state.lock().insert(id.clone(), waiter());
+        state.lock().pending.insert(id.clone(), waiter());
         assert!(state.cancellation_due(&id));
     }
 
@@ -2803,7 +2814,7 @@ mod cancellation_due_tests {
             assert!(state.settle(&response_id).is_none());
             assert!(!state.cancellation_due(&id));
 
-            state.lock().insert(id.clone(), waiter());
+            state.lock().pending.insert(id.clone(), waiter());
             assert!(state.settle(&response_id).is_some());
             assert!(!state.cancellation_due(&id));
         }
@@ -2940,13 +2951,13 @@ mod request_timeout_tests {
             id
         });
         // The timeout queued its cancellation and marked the request.
-        assert!(peer.state.unanswered(&peer.state.lock()).contains(&id));
+        assert!(peer.state.lock().unanswered.contains(&id));
 
         drop(service_tasks);
         drop(service_runtime);
-        assert!(peer.state.ended.load(Ordering::Acquire));
-        assert!(peer.state.lock().is_empty());
-        assert!(peer.state.unanswered(&peer.state.lock()).is_empty());
+        assert!(peer.state.lock().ended);
+        assert!(peer.state.lock().pending.is_empty());
+        assert!(peer.state.lock().unanswered.is_empty());
         drop(running);
     }
 
@@ -3207,7 +3218,7 @@ mod request_timeout_tests {
                                 ));
                                 let mut line = String::new();
                                 remote.read_line(&mut line).await.unwrap();
-                                assert!(peer.state.lock().contains_key(&id));
+                                assert!(peer.state.lock().pending.contains_key(&id));
                             }
                             let _limit = if blocked == "limit" {
                                 Some(
@@ -3240,7 +3251,7 @@ mod request_timeout_tests {
                                 Err(ServiceError::Timeout { .. })
                             ));
                             assert!(
-                                peer.state.lock().is_empty(),
+                                peer.state.lock().pending.is_empty(),
                                 "timeout retained its responder"
                             );
                             assert!(
@@ -3263,7 +3274,7 @@ mod request_timeout_tests {
                                 let mut line = String::new();
                                 remote.read_line(&mut line).await.unwrap();
                                 assert!(
-                                    peer.state.lock().is_empty(),
+                                    peer.state.lock().pending.is_empty(),
                                     "queued request resurrected its responder"
                                 );
                             }
@@ -3293,15 +3304,15 @@ mod request_timeout_tests {
                     .unwrap();
                 let mut remote = BufReader::new(remote);
                 remote.read_line(&mut String::new()).await.unwrap();
-                assert_eq!(peer.state.lock().len(), 1);
+                assert_eq!(peer.state.lock().pending.len(), 1);
                 running.cancel().await.unwrap();
                 assert!(matches!(
                     handle.await_response().await,
                     Err(ServiceError::TransportClosed)
                 ));
                 let responses = peer.state.lock();
-                assert!(responses.is_empty());
-                assert_eq!(responses.capacity(), 0);
+                assert!(responses.pending.is_empty());
+                assert_eq!(responses.pending.capacity(), 0);
             })
             .await;
     }
