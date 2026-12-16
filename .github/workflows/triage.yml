@@ -11,7 +11,8 @@ name: Triage
 # is an accelerator for triage, never the thing that decides it.
 #
 # The rotation roster is every member with the `rust-sdk` role in
-# modelcontextprotocol/access (src/config/users.ts), sorted for a stable order,
+# modelcontextprotocol/access (config/roles/rust-sdk/members.toml, with GitHub
+# logins from config/users/<id>.toml), sorted for a stable order,
 # with the ISO week number selecting whose turn it is. Reading it from that
 # public repo instead of the org teams API means no `read:org` token is needed.
 # Adding or removing a member there re-partitions future weeks. See docs/CONTRIBUTING.md ("Triage")
@@ -454,15 +455,22 @@ jobs:
           path: access
           persist-credentials: false
 
+      # Read the TOML data directly instead of importing the repo's TypeScript,
+      # which needs that repo's npm dependencies installed.
       - id: members
         run: |
           set -euo pipefail
-          cat > members.mts <<'EOF'
-          import { MEMBERS } from './access/src/config/users.ts';
-          const role = process.env.ROTATION_ROLE!;
-          console.log(MEMBERS.filter(m => m.memberOf.includes(role)).map(m => m.github).join(','));
+          cat > members.py <<'EOF'
+          import os, pathlib, tomllib
+          root = pathlib.Path("access/config")
+          role = os.environ["ROTATION_ROLE"]
+          ids = tomllib.loads((root / "roles" / role / "members.toml").read_text())["members"]
+          users = (tomllib.loads((root / "users" / f"{i}.toml").read_text()) for i in ids)
+          print(",".join(u["github"] for u in users))
           EOF
-          echo "list=$(npx -y tsx members.mts)" >> "$GITHUB_OUTPUT"
+          # An assignment, not `echo "list=$(...)"`, so a failure stops the step.
+          list="$(python3 -I members.py)"
+          echo "list=$list" >> "$GITHUB_OUTPUT"
 
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
