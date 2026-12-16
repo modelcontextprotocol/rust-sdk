@@ -114,8 +114,9 @@ fn read_optional_timestamp<'de, D: Deserializer<'de>>(
 ) -> Result<Option<String>, D::Error> {
     let timestamp = Option::<String>::deserialize(deserializer)?;
     if let Some(value) = &timestamp {
-        // These fields are passed through, not compared or normalized.
-        crate::events::wire::timestamp_offset(value).map_err(serde::de::Error::custom)?;
+        // These fields are passed through, not compared or normalized, but
+        // must still name a real date and time.
+        crate::events::wire::validate_timestamp(value).map_err(serde::de::Error::custom)?;
     }
     Ok(timestamp)
 }
@@ -231,5 +232,57 @@ mod tests {
         );
         wire.as_object_mut().unwrap().remove("refreshBefore");
         assert!(serde_json::from_value::<WebhookSubscription>(wire).is_err());
+    }
+
+    #[test]
+    fn status_timestamps_must_be_real_dates_and_round_trip_verbatim() {
+        let decode = |refresh_before: &str, last_delivery_at: &str| {
+            serde_json::from_value::<WebhookSubscription>(json!({
+                "id": "sub_fixture", "refreshBefore": refresh_before,
+                "deliveryStatus": {"active": true, "lastDeliveryAt": last_delivery_at}
+            }))
+        };
+        let valid = "2026-11-24T12:00:00Z";
+        for invalid in [
+            "2026-99-99T99:99:99Z",
+            "2026-13-01T00:00:00Z",
+            "2026-00-10T00:00:00Z",
+            "2026-11-00T00:00:00Z",
+            "2026-11-24T99:00:00Z",
+            "2026-11-24T24:00:00Z",
+            "2026-11-24T12:60:00Z",
+            "2026-02-30T12:00:00Z",
+            "2025-02-29T12:00:00Z",
+            "2026-04-31T12:00:00Z",
+        ] {
+            assert!(decode(invalid, valid).is_err(), "refreshBefore {invalid}");
+            assert!(decode(valid, invalid).is_err(), "lastDeliveryAt {invalid}");
+            assert!(
+                serde_json::from_value::<WebhookSubscriptionStatus>(json!({
+                    "active": true, "lastDeliveryAt": invalid
+                }))
+                .is_err(),
+                "status lastDeliveryAt {invalid}"
+            );
+        }
+        for valid in [
+            "2024-02-29T23:59:59Z",
+            "2026-11-24t12:00:00z",
+            "2026-11-24T12:00:00.5Z",
+            "2026-11-24T12:00:00.123456789+05:30",
+            "2026-11-24T12:00:00.123456789999-08:00",
+            "2026-11-24T12:00:00+00:00",
+            "2026-11-24T12:00:00-00:00",
+            "2016-12-31T23:59:60Z",
+            "0000-01-01T00:00:00+01:00",
+            "9999-12-31T23:59:59.999999999-23:59",
+        ] {
+            let grant = decode(valid, valid).unwrap();
+            assert_eq!(grant.refresh_before.as_deref(), Some(valid));
+            let status = grant.delivery_status.unwrap();
+            assert_eq!(status.last_delivery_at.as_deref(), Some(valid));
+            let wire = serde_json::to_value(status).unwrap();
+            assert_eq!(wire["lastDeliveryAt"], valid);
+        }
     }
 }

@@ -160,7 +160,7 @@ impl EventOccurrence {
 
 const INVALID_TIMESTAMP: &str = "expected an RFC 3339 Events timestamp";
 
-pub(super) fn timestamp_offset(value: &str) -> Result<usize, &'static str> {
+fn timestamp_offset(value: &str) -> Result<usize, &'static str> {
     // Jiff also accepts ISO 8601 basic notation and reduced precision. Require
     // the RFC 3339 separators, seconds and explicit offset before parsing.
     let (date_time, rest) = value
@@ -207,10 +207,28 @@ pub(super) fn timestamp_offset(value: &str) -> Result<usize, &'static str> {
     Ok(value.len() - offset.len())
 }
 
+// The offset starts after 19 date/time bytes, an optional dot and the
+// fraction. Jiff accepts at most nine fractional digits.
+const NANOSECOND_END: usize = 19 + 1 + 9;
+
+/// Check an RFC 3339 timestamp that is passed through verbatim.
+///
+/// The date and time of day must exist. Unlike [`parse_timestamp`], this does
+/// not convert to a [`Timestamp`], whose range ends before 9999-12-31.
+#[cfg(any(
+    all(feature = "events-webhook-receiver", feature = "client"),
+    all(feature = "events-webhook", feature = "server")
+))]
+pub(super) fn validate_timestamp(value: &str) -> Result<(), &'static str> {
+    // `timestamp_offset` has already checked the offset's hour and minute.
+    let offset = timestamp_offset(value)?;
+    value[..offset.min(NANOSECOND_END)]
+        .parse::<jiff::civil::DateTime>()
+        .map_err(|_| INVALID_TIMESTAMP)?;
+    Ok(())
+}
+
 pub(super) fn parse_timestamp(value: &str) -> Result<Timestamp, &'static str> {
-    // The offset starts after 19 date/time bytes, an optional dot and the
-    // fraction. Jiff accepts at most nine fractional digits.
-    const NANOSECOND_END: usize = 19 + 1 + 9;
     const FIRST_FOUR_DIGIT_YEAR: Timestamp = Timestamp::constant(-62_167_219_200, 0);
     let offset = timestamp_offset(value)?;
     let parsed = if offset > NANOSECOND_END {
