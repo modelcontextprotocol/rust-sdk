@@ -11,7 +11,7 @@ name: Triage
 # is an accelerator for triage, never the thing that decides it.
 #
 # The rotation roster is every member with the `rust-sdk` role in
-# modelcontextprotocol/access (src/config/users.ts), sorted for a stable order,
+# modelcontextprotocol/access (config/roles/rust-sdk/members.toml), sorted for a stable order,
 # with the ISO week number selecting whose turn it is. Reading it from that
 # public repo instead of the org teams API means no `read:org` token is needed.
 # Adding or removing a member there re-partitions future weeks. See docs/CONTRIBUTING.md ("Triage")
@@ -453,23 +453,35 @@ jobs:
           repository: modelcontextprotocol/access
           path: access
           persist-credentials: false
+          sparse-checkout: config
 
+      # Role files list user IDs; each user's GitHub login is in users/<id>.toml.
       - id: members
         run: |
           set -euo pipefail
-          cat > members.mts <<'EOF'
-          import { MEMBERS } from './access/src/config/users.ts';
-          const role = process.env.ROTATION_ROLE!;
-          console.log(MEMBERS.filter(m => m.memberOf.includes(role)).map(m => m.github).join(','));
+          list=$(python3 - <<'EOF'
+          import os, tomllib
+
+          def load(path):
+              with open(f"access/config/{path}", "rb") as f:
+                  return tomllib.load(f)
+
+          ids = load(f"roles/{os.environ['ROTATION_ROLE']}/members.toml")["members"]
+          logins = (load(f"users/{id}.toml").get("github") for id in ids)
+          print(",".join(login for login in logins if login))
           EOF
-          echo "list=$(npx -y tsx members.mts)" >> "$GITHUB_OUTPUT"
+          )
+          if [ -z "$list" ]; then
+            echo "::error::No members with role '$ROTATION_ROLE' in modelcontextprotocol/access; nothing to assign."
+            exit 1
+          fi
+          echo "list=$list" >> "$GITHUB_OUTPUT"
 
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           ROSTER: ${{ steps.members.outputs.list }}
         with:
           script: |
-            const role = process.env.ROTATION_ROLE;
             const number = Number(process.env.TARGET_NUMBER);
 
             // Read from the item rather than the event, so a manual dispatch
@@ -508,11 +520,6 @@ jobs:
               .map((login) => login.trim())
               .filter(Boolean)
               .sort();
-
-            if (roster.length === 0) {
-              core.setFailed(`No members with role '${role}' in modelcontextprotocol/access; nothing to assign.`);
-              return;
-            }
 
             // ISO week number since epoch. Thursday-anchored so the rotation
             // turns over on Monday 00:00 UTC rather than mid-Sunday.
