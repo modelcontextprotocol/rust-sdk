@@ -252,6 +252,17 @@ pub trait ServiceRole: std::fmt::Debug + Send + Sync + 'static + Copy + Clone {
         Ok(())
     }
 
+    #[doc(hidden)]
+    #[deprecated(note = "use `enforce_peer_request`")]
+    #[expect(deprecated, reason = "kept for existing callers")]
+    fn enforce_peer_request_association(
+        peer_request: &Self::PeerReq,
+        peer_info: Option<&Self::PeerInfo>,
+        _association: PeerRequestAssociation,
+    ) -> Result<(), McpError> {
+        Self::enforce_peer_request(peer_request, peer_info)
+    }
+
     /// Rejects malformed inbound peer requests (for example, `tools/call` with
     /// explicit `null` arguments) before dispatching to [`Service::handle_request`].
     #[doc(hidden)]
@@ -2863,6 +2874,75 @@ mod request_timeout_tests {
                                 running.cancel().await.unwrap();
                             }
                         }
+                    }
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retargeted_timeout_cleans_up_only_its_registration() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for swap_receivers in [false, true] {
+                    let mut peers = Vec::new();
+                    let mut remotes = Vec::new();
+                    let mut services = Vec::new();
+                    for _ in 0..2 {
+                        let (peer, outbound) = Peer::<RoleServer>::new(
+                            Arc::new(AtomicU32RequestIdProvider::default()),
+                            None,
+                        );
+                        let (io, remote) = tokio::io::duplex(65536);
+                        services.push(serve_inner(
+                            TestServer,
+                            io.into_transport(),
+                            peer.clone(),
+                            outbound,
+                            Default::default(),
+                            CancellationToken::new(),
+                        ));
+                        peers.push(peer);
+                        remotes.push(BufReader::new(remote));
+                    }
+                    let mut first = peers[0]
+                        .send_request_with_option(
+                            crate::model::ServerRequest::PingRequest(Default::default()),
+                            PeerRequestOptions::with_timeout(Duration::from_millis(5)),
+                        )
+                        .await
+                        .unwrap();
+                    let mut second = peers[1]
+                        .send_request_with_option(
+                            crate::model::ServerRequest::PingRequest(Default::default()),
+                            PeerRequestOptions::no_options(),
+                        )
+                        .await
+                        .unwrap();
+                    for remote in &mut remotes {
+                        remote.read_line(&mut String::new()).await.unwrap();
+                    }
+                    let id = first.id.clone();
+                    assert_eq!(id, second.id);
+                    first.peer = peers[1].clone();
+                    first.id = RequestId::Number(9000);
+                    if swap_receivers {
+                        std::mem::swap(&mut first.rx, &mut second.rx);
+                    }
+                    assert!(matches!(
+                        first.await_response().await,
+                        Err(ServiceError::Timeout { .. })
+                    ));
+                    // A transferred receiver keeps the original responder alive.
+                    assert_eq!(
+                        peers[0].state.lock().contains_key(&id),
+                        swap_receivers,
+                        "swapped: {swap_receivers}"
+                    );
+                    assert!(peers[1].state.lock().contains_key(&id));
+                    drop(second);
+                    for service in services {
+                        service.cancel().await.unwrap();
                     }
                 }
             })
