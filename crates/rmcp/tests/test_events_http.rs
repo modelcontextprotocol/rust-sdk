@@ -796,7 +796,7 @@ async fn paginated_catalog_excludes_invalid_annotations() {
                 match attempt {
                     0 => json!({"error":{"code":-32020,"message":"routing changed"}}),
                     2 => json!({"result":{"resultType":"complete","cursor":"past-event","events":[
-                        {"eventId":"unparseable","name":"valid","timestamp":"20261124T120000Z","data":{}}
+                        {"eventId":"unparsable","name":"valid","timestamp":"20261124T120000Z","data":{}}
                     ]}}),
                     _ => json!({"result":{"resultType":"complete","events":[],"cursor":"head"}}),
                 }

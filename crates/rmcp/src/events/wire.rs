@@ -338,7 +338,7 @@ fn default_poll_ms() -> u64 {
 pub struct PollResult {
     #[serde(default, deserialize_with = "complete")]
     pub(super) result_type: ResultType,
-    /// Occurrences in delivery order. An unparseable occurrence rejects the
+    /// Occurrences in delivery order. An unparsable occurrence rejects the
     /// entire page, including its checkpoint.
     pub events: Vec<EventOccurrence>,
     /// Checkpoint to persist after consuming this page, if supplied.
