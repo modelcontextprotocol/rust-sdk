@@ -56,6 +56,9 @@ fn child_process(mut child: Box<dyn ChildWrapper>) -> std::io::Result<ChildProce
 pub struct TokioChildProcess {
     child: ChildWithCleanup,
     transport: AsyncRwTransport<RoleClient, ChildStdout, ChildStdin>,
+    /// The process group this transport created for the child, if it created one.
+    #[cfg(unix)]
+    pgid: Option<libc::pid_t>,
 }
 
 pub struct ChildWithCleanup {
@@ -95,6 +98,28 @@ async fn wait_for_exit(
     }
 }
 
+/// Whether any process is left in the group. A descendant that has exited but has not been
+/// reaped yet still counts, so this can stay true for a moment after the last one exits.
+#[cfg(unix)]
+fn process_group_exists(pgid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 only checks that the group exists and that we may signal it.
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Wait until `deadline` for the process group to empty.
+/// Returns `false` if a process is still in it when the deadline passes.
+#[cfg(unix)]
+async fn wait_for_process_group_exit(pgid: libc::pid_t, deadline: tokio::time::Instant) -> bool {
+    while process_group_exists(pgid) {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    true
+}
+
 impl TokioChildProcess {
     /// Convenience: spawn with default `piped` stdio
     pub fn new(command: impl Into<CommandWrap>) -> std::io::Result<Self> {
@@ -118,6 +143,10 @@ impl TokioChildProcess {
     /// close the transport to the child process (the server) and wait for it to
     /// exit; if it doesn't exit within the timeout, send `SIGTERM` (Unix only) and
     /// wait again; if it still doesn't exit, kill it.
+    ///
+    /// With [`TokioChildProcessBuilder::process_tree_cleanup`] enabled (the default), the
+    /// signals go to everything the child started, and on Unix the sequence also continues
+    /// while one of those processes is still running after the child itself has exited.
     pub async fn graceful_shutdown(&mut self) -> std::io::Result<()> {
         // The child stays in its cleanup guard until it has exited or been killed, so if this
         // future is cancelled partway through, dropping the transport still kills the child.
@@ -126,7 +155,28 @@ impl TokioChildProcess {
         };
         self.transport.close().await?;
 
-        if wait_for_exit(child).await?.is_some() {
+        // A launcher can exit and leave the server it started running, so on Unix the child
+        // is only done once its process group is empty as well.
+        #[cfg(unix)]
+        let pgid = self.pgid;
+        #[cfg(unix)]
+        let descendants_running = || pgid.is_some_and(process_group_exists);
+        #[cfg(not(unix))]
+        let descendants_running = || false;
+
+        #[cfg(unix)]
+        let timeout = std::time::Duration::from_secs(MAX_WAIT_ON_DROP_SECS);
+        #[cfg(unix)]
+        let deadline = tokio::time::Instant::now() + timeout;
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut exited = wait_for_exit(child).await?.is_some();
+        // A server whose launcher is already gone gets the rest of the same grace period to
+        // finish on its own before any signal is sent.
+        #[cfg(unix)]
+        if let (true, Some(pgid)) = (exited, pgid) {
+            wait_for_process_group_exit(pgid, deadline).await;
+        }
+        if exited && !descendants_running() {
             self.child.inner = None;
             return Ok(());
         }
@@ -134,7 +184,16 @@ impl TokioChildProcess {
         #[cfg(unix)]
         match child.signal(libc::SIGTERM) {
             Ok(()) => {
-                if wait_for_exit(child).await?.is_some() {
+                // One deadline for the child and its group, so SIGKILL is not delayed twice.
+                let deadline = tokio::time::Instant::now() + timeout;
+                if !exited {
+                    exited = wait_for_exit(child).await?.is_some();
+                }
+                let group_exited = match pgid {
+                    Some(pgid) => wait_for_process_group_exit(pgid, deadline).await,
+                    None => true,
+                };
+                if exited && group_exited {
                     self.child.inner = None;
                     return Ok(());
                 }
@@ -142,6 +201,10 @@ impl TokioChildProcess {
             Err(e) => tracing::warn!("Error sending SIGTERM to child: {e}"),
         }
 
+        if exited && !descendants_running() {
+            self.child.inner = None;
+            return Ok(());
+        }
         if let Err(e) = Box::into_pin(child.kill()).await {
             tracing::warn!("Error killing child: {e}");
             return Err(e);
@@ -163,6 +226,7 @@ pub struct TokioChildProcessBuilder {
     stdout: Stdio,
     stderr: Stdio,
     max_line_length: usize,
+    process_tree_cleanup: bool,
 }
 
 impl TokioChildProcessBuilder {
@@ -173,6 +237,7 @@ impl TokioChildProcessBuilder {
             stdout: Stdio::piped(),
             stderr: Stdio::inherit(),
             max_line_length: DEFAULT_MAX_LINE_LENGTH,
+            process_tree_cleanup: true,
         }
     }
 
@@ -206,8 +271,41 @@ impl TokioChildProcessBuilder {
         self
     }
 
+    /// Choose whether shutdown also stops the processes the child started. Defaults to `true`.
+    ///
+    /// A launcher such as `npx` or a shell script keeps the real server as its own child. To
+    /// reach that server, the child is spawned as the leader of a new process group on Unix
+    /// and in a job object on Windows, and the `SIGTERM` and kill steps of
+    /// [`TokioChildProcess::graceful_shutdown`], and the kill on drop, apply to all of it.
+    ///
+    /// Nothing is added when the command already carries a `ProcessGroup`, `ProcessSession`
+    /// or `JobObject` wrapper. Pass `false` if the command sets up its own session or group
+    /// some other way, for example with `setsid` in a `pre_exec` hook, which fails for a
+    /// process that is already a group leader.
+    ///
+    /// On Unix a child in its own process group does not receive the terminal's `Ctrl+C`.
+    /// A client that exits on `SIGINT` without running destructors leaves such a child to
+    /// notice its closed stdin. Pass `false` to keep the child in the client's group.
+    pub fn process_tree_cleanup(mut self, enabled: bool) -> Self {
+        self.process_tree_cleanup = enabled;
+        self
+    }
+
     /// Spawn the child process. Returns the transport plus an optional captured stderr handle.
     pub fn spawn(mut self) -> std::io::Result<(TokioChildProcess, Option<ChildStderr>)> {
+        #[cfg(unix)]
+        let created_process_group = self.process_tree_cleanup
+            && !self.cmd.has_wrap::<process_wrap::tokio::ProcessGroup>()
+            && !self.cmd.has_wrap::<process_wrap::tokio::ProcessSession>();
+        #[cfg(unix)]
+        if created_process_group {
+            self.cmd.wrap(process_wrap::tokio::ProcessGroup::leader());
+        }
+        #[cfg(windows)]
+        if self.process_tree_cleanup && !self.cmd.has_wrap::<process_wrap::tokio::JobObject>() {
+            self.cmd.wrap(process_wrap::tokio::JobObject);
+        }
+
         self.cmd
             .command_mut()
             .stdin(self.stdin)
@@ -218,9 +316,16 @@ impl TokioChildProcessBuilder {
 
         let transport =
             AsyncRwTransport::new(stdout, stdin).with_max_line_length(self.max_line_length);
+        // The leader's PID is the ID of the group it leads.
+        #[cfg(unix)]
+        let pgid = created_process_group
+            .then(|| child.id().and_then(|id| libc::pid_t::try_from(id).ok()))
+            .flatten();
         let proc = TokioChildProcess {
             child: ChildWithCleanup { inner: Some(child) },
             transport,
+            #[cfg(unix)]
+            pgid,
         };
         Ok((proc, stderr_opt))
     }
@@ -312,6 +417,44 @@ mod tests {
     use tokio::process::Command;
 
     use super::*;
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "rmcp-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    /// Read the PID a test script wrote to `pid_file` once it was up.
+    async fn read_pid(pid_file: &std::path::Path) -> String {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match tokio::fs::read_to_string(pid_file).await {
+                    Ok(pid) if pid.ends_with('\n') => break pid.trim().to_owned(),
+                    _ => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+                }
+            }
+        })
+        .await
+        .expect("the script did not write its PID file")
+    }
+
+    /// Whether `pid` is a live process. A zombie has already exited and is only waiting to
+    /// be reaped, which `ps -p` alone would report as present.
+    async fn is_running(pid: &str) -> bool {
+        let output = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .await
+            .unwrap();
+        let stat = String::from_utf8_lossy(&output.stdout);
+        let stat = stat.trim();
+        output.status.success() && !stat.is_empty() && !stat.starts_with('Z')
+    }
 
     #[tokio::test]
     async fn test_tokio_child_process_drop() {
@@ -418,6 +561,137 @@ mod tests {
             "Process with PID {} survived a cancelled graceful_shutdown",
             id
         );
+    }
+
+    #[tokio::test]
+    async fn test_tokio_child_process_graceful_shutdown_kills_a_launched_server() {
+        // A launcher that keeps the server as its own child, as `npx` does. The server ignores
+        // both stdin EOF and the launcher's exit.
+        let pid_file = temp_path("launched");
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+        let mut child_process = TokioChildProcess::new(Command::new("sh").configure(|cmd| {
+            cmd.arg("-c").arg(script);
+        }))
+        .unwrap();
+        let server_pid = read_pid(&pid_file).await;
+
+        child_process.graceful_shutdown().await.unwrap();
+        let _ = tokio::fs::remove_file(&pid_file).await;
+
+        assert!(
+            !is_running(&server_pid).await,
+            "Server with PID {server_pid} outlived its launcher"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tokio_child_process_graceful_shutdown_kills_a_server_that_ignores_sigterm() {
+        // The launcher exits on SIGTERM, but the server it started ignores it. The launcher
+        // being gone must not end the shutdown before the server is killed.
+        let pid_file = temp_path("stubborn");
+        // `\$\$` reaches the inner shell as `$$`, so the file holds the server's own PID.
+        let server = format!(
+            "trap '' TERM; echo \\$\\$ > '{}'; while :; do sleep 0.1; done",
+            pid_file.display()
+        );
+        let script = format!("sh -c \"{server}\" >/dev/null 2>&1 & wait");
+        let mut child_process = TokioChildProcess::new(Command::new("sh").configure(|cmd| {
+            cmd.arg("-c").arg(script);
+        }))
+        .unwrap();
+        let launcher_pid = child_process.id().unwrap().to_string();
+        let server_pid = read_pid(&pid_file).await;
+        assert_ne!(server_pid, launcher_pid);
+
+        child_process.graceful_shutdown().await.unwrap();
+        let _ = tokio::fs::remove_file(&pid_file).await;
+
+        let survived = is_running(&server_pid).await;
+        if survived {
+            let _ = Command::new("kill")
+                .args(["-9", &server_pid])
+                .status()
+                .await;
+        }
+        assert!(
+            !survived,
+            "Server with PID {server_pid} survived by ignoring SIGTERM"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tokio_child_process_graceful_shutdown_lets_a_launched_server_finish() {
+        // The launcher exits straight away. The server it started needs a moment after stdin
+        // EOF to finish, and must get that moment before any signal is sent.
+        let pid_file = temp_path("finishing");
+        let done_file = temp_path("finished");
+        // `\$\$` reaches the inner shell as `$$`, so the file holds the server's own PID.
+        let server = format!(
+            "trap 'exit 1' TERM; echo \\$\\$ > '{}'; cat >/dev/null; sleep 0.5; echo done > '{}'",
+            pid_file.display(),
+            done_file.display()
+        );
+        // The server reads the launcher's stdin through fd 3, since a background command
+        // would otherwise get /dev/null.
+        let script = format!("exec 3<&0; sh -c \"{server}\" <&3 3<&- >/dev/null 2>&1 &");
+        let mut child_process = TokioChildProcess::new(Command::new("sh").configure(|cmd| {
+            cmd.arg("-c").arg(script);
+        }))
+        .unwrap();
+        let server_pid = read_pid(&pid_file).await;
+
+        child_process.graceful_shutdown().await.unwrap();
+        let finished = tokio::fs::try_exists(&done_file).await.unwrap();
+        let _ = tokio::fs::remove_file(&pid_file).await;
+        let _ = tokio::fs::remove_file(&done_file).await;
+
+        assert!(
+            finished,
+            "Server with PID {server_pid} was signalled before it could finish on its own"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tokio_child_process_graceful_shutdown_kills_a_stubborn_child_on_time() {
+        // A directly spawned server that ignores stdin EOF and SIGTERM. It is alone in its
+        // group, so the group must not add a third wait before SIGKILL.
+        let mut child_process = TokioChildProcess::new(Command::new("sh").configure(|cmd| {
+            cmd.arg("-c")
+                .arg("trap '' TERM; while :; do sleep 0.1; done");
+        }))
+        .unwrap();
+        // Give the shell a moment to install the trap.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let started = std::time::Instant::now();
+        child_process.graceful_shutdown().await.unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_millis(2 * MAX_WAIT_ON_DROP_SECS * 1000 + 1500),
+            "shutdown took {elapsed:?}, longer than the two grace periods"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tokio_child_process_tree_cleanup_can_be_disabled() {
+        let (mut child_process, _) =
+            TokioChildProcess::builder(Command::new("sleep").configure(|cmd| {
+                cmd.arg("30");
+            }))
+            .process_tree_cleanup(false)
+            .spawn()
+            .unwrap();
+        let pid = libc::pid_t::try_from(child_process.id().unwrap()).unwrap();
+
+        // SAFETY: getpgid only reads the process group of an existing process.
+        let (child_group, own_group) = unsafe { (libc::getpgid(pid), libc::getpgid(0)) };
+        assert_eq!(
+            child_group, own_group,
+            "the child should stay in the client's process group"
+        );
+
+        child_process.graceful_shutdown().await.unwrap();
     }
 
     #[tokio::test]
