@@ -366,6 +366,15 @@ impl CachedTx {
     }
 }
 
+/// A standalone stream opened while the primary one was still connected.
+struct ShadowStream {
+    tx: Sender<ServerSseMessage>,
+    /// The first common event this stream has not been sent, replayed from
+    /// when the stream takes over as the primary. `None` with an event store,
+    /// which replays on its own.
+    from_index: Option<usize>,
+}
+
 struct HttpRequestWise {
     resources: HashSet<ResourceKey>,
     tx: CachedTx,
@@ -390,7 +399,7 @@ pub struct LocalSessionWorker {
     /// without receiving notifications, preventing MCP clients from entering
     /// infinite reconnect loops when multiple EventSource connections compete
     /// to replace the common channel.
-    shadow_txs: Vec<Sender<ServerSseMessage>>,
+    shadow_txs: Vec<ShadowStream>,
     event_rx: Receiver<SessionEvent>,
     session_config: SessionConfig,
     event_store: Option<Arc<dyn EventStore>>,
@@ -527,7 +536,7 @@ impl LocalSessionWorker {
     }
     /// Whether a client is still connected to a standalone stream.
     fn has_standalone_listener(&self) -> bool {
-        !self.common.tx.is_closed() || self.shadow_txs.iter().any(|tx| !tx.is_closed())
+        !self.common.tx.is_closed() || self.shadow_txs.iter().any(|shadow| !shadow.tx.is_closed())
     }
     fn next_idle_deadline(&self) -> Option<Instant> {
         self.session_config
@@ -701,9 +710,33 @@ impl LocalSessionWorker {
                     return Err(SessionError::ChannelClosed(Some(id)));
                 }
             }
-            OutboundChannel::Common => self.common.send(message).await?,
+            OutboundChannel::Common => {
+                self.promote_shadow_if_primary_closed().await;
+                self.common.send(message).await?
+            }
         }
         Ok(())
+    }
+    /// When the client of the primary standalone stream is gone, the oldest
+    /// shadow stream still connected takes over, so that the server's messages
+    /// reach a stream the client reads. It is first sent the cached events it
+    /// has missed.
+    async fn promote_shadow_if_primary_closed(&mut self) {
+        if !self.common.tx.is_closed() {
+            return;
+        }
+        self.shadow_txs.retain(|shadow| !shadow.tx.is_closed());
+        if self.shadow_txs.is_empty() {
+            return;
+        }
+        let shadow = self.shadow_txs.remove(0);
+        tracing::debug!("Primary common channel is closed, promoting a shadow stream");
+        self.common.tx = shadow.tx;
+        if let Some(from_index) = shadow.from_index
+            && let Err(error) = self.common.sync(from_index).await
+        {
+            tracing::warn!(%error, "failed to replay missed events to a promoted shadow stream");
+        }
     }
     async fn resume(
         &mut self,
@@ -711,7 +744,7 @@ impl LocalSessionWorker {
     ) -> Result<StreamableHttpMessageReceiver, SessionError> {
         self.evict_expired_channels();
         // Clean up closed shadow senders before processing
-        self.shadow_txs.retain(|tx| !tx.is_closed());
+        self.shadow_txs.retain(|shadow| !shadow.tx.is_closed());
 
         match last_event_id.http_request_id {
             Some(http_request_id) => {
@@ -735,8 +768,8 @@ impl LocalSessionWorker {
                 })
             }
             None => {
-                self.resume_or_shadow_common(Some(last_event_id.next_index()))
-                    .await
+                let from_index = Some(last_event_id.next_index());
+                self.resume_or_shadow_common(from_index, from_index).await
             }
         }
     }
@@ -746,7 +779,14 @@ impl LocalSessionWorker {
     ) -> Result<StreamableHttpMessageReceiver, SessionError> {
         // A new stream has read nothing: replay the whole cache.
         let from_index = self.event_store.is_none().then_some(0);
-        self.resume_or_shadow_common(from_index).await
+        // If it becomes a shadow instead, it has missed nothing yet: on taking
+        // over it is owed the events sent from now on.
+        let shadow_from_index = self
+            .event_store
+            .is_none()
+            .then(|| self.common.next_event_id().index);
+        self.resume_or_shadow_common(from_index, shadow_from_index)
+            .await
     }
 
     /// Resume the common channel, or create a shadow stream if the primary is
@@ -764,14 +804,12 @@ impl LocalSessionWorker {
     async fn resume_or_shadow_common(
         &mut self,
         from_index: Option<usize>,
+        shadow_from_index: Option<usize>,
     ) -> Result<StreamableHttpMessageReceiver, SessionError> {
         let is_replacing_dead_primary = self.common.tx.is_closed();
-        let capacity = if is_replacing_dead_primary {
-            self.session_config.channel_capacity
-        } else {
-            1 // Shadow streams only need keep-alive pings
-        };
-        let (tx, rx) = tokio::sync::mpsc::channel(capacity);
+        // A shadow stream gets the full capacity too: when it takes over as the
+        // primary, the missed events are replayed into it.
+        let (tx, rx) = tokio::sync::mpsc::channel(self.session_config.channel_capacity);
         if is_replacing_dead_primary {
             // Primary common channel is dead — replace it.
             tracing::debug!("Replacing dead common channel with new primary");
@@ -797,7 +835,10 @@ impl LocalSessionWorker {
                 shadow_count = self.shadow_txs.len(),
                 "Common channel active, creating shadow stream"
             );
-            self.shadow_txs.push(tx);
+            self.shadow_txs.push(ShadowStream {
+                tx,
+                from_index: shadow_from_index,
+            });
         }
         Ok(StreamableHttpMessageReceiver {
             http_request_id: None,

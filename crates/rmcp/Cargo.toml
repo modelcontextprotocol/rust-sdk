@@ -591,3 +591,8 @@ required-features = ["transport-streamable-http-client-unix-socket"]
 name = "test_session_close_inflight"
 required-features = ["server", "transport-streamable-http-server"]
 path = "tests/test_session_close_inflight.rs"
+
+[[test]]
+name = "test_shadow_stream_promotion"
+required-features = ["server", "client", "transport-streamable-http-server", "transport-streamable-http-client", "reqwest"]
+path = "tests/test_shadow_stream_promotion.rs"
