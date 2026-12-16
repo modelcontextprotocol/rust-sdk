@@ -718,6 +718,41 @@ async fn unrelated_changes_do_not_restart_webhook_authorization_or_stall_retries
 }
 
 #[tokio::test]
+async fn retried_subscribe_still_reports_an_unacknowledged_initial_gap() {
+    let (url, mut posts, callback) = receiver().await;
+    let runtime = runtime(true, true);
+    runtime
+        .register_check(descriptor(), |_, _, query| async move {
+            let mut batch = CheckedBatch::new("fresh");
+            if query.cursor.as_deref() == Some("expired") {
+                batch.start = Some("fresh".into());
+            }
+            batch.next_poll_ms = Some(30_000);
+            Ok(batch)
+        })
+        .unwrap();
+    let (api, stop, service, peer) = access(runtime).await;
+    let mut options = WebhookOptions::new(&url, WebhookSecret::generate());
+    options.cursor = Some("expired".into());
+    let grant = activate(&api, &mut posts, &options, || {}).await;
+    assert!(grant.truncated);
+    assert_eq!(grant.cursor.as_deref(), Some("fresh"));
+    // The response is lost, so the client retries with the expired checkpoint.
+    for _ in 0..2 {
+        let retry = subscribe(&api, options.clone()).await.unwrap();
+        assert_eq!(retry.id, grant.id);
+        assert!(retry.truncated, "a retry must still learn about the gap");
+        assert_eq!(retry.cursor.as_deref(), Some("fresh"));
+    }
+    // Presenting the fresh checkpoint shows that the client has the gap.
+    options.cursor = grant.cursor.clone();
+    assert!(!subscribe(&api, options.clone()).await.unwrap().truncated);
+    assert!(!subscribe(&api, options).await.unwrap().truncated);
+    close(peer, stop, service).await;
+    callback.abort();
+}
+
+#[tokio::test]
 async fn retry_preserves_message_and_expiry_cancels_worker() {
     let (url, mut posts, callback) = receiver().await;
     let runtime = runtime(true, true);

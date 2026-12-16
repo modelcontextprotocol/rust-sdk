@@ -75,10 +75,54 @@ struct GrantData {
     secret: WebhookSecret,
     old_secret: Option<(Instant, WebhookSecret)>,
     cursor: Option<String>,
-    truncated: bool,
+    gap: Gap,
     last_delivery: Option<String>,
     error: Option<Reason>,
     termination: Option<ErrorData>,
+}
+
+/// A skipped range that subscribe responses report until the client has it.
+///
+/// Building a response does not prove that the client received it, and a
+/// lost response is retried with the same checkpoint. The client persists
+/// the cursor returned alongside `truncated: true`, so a different checkpoint
+/// on a later subscribe shows that it has moved past the report.
+#[derive(Default)]
+struct Gap {
+    pending: bool,
+    /// Checkpoint presented by the request that last reported the gap.
+    reported_to: Option<Option<String>>,
+}
+
+impl Gap {
+    fn open(&mut self) {
+        *self = Self {
+            pending: true,
+            reported_to: None,
+        };
+    }
+
+    /// Whether the response to a request presenting `checkpoint` reports the
+    /// gap, given the `cursor` that response returns.
+    fn report(&mut self, checkpoint: Option<&str>, cursor: Option<&str>) -> bool {
+        if !self.pending {
+            return false;
+        }
+        if let Some(reported) = &self.reported_to
+            && reported.as_deref() != checkpoint
+        {
+            *self = Self::default();
+            return false;
+        }
+        if checkpoint == cursor {
+            // A client already holding the returned cursor cannot show
+            // progress, so it is told once instead of on every refresh.
+            *self = Self::default();
+        } else {
+            self.reported_to = Some(checkpoint.map(str::to_owned));
+        }
+        true
+    }
 }
 
 type Registration = (Shared<Descriptor>, u64, u64);
@@ -237,13 +281,18 @@ impl GrantData {
         self.lease > Instant::now() && self.termination.is_none()
     }
 
-    fn response(&mut self, id: &str, refreshing: bool) -> WebhookSubscription {
+    fn response(
+        &mut self,
+        id: &str,
+        refreshing: bool,
+        checkpoint: Option<&str>,
+    ) -> WebhookSubscription {
         WebhookSubscription {
             result_type: ResultType::COMPLETE,
             id: id.into(),
             refresh_before: Some(self.refresh_before.clone()),
             cursor: self.cursor.clone(),
-            truncated: std::mem::take(&mut self.truncated),
+            truncated: self.gap.report(checkpoint, self.cursor.as_deref()),
             delivery_status: refreshing.then(|| WebhookSubscriptionStatus {
                 active: true,
                 last_delivery_at: self.last_delivery.clone(),
@@ -259,6 +308,7 @@ impl Grant {
         mut context: RequestContext<RoleServer>,
         secret: &WebhookSecret,
         duration: Duration,
+        checkpoint: Option<&str>,
     ) -> Option<WebhookSubscription> {
         let mut data = lock(&self.data);
         if !data.live() || self.stop.is_cancelled() {
@@ -275,7 +325,7 @@ impl Grant {
         }
         data.lease = Instant::now() + duration;
         data.refresh_before = crate::time::rfc3339(Timestamp::now() + duration);
-        let response = data.response(&self.id, true);
+        let response = data.response(&self.id, true, checkpoint);
         self.changed.notify_waiters();
         Some(response)
     }
@@ -440,7 +490,8 @@ impl EventsServer {
             return Err(error);
         }
         if let Some(grant) = grant
-            && let Some(response) = grant.refresh(context.clone(), &secret, duration)
+            && let Some(response) =
+                grant.refresh(context.clone(), &secret, duration, params.cursor.as_deref())
         {
             return Ok(response);
         }
@@ -465,7 +516,8 @@ impl EventsServer {
         let mut state = lock(&dispatcher.state);
         if let Some(grant) = state.grants.get(&key)
             && source.matches_grant(grant)
-            && let Some(response) = grant.refresh(context.clone(), &secret, duration)
+            && let Some(response) =
+                grant.refresh(context.clone(), &secret, duration, query.cursor.as_deref())
         {
             return Ok(response);
         }
@@ -473,6 +525,7 @@ impl EventsServer {
             return Err(limit("webhookSubscriptions", MAX_GRANTS));
         }
         let truncated = std::mem::take(&mut initial.truncated);
+        let checkpoint = query.cursor.clone();
         if initial.events.is_empty() {
             query.cursor.clone_from(&initial.cursor);
         }
@@ -487,12 +540,15 @@ impl EventsServer {
             secret,
             old_secret: None,
             cursor: query.cursor.clone(),
-            truncated,
+            gap: Gap {
+                pending: truncated,
+                reported_to: None,
+            },
             last_delivery: None,
             error: None,
             termination: None,
         };
-        let response = data.response(&id, false);
+        let response = data.response(&id, false, checkpoint.as_deref());
         let grant = Shared::new(Grant {
             id,
             registration,
@@ -920,7 +976,9 @@ impl Worker {
             let item = pending.pop_front().expect("settled prefix");
             let mut data = lock(&self.grant.data);
             data.cursor = item.cursor;
-            data.truncated |= item.gap;
+            if item.gap {
+                data.gap.open();
+            }
         }
     }
 }
@@ -935,6 +993,33 @@ struct Pending {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gap_is_reported_until_the_client_checkpoint_moves() {
+        let mut gap = Gap::default();
+        assert!(!gap.report(Some("old"), Some("fresh")));
+        gap.open();
+        // Lost responses are retried with the same checkpoint.
+        for _ in 0..3 {
+            assert!(gap.report(Some("old"), Some("fresh")));
+        }
+        // A different checkpoint came from a later response or delivery.
+        assert!(!gap.report(Some("fresh"), Some("fresh")));
+        assert!(!gap.report(Some("old"), Some("fresh")));
+
+        // A client that already holds the returned cursor is told once.
+        gap.open();
+        assert!(gap.report(Some("fresh"), Some("fresh")));
+        assert!(!gap.report(Some("fresh"), Some("fresh")));
+
+        // A new gap is reported again, even to a checkpoint that moved.
+        gap.open();
+        assert!(gap.report(None, Some("fresh")));
+        gap.open();
+        assert!(gap.report(Some("later"), Some("latest")));
+        assert!(gap.report(Some("later"), Some("latest")));
+        assert!(!gap.report(Some("latest"), Some("latest")));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn verification_slot_wait_reports_resource_exhaustion() {
