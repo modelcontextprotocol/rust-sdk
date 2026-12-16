@@ -278,6 +278,13 @@ pub struct StoredCredentials {
     pub granted_scopes: Vec<String>,
     #[serde(default)]
     pub token_received_at: Option<u64>,
+    /// The authorization server these credentials came from: its `issuer`, or
+    /// its token endpoint when its metadata has no `issuer`.
+    ///
+    /// The SDK records this on every save, and
+    /// [`AuthorizationManager::initialize_from_store`] restores tokens only
+    /// when it names the current authorization server, so keep it when
+    /// persisting credentials.
     #[serde(default)]
     pub issuer: Option<String>,
 }
@@ -299,6 +306,10 @@ impl std::fmt::Debug for StoredCredentials {
 
 impl StoredCredentials {
     /// Create a new `StoredCredentials` instance.
+    ///
+    /// No authorization server is recorded. Call [`Self::with_issuer`] if
+    /// [`AuthorizationManager::initialize_from_store`] will load these
+    /// credentials.
     pub fn new(
         client_id: String,
         token_response: Option<OAuthTokenResponse>,
@@ -314,9 +325,20 @@ impl StoredCredentials {
         }
     }
 
+    /// Record the authorization server the credentials came from: its
+    /// `issuer`, or its token endpoint when its metadata has no `issuer`.
     pub fn with_issuer(mut self, issuer: Option<String>) -> Self {
         self.issuer = issuer;
         self
+    }
+
+    /// Whether these credentials are recorded for the authorization server
+    /// with this `issuer` or `token_endpoint`. `None` when no server is
+    /// recorded.
+    fn recorded_for(&self, issuer: Option<&str>, token_endpoint: &str) -> Option<bool> {
+        self.issuer
+            .as_deref()
+            .map(|recorded| issuer == Some(recorded) || recorded == token_endpoint)
     }
 }
 
@@ -1271,6 +1293,9 @@ pub struct AuthorizationManager {
     refresh_redirect_policy: OAuthHttpRedirectPolicy,
     metadata: Option<AuthorizationMetadata>,
     oauth_client: Option<OAuthClient>,
+    /// `issuer` of the metadata `oauth_client` was configured from, kept so
+    /// later metadata changes don't alter which server the client stands for.
+    client_issuer: Option<String>,
     credential_store: Arc<dyn CredentialStore>,
     state_store: Arc<dyn StateStore>,
     base_url: Url,
@@ -1625,6 +1650,7 @@ impl AuthorizationManager {
             refresh_redirect_policy,
             metadata: None,
             oauth_client: None,
+            client_issuer: None,
             credential_store: Arc::new(InMemoryCredentialStore::new()),
             state_store: Arc::new(InMemoryStateStore::new()),
             base_url,
@@ -1712,8 +1738,12 @@ impl AuthorizationManager {
     /// Initialize from stored credentials if available
     ///
     /// This will load credentials from the credential store and configure
-    /// the client if credentials are found. Returns `false` when credentials
-    /// are absent or discarded after an authorization-server change.
+    /// the client if credentials are found. Stored tokens are kept only when
+    /// [`StoredCredentials::issuer`] is the current authorization server's
+    /// `issuer` or its token endpoint. Otherwise, including when no issuer is
+    /// stored, the credentials are cleared; a client ID that is a metadata URL
+    /// is kept without its tokens. Returns `false` when credentials are absent
+    /// or discarded.
     ///
     /// Metadata is read from the well-known locations first. The resource
     /// endpoint is asked for a challenge only when they publish nothing.
@@ -1728,44 +1758,38 @@ impl AuthorizationManager {
                 self.metadata = Some(resolution.metadata);
             }
 
-            if let (Some(stored_issuer), Some(current_issuer)) =
-                (stored.issuer.as_deref(), self.metadata_issuer().as_deref())
-            {
-                // A CIMD client ID is the client's metadata URL, so it is
-                // portable across authorization servers and exempt here.
-                if stored_issuer != current_issuer {
-                    if is_https_url(&stored.client_id) {
-                        // A CIMD client ID is the client's metadata URL, so it is
-                        // portable across authorization servers — but the tokens
-                        // were minted by the previous AS and must not be reused.
-                        tracing::warn!(
-                            stored_issuer,
-                            current_issuer,
-                            "authorization server issuer changed; discarding tokens but keeping portable CIMD client ID"
-                        );
-                        self.credential_store
-                            .save(
-                                StoredCredentials::new(
-                                    stored.client_id.clone(),
-                                    None,
-                                    vec![],
-                                    None,
-                                )
-                                .with_issuer(self.metadata_issuer()),
-                            )
-                            .await?;
-                        self.configure_client_id(&stored.client_id)?;
-                        return Ok(false);
-                    }
-
+            let same_server = self.metadata.as_ref().is_some_and(|metadata| {
+                stored.recorded_for(metadata.issuer.as_deref(), &metadata.token_endpoint)
+                    == Some(true)
+            });
+            if !same_server {
+                let current_issuer = self.metadata_issuer();
+                if is_https_url(&stored.client_id) {
+                    // A CIMD client ID is the client's metadata URL, so it is
+                    // portable across authorization servers — but the tokens
+                    // were minted by another AS and must not be reused.
                     tracing::warn!(
-                        stored_issuer,
-                        current_issuer,
-                        "authorization server issuer changed; clearing stored credentials bound to the previous issuer"
+                        stored_issuer = ?stored.issuer,
+                        ?current_issuer,
+                        "stored credentials are not recorded for the current authorization server; discarding tokens but keeping portable CIMD client ID"
                     );
-                    self.credential_store.clear().await?;
+                    self.credential_store
+                        .save(
+                            StoredCredentials::new(stored.client_id.clone(), None, vec![], None)
+                                .with_issuer(self.metadata_server()),
+                        )
+                        .await?;
+                    self.configure_client_id(&stored.client_id)?;
                     return Ok(false);
                 }
+
+                tracing::warn!(
+                    stored_issuer = ?stored.issuer,
+                    ?current_issuer,
+                    "stored credentials are not recorded for the current authorization server; clearing them"
+                );
+                self.credential_store.clear().await?;
+                return Ok(false);
             }
 
             self.configure_client_id(&stored.client_id)?;
@@ -1997,6 +2021,7 @@ impl AuthorizationManager {
             client_builder = client_builder.set_auth_type(AuthType::RequestBody);
         }
 
+        self.client_issuer = metadata.issuer.clone();
         self.oauth_client = Some(client_builder);
         Ok(())
     }
@@ -2581,7 +2606,7 @@ impl AuthorizationManager {
             token_response: Some(token_result.clone()),
             granted_scopes,
             token_received_at: Some(Self::now_epoch_secs()),
-            issuer: self.metadata_issuer(),
+            issuer: self.client_server(oauth_client),
         };
         self.credential_store.save(stored).await?;
 
@@ -2597,6 +2622,29 @@ impl AuthorizationManager {
 
     fn metadata_issuer(&self) -> Option<String> {
         self.metadata.as_ref().and_then(|m| m.issuer.clone())
+    }
+
+    /// The authorization server the current metadata describes, as recorded
+    /// in [`StoredCredentials::issuer`]: its `issuer`, or its token endpoint
+    /// when it has none.
+    fn metadata_server(&self) -> Option<String> {
+        self.metadata.as_ref().map(|metadata| {
+            metadata
+                .issuer
+                .clone()
+                .unwrap_or_else(|| metadata.token_endpoint.clone())
+        })
+    }
+
+    /// The authorization server `client` was configured for, as recorded in
+    /// [`StoredCredentials::issuer`]. Tokens requested through `client` come
+    /// from this server even if the metadata has changed since.
+    fn client_server(&self, client: &OAuthClient) -> Option<String> {
+        Some(
+            self.client_issuer
+                .clone()
+                .unwrap_or_else(|| client.token_uri().to_string()),
+        )
     }
 
     /// Upper bound on the proactive refresh buffer. A token is refreshed once less
@@ -2696,6 +2744,20 @@ impl AuthorizationManager {
             );
             return Err(AuthError::AuthorizationRequired);
         }
+        // A refresh goes to the server this client was configured for, so
+        // credentials recorded for another server need a new authorization.
+        if stored_credentials.recorded_for(
+            self.client_issuer.as_deref(),
+            oauth_client.token_uri().as_str(),
+        ) == Some(false)
+        {
+            tracing::warn!(
+                stored_issuer = ?stored_credentials.issuer,
+                configured_issuer = ?self.client_issuer,
+                "stored credentials belong to a different authorization server; reauthorization required"
+            );
+            return Err(AuthError::AuthorizationRequired);
+        }
         let current_credentials = stored_credentials
             .token_response
             .as_ref()
@@ -2790,7 +2852,7 @@ impl AuthorizationManager {
             token_response: Some(token_result.clone()),
             granted_scopes: stored_grant,
             token_received_at: Some(Self::now_epoch_secs()),
-            issuer: self.metadata_issuer(),
+            issuer: self.client_server(oauth_client),
         };
         self.credential_store.save(stored).await?;
 
@@ -3823,6 +3885,7 @@ impl AuthorizationManager {
             }
         }
 
+        self.client_issuer = metadata.issuer.clone();
         self.oauth_client = Some(client_builder);
         Ok(())
     }
@@ -3912,7 +3975,7 @@ impl AuthorizationManager {
             token_response: Some(token_result.clone()),
             granted_scopes,
             token_received_at: Some(Self::now_epoch_secs()),
-            issuer: self.metadata_issuer(),
+            issuer: self.client_server(oauth_client),
         };
         self.credential_store.save(stored).await?;
 
@@ -4033,7 +4096,7 @@ impl AuthorizationManager {
             token_response: Some(token_result.clone()),
             granted_scopes,
             token_received_at: Some(Self::now_epoch_secs()),
-            issuer: self.metadata_issuer(),
+            issuer: self.metadata_server(),
         };
         self.credential_store.save(stored).await?;
 
@@ -4471,7 +4534,7 @@ impl OAuthState {
             token_response: Some(credentials),
             granted_scopes: granted_scopes.clone(),
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-            issuer: manager.metadata_issuer(),
+            issuer: manager.metadata_server(),
         };
         manager.credential_store.save(stored).await?;
 
@@ -8624,6 +8687,117 @@ mod tests {
         assert_eq!((initialized, credentials_cleared), (false, true));
     }
 
+    /// A store holding a token that `client_id` saved with `issuer` recorded.
+    async fn store_with_token_recorded_for(
+        client_id: &str,
+        issuer: Option<&str>,
+    ) -> InMemoryCredentialStore {
+        let store = InMemoryCredentialStore::new();
+        store
+            .save(
+                StoredCredentials::new(
+                    client_id.to_string(),
+                    Some(make_token_response("saved-token", Some(3600))),
+                    vec![],
+                    Some(AuthorizationManager::now_epoch_secs()),
+                )
+                .with_issuer(issuer.map(str::to_string)),
+            )
+            .await
+            .unwrap();
+        store
+    }
+
+    /// Metadata for the authorization server at `https://auth.example.com`.
+    fn auth_server_metadata(issuer: Option<&str>) -> AuthorizationMetadata {
+        AuthorizationMetadata {
+            authorization_endpoint: "https://auth.example.com/authorize".to_string(),
+            token_endpoint: "https://auth.example.com/token".to_string(),
+            issuer: issuer.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn initialize_from_store_discards_credentials_when_metadata_has_no_issuer() {
+        let store =
+            store_with_token_recorded_for("dcr-client", Some("https://old.example.com")).await;
+        let mut manager = manager_with_metadata(Some(auth_server_metadata(None))).await;
+        manager.set_credential_store(store.clone());
+
+        let initialized = manager.initialize_from_store().await.unwrap();
+        let credentials_cleared = store.load().await.unwrap().is_none();
+
+        assert_eq!((initialized, credentials_cleared), (false, true));
+    }
+
+    #[rstest]
+    #[case::metadata_with_an_issuer(Some("https://auth.example.com"))]
+    #[case::metadata_without_an_issuer(None)]
+    #[tokio::test]
+    async fn initialize_from_store_discards_credentials_saved_without_an_issuer(
+        #[case] metadata_issuer: Option<&str>,
+    ) {
+        let store = store_with_token_recorded_for("dcr-client", None).await;
+        let mut manager = manager_with_metadata(Some(auth_server_metadata(metadata_issuer))).await;
+        manager.set_credential_store(store.clone());
+
+        let initialized = manager.initialize_from_store().await.unwrap();
+        let credentials_cleared = store.load().await.unwrap().is_none();
+
+        assert_eq!((initialized, credentials_cleared), (false, true));
+    }
+
+    #[rstest]
+    #[case::recorded_for_another_issuer(Some("https://old.example.com"))]
+    #[case::saved_without_an_issuer(None)]
+    #[tokio::test]
+    async fn initialize_from_store_keeps_a_metadata_url_client_id_when_metadata_has_no_issuer(
+        #[case] stored_issuer: Option<&str>,
+    ) {
+        let client_id = "https://client.example.com/client-metadata.json";
+        let store = store_with_token_recorded_for(client_id, stored_issuer).await;
+        let mut manager = manager_with_metadata(Some(auth_server_metadata(None))).await;
+        manager.set_credential_store(store.clone());
+
+        let initialized = manager.initialize_from_store().await.unwrap();
+        let stored = store.load().await.unwrap().unwrap();
+
+        assert_eq!(
+            (
+                initialized,
+                stored.client_id.as_str(),
+                stored.token_response.is_some(),
+                stored.issuer.as_deref(),
+            ),
+            (
+                false,
+                client_id,
+                false,
+                Some("https://auth.example.com/token"),
+            )
+        );
+    }
+
+    #[rstest]
+    #[case::metadata_without_an_issuer(None)]
+    #[case::metadata_that_now_has_an_issuer(Some("https://auth.example.com"))]
+    #[tokio::test]
+    async fn initialize_from_store_restores_credentials_recorded_for_the_token_endpoint(
+        #[case] metadata_issuer: Option<&str>,
+    ) {
+        let store =
+            store_with_token_recorded_for("dcr-client", Some("https://auth.example.com/token"))
+                .await;
+        let mut manager = manager_with_metadata(Some(auth_server_metadata(metadata_issuer))).await;
+        manager.set_credential_store(store.clone());
+
+        let initialized = manager.initialize_from_store().await.unwrap();
+        let credentials_kept = store.load().await.unwrap().is_some();
+
+        assert_eq!((initialized, credentials_kept), (true, true));
+    }
+
     async fn store_with_saved_token() -> InMemoryCredentialStore {
         let store = InMemoryCredentialStore::new();
         store
@@ -9440,6 +9614,41 @@ mod tests {
             "a valid callback must consume its one-time authorization state"
         );
         assert_eq!(client.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn exchange_code_for_token_records_the_token_endpoint_when_metadata_has_no_issuer() {
+        let client = RecordingOAuthHttpClient::with_responses(vec![http_response(
+            200,
+            serde_json::json!({
+                "access_token": "access-token",
+                "token_type": "bearer",
+                "expires_in": 3600
+            }),
+        )]);
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+        manager.set_metadata(auth_server_metadata(None));
+        manager.configure_client_id("test-client-id").unwrap();
+        let pkce = PkceCodeVerifier::new("verifier".to_string());
+        let csrf = CsrfToken::new("csrf".to_string());
+        let state = StoredAuthorizationState::new_with_expected_issuer(&pkce, &csrf, None, false);
+        manager.state_store.save("csrf", state).await.unwrap();
+
+        manager
+            .exchange_code_for_token("code", "csrf")
+            .await
+            .unwrap();
+
+        let saved = manager.credential_store.load().await.unwrap().unwrap();
+        assert_eq!(
+            saved.issuer.as_deref(),
+            Some("https://auth.example.com/token")
+        );
     }
 
     // -- scope management --
@@ -10692,6 +10901,40 @@ mod tests {
         assert!(
             !matches!(oauth_client.auth_type(), AuthType::RequestBody),
             "expected HTTP Basic auth when server only supports client_secret_basic"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_credentials_exchange_records_the_token_endpoint_when_metadata_has_no_issuer() {
+        let client = RecordingOAuthHttpClient::with_responses(vec![http_response(
+            200,
+            serde_json::json!({
+                "access_token": "m2m-token",
+                "token_type": "Bearer",
+                "expires_in": 3600
+            }),
+        )]);
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+        manager.set_metadata(auth_server_metadata(None));
+        let config = super::ClientCredentialsConfig::ClientSecret {
+            client_id: "m2m-client".to_string(),
+            client_secret: "test-secret".to_string(),
+            scopes: vec![],
+            resource: Some("https://mcp.example.com/mcp".to_string()),
+        };
+        manager.configure_client_credentials(&config).unwrap();
+
+        manager.exchange_client_credentials(&config).await.unwrap();
+
+        let saved = manager.credential_store.load().await.unwrap().unwrap();
+        assert_eq!(
+            saved.issuer.as_deref(),
+            Some("https://auth.example.com/token")
         );
     }
 
@@ -12062,6 +12305,109 @@ mod tests {
         ));
         assert!(http_client.recording.requests().is_empty());
         assert!(store.lock.try_lock().is_ok());
+    }
+
+    /// `refresh_manager`, with its client configured for `metadata` instead.
+    async fn refresh_manager_configured_for(
+        store: RefreshStore,
+        http_client: Arc<RefreshHttpClient>,
+        metadata: AuthorizationMetadata,
+    ) -> AuthorizationManager {
+        let mut manager = refresh_manager(store, http_client).await;
+        manager.set_metadata(metadata);
+        manager.configure_client(test_client_config()).unwrap();
+        manager
+    }
+
+    #[rstest]
+    #[case::metadata_with_another_issuer(Some("https://auth.example.com"))]
+    #[case::metadata_without_an_issuer(None)]
+    #[tokio::test]
+    async fn refresh_requires_authorization_when_stored_issuer_differs(
+        #[case] metadata_issuer: Option<&str>,
+    ) {
+        let store = refresh_store().await;
+        let credentials = store
+            .credentials
+            .load()
+            .await
+            .unwrap()
+            .unwrap()
+            .with_issuer(Some("https://old.example.com".into()));
+        store.credentials.save(credentials.clone()).await.unwrap();
+        let http_client = refresh_http_client(&store);
+        let manager = refresh_manager_configured_for(
+            store.clone(),
+            http_client.clone(),
+            auth_server_metadata(metadata_issuer),
+        )
+        .await;
+
+        assert!(matches!(
+            manager.refresh_token().await,
+            Err(AuthError::AuthorizationRequired)
+        ));
+        assert!(http_client.recording.requests().is_empty());
+        assert_eq!(
+            serde_json::to_value(store.credentials.load().await.unwrap()).unwrap(),
+            serde_json::to_value(Some(credentials)).unwrap()
+        );
+        assert!(store.lock.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn refresh_records_the_server_the_client_was_configured_with() {
+        let store = refresh_store().await;
+        let credentials = store
+            .credentials
+            .load()
+            .await
+            .unwrap()
+            .unwrap()
+            .with_issuer(Some("https://auth.example.com".into()));
+        store.credentials.save(credentials).await.unwrap();
+        let http_client = refresh_http_client(&store);
+        let mut manager = refresh_manager_configured_for(
+            store.clone(),
+            http_client.clone(),
+            auth_server_metadata(Some("https://auth.example.com")),
+        )
+        .await;
+        // the client keeps the endpoints it was configured with
+        manager.set_metadata(AuthorizationMetadata {
+            authorization_endpoint: "https://new.example.com/authorize".into(),
+            token_endpoint: "https://new.example.com/token".into(),
+            issuer: Some("https://new.example.com".into()),
+            ..Default::default()
+        });
+
+        manager.refresh_token().await.unwrap();
+
+        let saved = store.credentials.load().await.unwrap().unwrap();
+        assert_eq!(
+            (
+                requested_uris(&http_client.recording),
+                saved.issuer.as_deref()
+            ),
+            (
+                vec!["https://auth.example.com/token".to_string()],
+                Some("https://auth.example.com")
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_records_the_token_endpoint_when_metadata_has_no_issuer() {
+        let store = refresh_store().await;
+        let manager = refresh_manager(store.clone(), refresh_http_client(&store)).await;
+
+        manager.refresh_token().await.unwrap();
+
+        let saved = store.credentials.load().await.unwrap().unwrap();
+        assert_eq!(
+            saved.issuer.as_deref(),
+            Some("https://auth.example.com/token")
+        );
     }
 
     #[tokio::test]
