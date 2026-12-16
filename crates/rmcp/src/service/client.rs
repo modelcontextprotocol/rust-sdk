@@ -1756,9 +1756,10 @@ impl Peer<RoleClient> {
                 params,
             )))
             .await?;
-        match result {
-            ServerResult::TaskAckResult(_) | ServerResult::EmptyResult(_) => Ok(()),
-            _ => Err(ServiceError::UnexpectedResponse),
+        if is_empty_result(result) {
+            Ok(())
+        } else {
+            Err(ServiceError::UnexpectedResponse)
         }
     }
 
@@ -1770,9 +1771,10 @@ impl Peer<RoleClient> {
                 params,
             )))
             .await?;
-        match result {
-            ServerResult::TaskAckResult(_) | ServerResult::EmptyResult(_) => Ok(()),
-            _ => Err(ServiceError::UnexpectedResponse),
+        if is_empty_result(result) {
+            Ok(())
+        } else {
+            Err(ServiceError::UnexpectedResponse)
         }
     }
 
