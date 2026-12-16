@@ -1065,27 +1065,30 @@ async fn stateful_requests_with_two_session_ids_are_bad_request() -> anyhow::Res
     let first = open_session(&client, &url).await?;
     let second = open_session(&client, &url).await?;
 
-    for method in [
-        reqwest::Method::POST,
-        reqwest::Method::GET,
-        reqwest::Method::DELETE,
-    ] {
-        let response = client
-            .request(method.clone(), &url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream")
-            .header("MCP-Protocol-Version", "2025-11-25")
-            .header("Mcp-Session-Id", &first)
-            .header("Mcp-Session-Id", &second)
-            .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#)
-            .send()
-            .await?;
-        assert_eq!(response.status(), 400, "{method}");
-        assert_eq!(
-            response.text().await?,
-            "Bad Request: duplicate Mcp-Session-Id header",
-            "{method}"
-        );
+    // Two different ids, then the same id twice.
+    for repeated in [&second, &first] {
+        for method in [
+            reqwest::Method::POST,
+            reqwest::Method::GET,
+            reqwest::Method::DELETE,
+        ] {
+            let response = client
+                .request(method.clone(), &url)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .header("MCP-Protocol-Version", "2025-11-25")
+                .header("Mcp-Session-Id", &first)
+                .header("Mcp-Session-Id", repeated)
+                .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#)
+                .send()
+                .await?;
+            assert_eq!(response.status(), 400, "{method}");
+            assert_eq!(
+                response.text().await?,
+                "Bad Request: duplicate Mcp-Session-Id header",
+                "{method}"
+            );
+        }
     }
     // The rejected DELETE must not have closed either session.
     assert_eq!(session_manager.sessions.read().await.len(), 2);
@@ -1094,26 +1097,39 @@ async fn stateful_requests_with_two_session_ids_are_bad_request() -> anyhow::Res
     Ok(())
 }
 
+async fn assert_duplicate_protocol_version(response: reqwest::Response) -> anyhow::Result<()> {
+    assert_eq!(response.status(), 400);
+    let body: Value = serde_json::from_str(&response.text().await?)?;
+    assert_eq!(body["jsonrpc"], "2.0");
+    // Without the id, a client cannot match the error to its pending request.
+    assert_eq!(body["id"], 1, "{body}");
+    assert_eq!(body["error"]["code"], -32020);
+    assert_eq!(
+        body["error"]["message"],
+        "duplicate MCP-Protocol-Version header"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn stateful_request_with_two_protocol_versions_is_bad_request() -> anyhow::Result<()> {
     let (client, url, ct) = spawn_server(stateful_config()).await;
     let session_id = open_session(&client, &url).await?;
 
-    let response = client
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json, text/event-stream")
-        .header("Mcp-Session-Id", &session_id)
-        .header("MCP-Protocol-Version", "2025-11-25")
-        .header("MCP-Protocol-Version", "2026-07-28")
-        .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#)
-        .send()
-        .await?;
-    assert_eq!(response.status(), 400);
-    assert_eq!(
-        response.text().await?,
-        "Bad Request: duplicate MCP-Protocol-Version header"
-    );
+    // Two different versions, then the same version twice.
+    for repeated in ["2026-07-28", "2025-11-25"] {
+        let response = client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .header("Mcp-Session-Id", &session_id)
+            .header("MCP-Protocol-Version", "2025-11-25")
+            .header("MCP-Protocol-Version", repeated)
+            .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#)
+            .send()
+            .await?;
+        assert_duplicate_protocol_version(response).await?;
+    }
 
     ct.cancel();
     Ok(())
@@ -1143,11 +1159,30 @@ async fn stateless_request_with_two_protocol_versions_is_bad_request() -> anyhow
         }))
         .send()
         .await?;
-    assert_eq!(response.status(), 400);
-    assert_eq!(
-        response.text().await?,
-        "Bad Request: duplicate MCP-Protocol-Version header"
-    );
+    assert_duplicate_protocol_version(response).await?;
+
+    ct.cancel();
+    Ok(())
+}
+
+#[tokio::test]
+async fn disallowed_origin_with_duplicate_headers_is_forbidden() -> anyhow::Result<()> {
+    let config = stateless_json_config().with_allowed_origins(["https://app.example.com"]);
+    let (client, url, ct) = spawn_server(config).await;
+
+    let response = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Origin", "https://evil.example.com")
+        .header("Mcp-Session-Id", "a")
+        .header("Mcp-Session-Id", "b")
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#)
+        .send()
+        .await?;
+    assert_eq!(response.status(), 403);
 
     ct.cancel();
     Ok(())
