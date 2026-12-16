@@ -25,7 +25,7 @@ Enable the auth feature in Cargo.toml:
 
 ```toml
 [dependencies]
-rmcp = { version = "0.1", features = ["auth", "transport-streamable-http-client-reqwest"] }
+rmcp = { version = "3", features = ["auth", "transport-streamable-http-client-reqwest"] }
 ```
 
 ### 2. Configure OAuth network requests
@@ -65,6 +65,14 @@ your implementation with the raw HTTP request, a suggested timeout, and an
 `OAuthHttpRedirectPolicy`. `OAuthHttpClientFuture` returns
 `OAuthHttpClientError`, so implementations can propagate their native error
 types with `?` without flattening their source chains into strings.
+
+To reuse the address checks from `AuthorizationManager::new` in a custom client,
+construct `rmcp::transport::OAuthAddressPolicy::new(&resource_url)` from the
+configured MCP resource URL. Check `allows_url` on requests and redirects for
+IP literals. For a hostname, filter the addresses returned by the connecting
+transport with `allows_resolved_ip` and connect only to a permitted address.
+A separate DNS lookup cannot guarantee which address a remote executor or
+proxy uses. Apply the policy where the destination is resolved.
 
 ```rust ignore
 use std::sync::Arc;

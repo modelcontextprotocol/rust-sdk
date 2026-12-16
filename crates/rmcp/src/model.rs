@@ -668,6 +668,10 @@ pub struct ErrorData {
 impl ErrorData {
     #[cfg(any(feature = "client", feature = "server"))]
     const TRANSPORT_CLOSED_MARKER: &str = "io.modelcontextprotocol/transportClosed";
+    #[cfg(any(feature = "client", feature = "server"))]
+    const OVERSIZED_MESSAGE_MARKER: &str = "io.modelcontextprotocol/oversizedMessage";
+    #[cfg(any(feature = "client", feature = "server"))]
+    const OVERSIZED_MESSAGE_LIMIT_KEY: &str = "maxLineLength";
 
     pub fn new(
         code: ErrorCode,
@@ -728,7 +732,7 @@ impl ErrorData {
         Self::new(ErrorCode::INTERNAL_ERROR, message, data)
     }
 
-    #[cfg(all(feature = "transport-streamable-http-client", feature = "client"))]
+    #[cfg(feature = "transport-streamable-http-client")]
     pub(crate) fn transport_closed(message: impl Into<Cow<'static, str>>) -> Self {
         let mut data = JsonObject::new();
         data.insert(
@@ -759,6 +763,60 @@ impl ErrorData {
         *TOKEN.get_or_init(|| {
             let mut hasher = RandomState::new().build_hasher();
             hasher.write(b"rmcp transport-closed marker");
+            hasher.finish()
+        })
+    }
+
+    #[cfg(all(
+        feature = "transport-async-rw",
+        any(feature = "client", feature = "server")
+    ))]
+    pub(crate) fn oversized_message(max_line_length: usize) -> Self {
+        let mut data = JsonObject::new();
+        data.insert(
+            Self::OVERSIZED_MESSAGE_MARKER.to_owned(),
+            Value::from(Self::oversized_message_token()),
+        );
+        data.insert(
+            Self::OVERSIZED_MESSAGE_LIMIT_KEY.to_owned(),
+            Value::from(max_line_length as u64),
+        );
+        Self::internal_error(
+            format!(
+                "Incoming response exceeded the maximum line length ({max_line_length} bytes); \
+                 raise it with AsyncRwTransport::with_max_line_length \
+                 (or TokioChildProcessBuilder::max_line_length for a child process)"
+            ),
+            Some(Value::Object(data)),
+        )
+    }
+
+    #[cfg(any(feature = "client", feature = "server"))]
+    pub(crate) fn oversized_message_limit(&self) -> Option<usize> {
+        let data = self.data.as_ref()?;
+        let token = data
+            .get(Self::OVERSIZED_MESSAGE_MARKER)
+            .and_then(Value::as_u64)?;
+        if token != Self::oversized_message_token() {
+            return None;
+        }
+        data.get(Self::OVERSIZED_MESSAGE_LIMIT_KEY)
+            .and_then(Value::as_u64)
+            .and_then(|limit| usize::try_from(limit).ok())
+    }
+
+    #[cfg(any(feature = "client", feature = "server"))]
+    fn oversized_message_token() -> u64 {
+        use std::{
+            collections::hash_map::RandomState,
+            hash::{BuildHasher, Hasher},
+            sync::OnceLock,
+        };
+
+        static TOKEN: OnceLock<u64> = OnceLock::new();
+        *TOKEN.get_or_init(|| {
+            let mut hasher = RandomState::new().build_hasher();
+            hasher.write(b"rmcp oversized-message marker");
             hasher.finish()
         })
     }
@@ -1020,10 +1078,12 @@ impl From<EmptyResult> for () {
 /// compatibility, clients MUST treat an absent field as `"complete"`.
 ///
 /// Ordinary results model the field as `Option<ResultType>`: `None` means the
-/// field is absent on the wire. Constructors default to `Some(COMPLETE)`, and
-/// the server handler strips the `"complete"` discriminator before responding
-/// to peers that negotiated a protocol version older than `2026-07-28`, so
-/// legacy sessions keep their historical wire shape (see
+/// field is absent on the wire. Constructors default to `Some(COMPLETE)`. The
+/// server handler fills in a missing value before responding to peers that
+/// negotiated `2026-07-28` or later (see
+/// [`ServerResult::fill_missing_result_type`]), and strips the `"complete"`
+/// discriminator before responding to peers on an older version, so legacy
+/// sessions keep their historical wire shape (see
 /// [`ServerResult::strip_result_type_for_legacy_peer`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -4211,13 +4271,16 @@ pub type ElicitRequest = Request<ElicitationCreateRequestMethod, ElicitRequestPa
 // TOOL EXECUTION RESULTS
 // =============================================================================
 
-/// Deserialize a field that is present on the wire as `Some`, even when its
-/// value is `null`. Combined with `#[serde(default)]`, an absent field stays `None`.
-fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+/// Deserialize an optional field that is present on the wire as `Some(T)`.
+/// Combined with `#[serde(default)]`, an omitted field stays `None`, while an
+/// explicit JSON `null` succeeds only if `T` itself accepts `null` (for
+/// example `Value` produces `Some(Value::Null)`, whereas typed structs/maps reject it).
+fn deserialize_present_option<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
 where
+    T: Deserialize<'de>,
     D: serde::Deserializer<'de>,
 {
-    Value::deserialize(deserializer).map(Some)
+    T::deserialize(deserializer).map(Some)
 }
 
 /// The result of a tool call operation.
@@ -4277,7 +4340,7 @@ impl<'de> Deserialize<'de> for CallToolResult {
             #[serde(default)]
             result_type: Option<ResultType>,
             content: Option<Vec<ContentBlock>>,
-            #[serde(default, deserialize_with = "deserialize_present_value")]
+            #[serde(default, deserialize_with = "deserialize_present_option")]
             structured_content: Option<Value>,
             is_error: Option<bool>,
             #[serde(rename = "_meta")]
@@ -4517,15 +4580,30 @@ pub struct CallToolRequestParams {
     /// The name of the tool to call
     pub name: Cow<'static, str>,
     /// Arguments to pass to the tool (must match the tool's input schema)
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
+    #[cfg_attr(feature = "schemars", schemars(with = "JsonObject"))]
     pub arguments: Option<JsonObject>,
     /// Client responses to server-initiated input requests from a previous
     /// [`InputRequiredResult`]. Present only when retrying after an incomplete result.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
+    #[cfg_attr(feature = "schemars", schemars(with = "InputResponses"))]
     pub input_responses: Option<InputResponses>,
     /// Opaque request state echoed back from a previous [`InputRequiredResult`].
     /// Clients MUST return this value exactly as received.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
+    #[cfg_attr(feature = "schemars", schemars(with = "String"))]
     pub request_state: Option<String>,
 }
 
@@ -5065,6 +5143,18 @@ ts_union!(
     | CustomNotification;
 );
 
+impl ClientNotification {
+    pub fn method(&self) -> &str {
+        match &self {
+            ClientNotification::CancelledNotification(n) => n.method.as_str(),
+            ClientNotification::ProgressNotification(n) => n.method.as_str(),
+            ClientNotification::InitializedNotification(n) => n.method.as_str(),
+            ClientNotification::RootsListChangedNotification(n) => n.method.as_str(),
+            ClientNotification::CustomNotification(n) => n.method.as_str(),
+        }
+    }
+}
+
 ts_union!(
     export type ClientResult =
     box CreateMessageResult
@@ -5091,6 +5181,18 @@ ts_union!(
     | CustomRequest;
 );
 
+impl ServerRequest {
+    pub fn method(&self) -> &str {
+        match &self {
+            ServerRequest::PingRequest(r) => r.method.as_str(),
+            ServerRequest::CreateMessageRequest(r) => r.method.as_str(),
+            ServerRequest::ListRootsRequest(r) => r.method.as_str(),
+            ServerRequest::ElicitRequest(r) => r.method.as_str(),
+            ServerRequest::CustomRequest(r) => r.method.as_str(),
+        }
+    }
+}
+
 ts_union!(
     export type ServerNotification =
     | CancelledNotification
@@ -5104,6 +5206,23 @@ ts_union!(
     | TaskStatusNotification
     | CustomNotification;
 );
+
+impl ServerNotification {
+    pub fn method(&self) -> &str {
+        match &self {
+            ServerNotification::CancelledNotification(n) => n.method.as_str(),
+            ServerNotification::ProgressNotification(n) => n.method.as_str(),
+            ServerNotification::LoggingMessageNotification(n) => n.method.as_str(),
+            ServerNotification::ResourceUpdatedNotification(n) => n.method.as_str(),
+            ServerNotification::ResourceListChangedNotification(n) => n.method.as_str(),
+            ServerNotification::ToolListChangedNotification(n) => n.method.as_str(),
+            ServerNotification::PromptListChangedNotification(n) => n.method.as_str(),
+            ServerNotification::SubscriptionsAcknowledgedNotification(n) => n.method.as_str(),
+            ServerNotification::TaskStatusNotification(n) => n.method.as_str(),
+            ServerNotification::CustomNotification(n) => n.method.as_str(),
+        }
+    }
+}
 
 ts_union!(
     export type ServerResult =
@@ -5166,20 +5285,59 @@ impl ServerResult {
     /// assert!(json.get("resultType").is_none());
     /// ```
     pub fn strip_result_type_for_legacy_peer(&mut self) {
-        let result_type = match self {
-            ServerResult::CompleteResult(r) => &mut r.result_type,
-            ServerResult::GetPromptResult(r) => &mut r.result_type,
-            ServerResult::ListPromptsResult(r) => &mut r.result_type,
-            ServerResult::ListResourcesResult(r) => &mut r.result_type,
-            ServerResult::ListResourceTemplatesResult(r) => &mut r.result_type,
-            ServerResult::ReadResourceResult(r) => &mut r.result_type,
-            ServerResult::ListToolsResult(r) => &mut r.result_type,
-            ServerResult::CallToolResult(r) => &mut r.result_type,
-            ServerResult::ListSkillsResult(r) => &mut r.result_type,
-            ServerResult::GetSkillResult(r) => &mut r.result_type,
-            _ => return,
-        };
-        result_type.take_if(|result_type| result_type.is_complete());
+        if let Some(result_type) = self.result_type_mut() {
+            result_type.take_if(|result_type| result_type.is_complete());
+        }
+    }
+
+    /// Fill in the SEP-2322 `resultType: "complete"` discriminator a result is
+    /// missing.
+    ///
+    /// Protocol version `2026-07-28` requires `resultType` on every result. The
+    /// server handler calls this before responding to a peer on that version,
+    /// so a result without the field, such as one a proxy deserialized from an
+    /// upstream server on an older version, still goes out conformant.
+    ///
+    /// A missing discriminator becomes `"complete"`, the value the spec tells
+    /// clients to assume when it is absent. Values the handler set are kept.
+    /// `EmptyResult` and custom results are left as they are.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rmcp::model::{CallToolResult, ServerResult};
+    /// use serde_json::json;
+    ///
+    /// let upstream = json!({ "content": [], "isError": false });
+    /// let forwarded: CallToolResult = serde_json::from_value(upstream).unwrap();
+    ///
+    /// let mut result = ServerResult::CallToolResult(forwarded);
+    /// result.fill_missing_result_type();
+    ///
+    /// let json = serde_json::to_value(&result).unwrap();
+    /// assert_eq!(json["resultType"], "complete");
+    /// ```
+    pub fn fill_missing_result_type(&mut self) {
+        if let Some(result_type) = self.result_type_mut() {
+            result_type.get_or_insert(ResultType::COMPLETE);
+        }
+    }
+
+    /// The optional `resultType` of an ordinary result.
+    fn result_type_mut(&mut self) -> Option<&mut Option<ResultType>> {
+        match self {
+            ServerResult::CompleteResult(r) => Some(&mut r.result_type),
+            ServerResult::GetPromptResult(r) => Some(&mut r.result_type),
+            ServerResult::ListPromptsResult(r) => Some(&mut r.result_type),
+            ServerResult::ListResourcesResult(r) => Some(&mut r.result_type),
+            ServerResult::ListResourceTemplatesResult(r) => Some(&mut r.result_type),
+            ServerResult::ReadResourceResult(r) => Some(&mut r.result_type),
+            ServerResult::ListToolsResult(r) => Some(&mut r.result_type),
+            ServerResult::CallToolResult(r) => Some(&mut r.result_type),
+            ServerResult::ListSkillsResult(r) => Some(&mut r.result_type),
+            ServerResult::GetSkillResult(r) => Some(&mut r.result_type),
+            _ => None,
+        }
     }
 
     /// Drop the SEP-2549 caching hints so the result keeps the wire shape
@@ -5445,7 +5603,7 @@ mod tests {
         assert!(ProtocolVersion::known_up_to(&ancient).is_empty());
     }
 
-    #[cfg(all(feature = "transport-streamable-http-client", feature = "client"))]
+    #[cfg(feature = "transport-streamable-http-client")]
     #[test]
     fn transport_closed_marker_accepts_only_the_process_local_token() {
         let local = ErrorData::transport_closed("closed");

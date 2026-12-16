@@ -38,8 +38,47 @@ pub(crate) mod json_float {
     pub(crate) fn option_f32<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<f32>, D::Error> {
-        // serde_json also reads an `f32` field as `f64` and narrows it with `as`.
-        Ok(option_f64(deserializer)?.map(|value| value as f32))
+        // serde_json also reads an `f32` field as `f64` and narrows it with `as`,
+        // which turns a number beyond `f32` into an infinity.
+        option_f64(deserializer)?
+            .map(|value| {
+                let narrowed = value as f32;
+                if narrowed.is_finite() {
+                    Ok(narrowed)
+                } else {
+                    Err(D::Error::custom(format_args!(
+                        "number out of range: {value}"
+                    )))
+                }
+            })
+            .transpose()
+    }
+}
+
+/// Integer deserializer that also accepts integers in float form (`100.0`, `1e3`).
+pub(crate) mod json_integer {
+    use serde::{Deserialize, Deserializer, de::Error};
+    use serde_json::Number;
+
+    pub(crate) fn option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: TryFrom<u64> + TryFrom<i64>,
+    {
+        Option::<Number>::deserialize(deserializer)?
+            .map(|number| {
+                let value = match number.as_u64() {
+                    Some(unsigned) => T::try_from(unsigned).ok(),
+                    None => number
+                        .as_i64()
+                        .or_else(|| number.as_f64().and_then(crate::model::integral_f64_to_i64))
+                        .and_then(|signed| T::try_from(signed).ok()),
+                };
+                value.ok_or_else(|| {
+                    D::Error::custom(format_args!("expected an integer in range: {number}"))
+                })
+            })
+            .transpose()
     }
 }
 
@@ -65,6 +104,11 @@ impl<P: Serialize> Serialize for WithMeta<'_, P> {
         // Serialize _rest to a Value so we can inspect and strip any duplicate _meta
         let mut rest_value =
             serde_json::to_value(&self._rest).map_err(serde::ser::Error::custom)?;
+
+        // Raw Value params (CustomRequest, CustomNotification) must be objects.
+        if !rest_value.is_object() && !rest_value.is_null() {
+            return Err(serde::ser::Error::custom("params must be an object"));
+        }
 
         // Extract _meta from the serialized params (if it's an object containing one)
         let params_meta: Option<JsonObject> = rest_value
@@ -112,6 +156,8 @@ struct Proxy<'a, M, P> {
 #[derive(Serialize, Deserialize)]
 struct ProxyOptionalParam<'a, M, P> {
     method: M,
+    // JSON-RPC 2.0 allows `params` to be omitted, but not to be `null`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     params: Option<WithMeta<'a, P>>,
 }
 
@@ -407,12 +453,12 @@ impl Serialize for CustomRequest {
         S: serde::Serializer,
     {
         let _meta = request_meta(&self.extensions);
-        let params = self.params.as_ref();
+        let params = self.params.as_ref().filter(|v| !v.is_null());
 
         let params = if _meta.is_some() || params.is_some() {
             Some(WithMeta {
                 _meta,
-                _rest: &self.params,
+                _rest: params,
             })
         } else {
             None
@@ -455,12 +501,12 @@ impl Serialize for CustomNotification {
         S: serde::Serializer,
     {
         let _meta = notification_meta(&self.extensions);
-        let params = self.params.as_ref();
+        let params = self.params.as_ref().filter(|v| !v.is_null());
 
         let params = if _meta.is_some() || params.is_some() {
             Some(WithMeta {
                 _meta,
-                _rest: &self.params,
+                _rest: params,
             })
         } else {
             None
@@ -502,8 +548,9 @@ mod test {
     use serde_json::json;
 
     use crate::model::{
-        CallToolRequest, CallToolRequestParams, CustomRequest, Extensions, InitializedNotification,
-        ListToolsRequest, NotificationMetaObject, PingRequest, RequestMetaObject,
+        CallToolRequest, CallToolRequestParams, CustomNotification, CustomRequest, Extensions,
+        InitializedNotification, ListToolsRequest, NotificationMetaObject, PingRequest,
+        RequestMetaObject,
     };
 
     #[test]
@@ -764,6 +811,82 @@ mod test {
         assert!(
             value.get("params").is_none(),
             "meta-less no-param requests must keep the historical wire shape: {value}"
+        );
+    }
+
+    #[test]
+    fn test_custom_request_and_notification_without_params_omit_params_key() {
+        // JSON-RPC 2.0 lets `params` be omitted but not be `null`, and the
+        // MCP schema types it as an object; peers such as the TypeScript SDK
+        // reject `"params": null`.
+        let req = CustomRequest::new("custom/no-params", None);
+        let value = serde_json::to_value(&req).unwrap();
+        assert!(value.get("params").is_none(), "unexpected params: {value}");
+
+        let notification = CustomNotification::new("notifications/custom", None);
+        let value = serde_json::to_value(&notification).unwrap();
+        assert!(value.get("params").is_none(), "unexpected params: {value}");
+
+        // A message received without params is sent on the same way.
+        let req: CustomRequest =
+            serde_json::from_value(json!({ "method": "custom/no-params" })).unwrap();
+        assert_eq!(req.params, None);
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            json!({ "method": "custom/no-params" })
+        );
+
+        // Explicit params, including an empty object, are still sent.
+        let req = CustomRequest::new("custom/empty", Some(json!({})));
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            json!({ "method": "custom/empty", "params": {} })
+        );
+
+        // Explicit JSON null params are treated like None (omitted unless _meta is present).
+        let req = CustomRequest::new("custom/null", Some(serde_json::Value::Null));
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            json!({ "method": "custom/null" })
+        );
+        let notification =
+            CustomNotification::new("notifications/null", Some(serde_json::Value::Null));
+        assert_eq!(
+            serde_json::to_value(&notification).unwrap(),
+            json!({ "method": "notifications/null" })
+        );
+    }
+
+    #[test]
+    fn test_custom_request_rejects_non_object_params() {
+        // Non-object params cannot be read back by the deserializer, so they
+        // must not be silently replaced with an empty object.
+        let req = CustomRequest::new("custom/echo", Some(json!([1, 2, 3])));
+        let err = serde_json::to_value(&req).unwrap_err();
+        assert!(err.to_string().contains("params must be an object"));
+
+        let notification = CustomNotification::new("notifications/custom", Some(json!("payload")));
+        assert!(serde_json::to_value(&notification).is_err());
+
+        // Object params, with and without _meta, keep the existing wire shape.
+        let req = CustomRequest::new("custom/echo", Some(json!({ "foo": "bar" })));
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            json!({ "method": "custom/echo", "params": { "foo": "bar" } })
+        );
+        let req = CustomRequest::new(
+            "custom/echo",
+            Some(json!({ "_meta": { "progressToken": 99 }, "foo": "bar" })),
+        );
+        assert_eq!(
+            serde_json::to_value(&req).unwrap()["params"]["_meta"]["progressToken"],
+            json!(99)
+        );
+
+        let req = CustomRequest::new("custom/no-params", None);
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            json!({ "method": "custom/no-params" })
         );
     }
 
@@ -1041,6 +1164,38 @@ mod test {
             }
             for key in ["minimum", "maximum", "default"] {
                 rejects::<NumberSchema>(&format!(r#"{{"type":"number","{key}":{n}}}"#));
+            }
+        }
+
+        #[test]
+        fn call_tool_params_rejects_explicit_null_fields() {
+            let omitted: crate::model::CallToolRequestParams =
+                decode(r#"{"name":"optional_tool"}"#);
+            assert_eq!(omitted.arguments, None);
+            assert_eq!(omitted.input_responses, None);
+            assert_eq!(omitted.request_state, None);
+
+            rejects::<crate::model::CallToolRequestParams>(
+                r#"{"name":"optional_tool","arguments":null}"#,
+            );
+            rejects::<crate::model::CallToolRequestParams>(
+                r#"{"name":"optional_tool","inputResponses":null}"#,
+            );
+            rejects::<crate::model::CallToolRequestParams>(
+                r#"{"name":"optional_tool","requestState":null}"#,
+            );
+        }
+
+        #[test]
+        fn f32_fields_reject_a_number_beyond_f32() {
+            for n in ["1e39", "-1e39"] {
+                rejects::<Annotations>(&format!(r#"{{"priority":{n}}}"#));
+                rejects::<CreateMessageRequestParams>(&format!(
+                    r#"{{"messages":[],"maxTokens":1,"temperature":{n}}}"#
+                ));
+                for key in ["costPriority", "speedPriority", "intelligencePriority"] {
+                    rejects::<ModelPreferences>(&format!(r#"{{"{key}":{n}}}"#));
+                }
             }
         }
     }

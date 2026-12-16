@@ -10,7 +10,7 @@ use futures::{
     future::BoxFuture,
     stream::{BoxStream, FuturesUnordered},
 };
-use http::{HeaderName, HeaderValue, StatusCode};
+use http::{HeaderName, HeaderValue};
 pub use sse_stream::Error as SseError;
 use sse_stream::Sse;
 use thiserror::Error;
@@ -111,6 +111,29 @@ fn request_version_headers(
         headers.insert(HeaderName::from_static("mcp-protocol-version"), value);
     }
     (version, headers)
+}
+
+/// Drops a session id at a version that has no sessions (SEP-2567, SEP-2575).
+///
+/// The worker keeps the original id for legacy-version requests and the shutdown `DELETE`.
+fn session_id_for_version(
+    session_id: Option<&Arc<str>>,
+    version: &ProtocolVersion,
+) -> Option<Arc<str>> {
+    session_id
+        .filter(|_| version < &ProtocolVersion::STANDARD_HEADERS)
+        .cloned()
+}
+
+/// Warns when a handshake returns a session id at a version that has no sessions.
+fn warn_on_sessionless_version(session_id: Option<&Arc<str>>, version: &ProtocolVersion) {
+    if session_id.is_some() && session_id_for_version(session_id, version).is_none() {
+        tracing::warn!(
+            version = version.as_str(),
+            "server returned an Mcp-Session-Id while negotiating a version that has no sessions; \
+             requests at that version omit the id and no standalone GET stream is opened"
+        );
+    }
 }
 
 fn cache_tools_from_response(
@@ -289,35 +312,6 @@ pub enum StreamableHttpError<E: std::error::Error + Send + Sync + 'static> {
     ControlRequestTimeout,
 }
 
-/// Bytes of an unusable JSON body kept in
-/// [`StreamableHttpError::UnexpectedServerResponse`].
-pub(crate) const JSON_RPC_BODY_PREVIEW_LEN: usize = 256;
-
-/// Short, lossy view of a body that failed to parse as JSON-RPC.
-pub(crate) fn json_rpc_body_preview(body: &[u8]) -> Cow<'static, str> {
-    if body.is_empty() {
-        return Cow::Borrowed("<empty>");
-    }
-    let lossy = String::from_utf8_lossy(body);
-    if lossy.len() <= JSON_RPC_BODY_PREVIEW_LEN {
-        return Cow::Owned(lossy.into_owned());
-    }
-    let mut end = JSON_RPC_BODY_PREVIEW_LEN;
-    while end > 0 && !lossy.is_char_boundary(end) {
-        end -= 1;
-    }
-    Cow::Owned(lossy[..end].to_owned())
-}
-
-/// Request-POST parse failure, including a body preview so empty / HTML / `{}`
-/// are distinguishable from the serde diagnostic alone.
-pub(crate) fn json_rpc_parse_error_message(err: &serde_json::Error, body: &[u8]) -> String {
-    format!(
-        "could not parse JSON response as ServerJsonRpcMessage: {err}: {}",
-        json_rpc_body_preview(body)
-    )
-}
-
 impl<E: std::error::Error + Send + Sync + 'static> StreamableHttpError<E> {
     /// The `WWW-Authenticate` challenge carried by this error, when the
     /// server answered 401 ([`AuthRequired`](Self::AuthRequired)) or 403
@@ -429,50 +423,6 @@ impl StreamableHttpPostResponse {
             )),
         }
     }
-}
-
-/// Convert a sessionless discovery rejection into a response the lifecycle
-/// layer can classify. The server's own JSON-RPC error is preserved so the
-/// lifecycle can tell a modern rejection (retry at a supported version) from a
-/// legacy one; `invalid_request` is synthesized only when the body has no error
-/// to keep, as with an empty or plain-text 4xx from middleware.
-///
-/// The id is re-correlated because such middleware rejections cannot echo it
-/// (the Python SDK sends the literal `"server-error"`); otherwise the lifecycle
-/// discards the response as uncorrelated without classifying it.
-///
-/// Keep authentication failures and server errors on their original paths.
-pub(super) fn legacy_discover_response(
-    message: &ClientJsonRpcMessage,
-    session_was_attached: bool,
-    status: StatusCode,
-    body: &str,
-) -> Option<StreamableHttpPostResponse> {
-    if session_was_attached
-        || !status.is_client_error()
-        || matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-    {
-        return None;
-    }
-
-    let ClientJsonRpcMessage::Request(request) = message else {
-        return None;
-    };
-    if !matches!(request.request, ClientRequest::DiscoverRequest(_)) {
-        return None;
-    }
-
-    let error = match serde_json::from_str::<ServerJsonRpcMessage>(body) {
-        Ok(ServerJsonRpcMessage::Error(error)) => error.error,
-        _ => ErrorData::invalid_request(
-            format!("server/discover rejected with HTTP {status}: {body}"),
-            None,
-        ),
-    };
-    Some(StreamableHttpPostResponse::Json(
-        ServerJsonRpcMessage::error(error, Some(request.id.clone())),
-        None,
-    ))
 }
 
 /// Byte limits enforced by the built-in Streamable HTTP clients before parsing.
@@ -876,17 +826,35 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         pending_stream_response_ids.take(&id)
     }
 
+    async fn forward_server_message(
+        context: &mut super::worker::WorkerContext<Self>,
+        mut message: ServerJsonRpcMessage,
+        tool_header_cache: &mut HashMap<String, Arc<JsonObject>>,
+        version: &ProtocolVersion,
+    ) -> Result<(), WorkerQuitReason<StreamableHttpError<C::Error>>> {
+        cache_tools_from_response(tool_header_cache, &mut message, version);
+        context.send_to_handler(message).await
+    }
+
     async fn drain_queued_stream_messages(
         sse_worker_rx: &mut tokio::sync::mpsc::Receiver<ServerJsonRpcMessage>,
         context: &mut super::worker::WorkerContext<Self>,
         pending_stream_response_ids: &mut HashSet<RequestId>,
+        tool_header_cache: &mut HashMap<String, Arc<JsonObject>>,
+        negotiated_version: &ProtocolVersion,
     ) -> Result<(), WorkerQuitReason<StreamableHttpError<C::Error>>> {
         loop {
             match sse_worker_rx.try_recv() {
                 Ok(message) => {
                     let _ =
                         Self::clear_stream_response_pending(pending_stream_response_ids, &message);
-                    context.send_to_handler(message).await?;
+                    Self::forward_server_message(
+                        context,
+                        message,
+                        tool_header_cache,
+                        negotiated_version,
+                    )
+                    .await?;
                 }
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return Ok(()),
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Ok(()),
@@ -1196,6 +1164,7 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
 
         let (negotiated_version, new_protocol_headers) =
             negotiate_version_headers(&init_msg, custom_headers);
+        warn_on_sessionless_version(new_session_id.as_ref(), &negotiated_version);
 
         let initialized_notification = ClientJsonRpcMessage::notification(
             ClientNotification::InitializedNotification(InitializedNotification {
@@ -1214,7 +1183,7 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
             .post_message_with_response_limits(
                 uri,
                 initialized_notification,
-                new_session_id.clone(),
+                session_id_for_version(new_session_id.as_ref(), &negotiated_version),
                 auth_header,
                 initialized_headers,
                 response_limits,
@@ -1344,6 +1313,7 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
             auth_header: config.auth_header.clone(),
             protocol_headers: protocol_headers.clone(),
         });
+        warn_on_sessionless_version(session_id.as_ref(), &negotiated_version);
 
         context.send_to_handler(message).await?;
         if is_legacy_startup {
@@ -1358,7 +1328,7 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                 .post_message_with_response_limits(
                     config.uri.clone(),
                     initialized_notification.message,
-                    session_id.clone(),
+                    session_id_for_version(session_id.as_ref(), &negotiated_version),
                     config.auth_header.clone(),
                     initialized_headers,
                     config.response_limits(),
@@ -1406,11 +1376,11 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
         let mut barrier_in_flight = false;
         let max_concurrent_requests = config.max_concurrent_requests.max(1);
         let mut awaiting_fallback_initialized = false;
-        if let Some(session_id) = &session_id {
+        if let Some(session_id) = session_id_for_version(session_id.as_ref(), &negotiated_version) {
             Self::spawn_common_stream(
                 &mut streams,
                 self.client.clone(),
-                session_id.clone(),
+                session_id,
                 &config,
                 protocol_headers.clone(),
                 sse_worker_tx.clone(),
@@ -1458,6 +1428,8 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                             &mut sse_worker_rx,
                             &mut context,
                             &mut pending_stream_response_ids,
+                            &mut tool_header_cache,
+                            &negotiated_version,
                         )
                         .await?;
                         Self::fail_pending_responses_except_retries(
@@ -1479,11 +1451,13 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                         // Do not send controls queued during recovery to the new session.
                         context.advance_control_generation();
                         session_cancellation = CancellationToken::new();
-                        if let Some(session_id) = &session_id {
+                        if let Some(session_id) =
+                            session_id_for_version(session_id.as_ref(), &negotiated_version)
+                        {
                             Self::spawn_common_stream(
                                 &mut streams,
                                 self.client.clone(),
-                                session_id.clone(),
+                                session_id,
                                 &config,
                                 protocol_headers.clone(),
                                 sse_worker_tx.clone(),
@@ -1635,7 +1609,7 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                         &config,
                         send_request,
                         PostSession {
-                            id: session_id.clone(),
+                            id: session_id_for_version(session_id.as_ref(), &version),
                             headers,
                             version,
                             cancellation: session_cancellation.clone(),
@@ -1737,6 +1711,7 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                                 auth_header: config.auth_header.clone(),
                                 protocol_headers: protocol_headers.clone(),
                             });
+                        warn_on_sessionless_version(session_id.as_ref(), &negotiated_version);
                         context.send_to_handler(initialize_response).await?;
                         awaiting_fallback_initialized = true;
                         continue;
@@ -1776,7 +1751,7 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                         &config,
                         send_request,
                         PostSession {
-                            id: session_id.clone(),
+                            id: session_id_for_version(session_id.as_ref(), &request_version),
                             headers: request_headers,
                             version: request_version,
                             cancellation: session_cancellation.clone(),
@@ -1850,20 +1825,21 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                             tracing::trace!("client message accepted");
                             Ok(())
                         }
-                        Ok(StreamableHttpPostResponse::Json(mut message, ..)) => {
-                            cache_tools_from_response(
+                        Ok(StreamableHttpPostResponse::Json(message, ..)) => {
+                            Self::forward_server_message(
+                                &mut context,
+                                message,
                                 &mut tool_header_cache,
-                                &mut message,
                                 &version,
-                            );
-                            context.send_to_handler(message).await?;
+                            )
+                            .await?;
                             Ok(())
                         }
                         Ok(StreamableHttpPostResponse::Sse(stream, ..)) => {
                             let stream_request_id = request_id;
                             let sse_stream = Self::response_sse_to_jsonrpc(
                                 stream,
-                                session_id.clone(),
+                                session_id_for_version(session_id.as_ref(), &version),
                                 self.client.clone(),
                                 config.uri.clone(),
                                 config.auth_header.clone(),
@@ -1915,11 +1891,13 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                         && awaiting_fallback_initialized
                         && is_initialized_notification
                     {
-                        if let Some(session_id) = &session_id {
+                        if let Some(session_id) =
+                            session_id_for_version(session_id.as_ref(), &negotiated_version)
+                        {
                             Self::spawn_common_stream(
                                 &mut streams,
                                 self.client.clone(),
-                                session_id.clone(),
+                                session_id,
                                 &config,
                                 protocol_headers.clone(),
                                 sse_worker_tx.clone(),
@@ -1930,7 +1908,7 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                     }
                     let _ = responder.send(send_result);
                 }
-                Event::ServerMessage(mut json_rpc_message) => {
+                Event::ServerMessage(json_rpc_message) => {
                     // Match against all pending requests, not just open response streams.
                     if let Some(request_id) = Self::clear_stream_response_pending(
                         &mut pending_stream_response_ids,
@@ -1938,13 +1916,14 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                     ) {
                         drop(request_stream_cancellations.remove(&request_id));
                     }
-                    cache_tools_from_response(
+                    if let Err(e) = Self::forward_server_message(
+                        &mut context,
+                        json_rpc_message,
                         &mut tool_header_cache,
-                        &mut json_rpc_message,
                         &negotiated_version,
-                    );
-                    // send the message to the handler
-                    if let Err(e) = context.send_to_handler(json_rpc_message).await {
+                    )
+                    .await
+                    {
                         break 'main_loop Err(e);
                     }
                 }
@@ -1956,6 +1935,8 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                             &mut sse_worker_rx,
                             &mut context,
                             &mut pending_stream_response_ids,
+                            &mut tool_header_cache,
+                            &negotiated_version,
                         )
                         .await?;
                         let cancelled = request_stream_cancellations
@@ -2449,36 +2430,12 @@ mod tests {
     use super::*;
     use crate::{
         model::{
-            GetExtensions, ListToolsResult, NumberOrString, ServerRequest, ServerResult, Tool,
+            CallToolRequest, CallToolRequestParams, GetExtensions, ListToolsResult, NumberOrString,
+            ServerRequest, ServerResult, Tool,
         },
         service::InboundStreamOrigin,
+        transport::worker::WorkerContext,
     };
-
-    #[test]
-    fn json_rpc_body_preview_empty_html_and_object() {
-        assert_eq!(json_rpc_body_preview(b""), "<empty>");
-        assert_eq!(json_rpc_body_preview(b"{}"), "{}");
-        assert_eq!(
-            json_rpc_body_preview(b"<html>not json</html>"),
-            "<html>not json</html>"
-        );
-    }
-
-    #[test]
-    fn json_rpc_body_preview_truncates_long_bodies() {
-        let long = vec![b'x'; JSON_RPC_BODY_PREVIEW_LEN + 40];
-        let preview = json_rpc_body_preview(&long);
-        assert_eq!(preview.len(), JSON_RPC_BODY_PREVIEW_LEN);
-        assert!(preview.chars().all(|c| c == 'x'));
-    }
-
-    #[test]
-    fn json_rpc_parse_error_message_includes_preview() {
-        let err = serde_json::from_slice::<ServerJsonRpcMessage>(b"{}").unwrap_err();
-        let msg = json_rpc_parse_error_message(&err, b"{}");
-        assert!(msg.contains("could not parse JSON response as ServerJsonRpcMessage"));
-        assert!(msg.contains("{}"), "missing body preview: {msg}");
-    }
 
     #[expect(
         deprecated,
@@ -2807,6 +2764,51 @@ mod tests {
             name,
             Arc::new(schema.as_object().expect("object schema").clone()),
         )
+    }
+
+    #[tokio::test]
+    async fn drained_tools_list_supplies_param_header() {
+        let (sse_tx, mut sse_rx) = tokio::sync::mpsc::channel(1);
+        let (handler_tx, mut handler_rx) = tokio::sync::mpsc::channel(1);
+        let mut context = WorkerContext::for_test(handler_tx);
+        let id = RequestId::Number(1);
+        let mut pending = HashSet::from([id.clone()]);
+        let mut cache = HashMap::new();
+        let version = ProtocolVersion::V_2026_07_28;
+        let annotated = tool(
+            "annotated",
+            json!({"type": "string", "x-mcp-header": "Value"}),
+        );
+        sse_tx
+            .try_send(ServerJsonRpcMessage::response(
+                ServerResult::ListToolsResult(ListToolsResult::with_all_items(vec![annotated])),
+                id,
+            ))
+            .expect("queue the tools/list reply");
+
+        StreamableHttpClientWorker::<StatelessReconnectClient>::drain_queued_stream_messages(
+            &mut sse_rx,
+            &mut context,
+            &mut pending,
+            &mut cache,
+            &version,
+        )
+        .await
+        .expect("drain the queued reply");
+        handler_rx.try_recv().expect("forward the tools/list reply");
+
+        let arguments = JsonObject::from_iter([("value".to_owned(), json!("north"))]);
+        let call = ClientJsonRpcMessage::request(
+            ClientRequest::CallToolRequest(CallToolRequest::new(
+                CallToolRequestParams::new("annotated").with_arguments(arguments),
+            )),
+            RequestId::Number(2),
+        );
+        let headers = build_request_headers(&HashMap::new(), &call, &cache, &version);
+        assert_eq!(
+            headers.get(&HeaderName::from_static("mcp-param-value")),
+            Some(&HeaderValue::from_static("north")),
+        );
     }
 
     #[test]

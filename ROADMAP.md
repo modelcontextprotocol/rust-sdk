@@ -57,7 +57,7 @@ in separate steps against `conformance/expected-failures-extensions.yaml`:
 | --------------------------------------- | ---------- | ------ |
 | `auth/client-credentials-basic`         | extension  | ✅ Pass |
 | `auth/client-credentials-jwt`           | extension  | ✅ Pass |
-| `auth/enterprise-managed-authorization` | extension  | ❌ Expected failure (not implemented by the conformance client) |
+| `auth/enterprise-managed-authorization` | extension  | ✅ Pass |
 | `auth/wif-jwt-bearer`                   | 2026-07-28 draft | ❌ Expected failure (WIF / SEP-1933, draft) |
 | `tasks-*` (SEP-2663)                    | extension  | ❌ 9 expected failures · ⏭️ 1 upstream-skipped |
 
@@ -109,4 +109,4 @@ the milestone:
 ## Nice-to-have (scorecard hygiene, not required for Tier 1)
 
 - [ ] Add a top-level `CHANGELOG.md` (release notes are currently managed by release-plz).
-- [ ] Add a top-level `CONTRIBUTING.md` (contributor docs currently live at `docs/CONTRIBUTE.MD`).
+- [ ] Add a top-level `CONTRIBUTING.md` (contributor docs currently live at `docs/CONTRIBUTING.md`).

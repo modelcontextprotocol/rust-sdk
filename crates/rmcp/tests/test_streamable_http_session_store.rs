@@ -457,3 +457,167 @@ async fn test_no_session_created_at_latest_protocol_version() -> anyhow::Result<
 
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Test 5 — DELETE for a session the server does not have
+//
+// Once a session is terminated, the server must answer requests that carry its
+// ID with 404. DELETE is such a request: 202 would tell the client that a
+// session was closed when there was none.
+// ---------------------------------------------------------------------------
+
+const INITIALIZE_BODY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#;
+
+async fn initialize(http: &reqwest::Client, addr: std::net::SocketAddr) -> anyhow::Result<String> {
+    let response = http
+        .post(format!("http://{addr}/mcp"))
+        .header("accept", "application/json, text/event-stream")
+        .header("content-type", "application/json")
+        .body(INITIALIZE_BODY)
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200, "initialize should succeed");
+    Ok(response
+        .headers()
+        .get("mcp-session-id")
+        .expect("session ID header must be present")
+        .to_str()?
+        .to_owned())
+}
+
+async fn delete(
+    http: &reqwest::Client,
+    addr: std::net::SocketAddr,
+    session_id: &str,
+) -> anyhow::Result<reqwest::StatusCode> {
+    Ok(http
+        .delete(format!("http://{addr}/mcp"))
+        .header("mcp-session-id", session_id)
+        .send()
+        .await?
+        .status())
+}
+
+#[tokio::test]
+async fn test_delete_of_unknown_session_returns_404() -> anyhow::Result<()> {
+    let http = reqwest::Client::new();
+    let ct = CancellationToken::new();
+    let (addr, server) = spawn_server(None, Arc::new(LocalSessionManager::default()), &ct);
+
+    assert_eq!(
+        delete(&http, addr, "never-issued").await?,
+        reqwest::StatusCode::NOT_FOUND,
+        "a session ID the server never issued"
+    );
+
+    let session_id = initialize(&http, addr).await?;
+    assert_eq!(
+        delete(&http, addr, &session_id).await?,
+        reqwest::StatusCode::ACCEPTED,
+        "a live session"
+    );
+    assert_eq!(
+        delete(&http, addr, &session_id).await?,
+        reqwest::StatusCode::NOT_FOUND,
+        "a session that was already terminated"
+    );
+
+    ct.cancel();
+    server.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delete_reaches_session_held_only_by_the_store() -> anyhow::Result<()> {
+    let http = reqwest::Client::new();
+    let store = Arc::new(InMemorySessionStore::new());
+
+    // Instance A initializes the session, then goes away.
+    let ct_a = CancellationToken::new();
+    let (addr_a, server_a) = spawn_server(
+        Some(store.clone()),
+        Arc::new(LocalSessionManager::default()),
+        &ct_a,
+    );
+    let session_id = initialize(&http, addr_a).await?;
+    ct_a.cancel();
+    server_a.await?;
+    assert_eq!(store.len().await, 1, "the session outlives instance A");
+
+    // Instance B has no in-memory state for it, only the shared store.
+    let ct_b = CancellationToken::new();
+    let (addr_b, server_b) = spawn_server(
+        Some(store.clone()),
+        Arc::new(LocalSessionManager::default()),
+        &ct_b,
+    );
+    assert_eq!(
+        delete(&http, addr_b, &session_id).await?,
+        reqwest::StatusCode::ACCEPTED,
+        "a session known to the store is terminated"
+    );
+    assert_eq!(store.len().await, 0, "the store entry is removed");
+    assert_eq!(
+        delete(&http, addr_b, &session_id).await?,
+        reqwest::StatusCode::NOT_FOUND,
+        "the session is now unknown to the store too"
+    );
+
+    ct_b.cancel();
+    server_b.await?;
+    Ok(())
+}
+
+/// A store whose backend is down: every `load` fails.
+struct FailingLoadSessionStore;
+
+#[async_trait::async_trait]
+impl SessionStore for FailingLoadSessionStore {
+    async fn load(&self, _session_id: &str) -> Result<Option<SessionState>, SessionStoreError> {
+        Err("store backend unavailable".into())
+    }
+
+    async fn store(
+        &self,
+        _session_id: &str,
+        _state: &SessionState,
+    ) -> Result<(), SessionStoreError> {
+        Ok(())
+    }
+
+    async fn delete(&self, _session_id: &str) -> Result<(), SessionStoreError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_delete_answers_500_when_the_store_load_fails() -> anyhow::Result<()> {
+    let http = reqwest::Client::new();
+    let ct = CancellationToken::new();
+    let (addr, server) = spawn_server(
+        Some(Arc::new(FailingLoadSessionStore)),
+        Arc::new(LocalSessionManager::default()),
+        &ct,
+    );
+
+    // The local manager has no such session, so the handler asks the store,
+    // which cannot answer. That is a server error, not a 404.
+    let response = http
+        .delete(format!("http://{addr}/mcp"))
+        .header("mcp-session-id", "held-by-another-instance")
+        .send()
+        .await?;
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let body = response.text().await?;
+    assert!(
+        body.contains("load session") && body.contains("store backend unavailable"),
+        "unexpected body: {body}"
+    );
+
+    ct.cancel();
+    server.await?;
+    Ok(())
+}

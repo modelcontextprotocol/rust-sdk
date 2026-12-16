@@ -13,6 +13,7 @@ use rmcp::{
     },
     service::{RequestContext, serve_directly},
 };
+use serde_json::json;
 
 #[derive(Debug, Clone, Default)]
 struct ToolServer;
@@ -24,6 +25,24 @@ impl ServerHandler for ToolServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         Ok(CallToolResult::success(vec![ContentBlock::text("ok")]).into())
+    }
+}
+
+/// Forwards a result received from an upstream server on an older revision,
+/// which carries no `resultType`.
+#[derive(Debug, Clone, Default)]
+struct ForwardingServer;
+
+impl ServerHandler for ForwardingServer {
+    async fn call_tool(
+        &self,
+        _request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let upstream = json!({ "content": [], "isError": false });
+        let result: CallToolResult = serde_json::from_value(upstream)
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        Ok(result.into())
     }
 }
 
@@ -43,7 +62,10 @@ impl ClientHandler for VersionedClient {
 /// Wires the pair up directly on `client_version`. `2026-07-28` removed the
 /// `initialize` handshake, so a peer on that revision is reached the way the
 /// discover lifecycle leaves one: with the version already agreed.
-async fn call_tool_result_type(client_version: ProtocolVersion) -> Option<ResultType> {
+async fn call_tool_result_type(
+    server: impl ServerHandler,
+    client_version: ProtocolVersion,
+) -> Option<ResultType> {
     let (server_transport, client_transport) = tokio::io::duplex(4096);
 
     let client_handler = VersionedClient {
@@ -53,7 +75,7 @@ async fn call_tool_result_type(client_version: ProtocolVersion) -> Option<Result
     server_peer_info.protocol_version = client_version;
 
     let server = serve_directly::<RoleServer, _, _, _, _>(
-        ToolServer,
+        server,
         server_transport,
         Some(client_handler.get_info()),
     );
@@ -81,7 +103,7 @@ async fn call_tool_result_type(client_version: ProtocolVersion) -> Option<Result
 #[tokio::test]
 async fn legacy_version_omits_result_type() {
     assert_eq!(
-        call_tool_result_type(ProtocolVersion::V_2025_11_25).await,
+        call_tool_result_type(ToolServer, ProtocolVersion::V_2025_11_25).await,
         None
     );
 }
@@ -89,7 +111,23 @@ async fn legacy_version_omits_result_type() {
 #[tokio::test]
 async fn sep_2322_version_gets_complete_result_type() {
     assert_eq!(
-        call_tool_result_type(ProtocolVersion::V_2026_07_28).await,
+        call_tool_result_type(ToolServer, ProtocolVersion::V_2026_07_28).await,
         Some(ResultType::COMPLETE),
+    );
+}
+
+#[tokio::test]
+async fn sep_2322_version_gets_complete_result_type_on_forwarded_legacy_result() {
+    assert_eq!(
+        call_tool_result_type(ForwardingServer, ProtocolVersion::V_2026_07_28).await,
+        Some(ResultType::COMPLETE),
+    );
+}
+
+#[tokio::test]
+async fn legacy_version_omits_result_type_on_forwarded_legacy_result() {
+    assert_eq!(
+        call_tool_result_type(ForwardingServer, ProtocolVersion::V_2025_11_25).await,
+        None
     );
 }

@@ -890,6 +890,7 @@ async fn numeric_and_boolean_mirrors_round_trip_through_tower() {
     .await;
     assert_eq!(status, 200);
     assert_eq!(result["result"]["cursor"], "head");
+    // Integer mirrors compare numerically, so `42.0` matches a body of `42`.
     let (status, result) = raw(
         &url,
         "events/poll",
@@ -897,6 +898,19 @@ async fn numeric_and_boolean_mirrors_round_trip_through_tower() {
         &[
             ("mcp-name", "counter"),
             ("mcp-param-count", "42.0"),
+            ("mcp-param-enabled", "true"),
+        ],
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(result["result"]["cursor"], "head");
+    let (status, result) = raw(
+        &url,
+        "events/poll",
+        json!({"name":"counter","arguments":{"count":42,"enabled":true}}),
+        &[
+            ("mcp-name", "counter"),
+            ("mcp-param-count", "42.5"),
             ("mcp-param-enabled", "true"),
         ],
     )

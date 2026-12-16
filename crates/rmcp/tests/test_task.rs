@@ -2,9 +2,17 @@
 //! `io.modelcontextprotocol/tasks`).
 #![cfg(all(feature = "server", feature = "client", not(feature = "local")))]
 
+use std::sync::Arc;
+
 use rmcp::{
     ErrorData as McpError, ServerHandler, ServiceExt,
-    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    handler::server::{
+        router::{
+            Router,
+            tool::{ToolRoute, ToolRouter},
+        },
+        wrapper::Parameters,
+    },
     model::*,
     service::{RequestContext, RoleServer},
     task_manager::{TaskExit, TaskManager, TaskOptions},
@@ -303,6 +311,46 @@ async fn dispatch_rejects_task_result_for_non_declaring_client() {
     let client = ().serve(client_transport).await.unwrap();
     let err = client
         .call_tool(CallToolRequestParams::new("anything"))
+        .await
+        .unwrap_err();
+    match err {
+        rmcp::ServiceError::McpError(e) => {
+            assert_eq!(e.code, ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY);
+        }
+        other => panic!("expected McpError, got {other:?}"),
+    }
+
+    client.cancel().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn router_rejects_task_result_for_non_declaring_client() {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server = tokio::spawn(async move {
+        let tasks = TaskManager::new();
+        let router = Router::new(AlwaysTaskServer {
+            tasks: tasks.clone(),
+        })
+        .with_tool(ToolRoute::new_dyn(
+            Tool::new("routed", "always a task", Arc::new(JsonObject::new())),
+            move |_ctx| {
+                let task = tasks.spawn(TaskOptions::default(), |_ctx| {
+                    Box::pin(async {
+                        Ok(CallToolResult::success(vec![ContentBlock::text("late")]))
+                    })
+                });
+                Box::pin(async move { Ok(CallToolResponse::Task(CreateTaskResult::new(task))) })
+            },
+        ));
+        let service = router.serve(server_transport).await?;
+        service.waiting().await?;
+        anyhow::Ok(())
+    });
+
+    let client = ().serve(client_transport).await.unwrap();
+    let err = client
+        .call_tool(CallToolRequestParams::new("routed"))
         .await
         .unwrap_err();
     match err {

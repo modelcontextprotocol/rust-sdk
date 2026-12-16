@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.15.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-macros-v3.14.0...rmcp-macros-v3.15.0) - 2026-12-15
+
+### Other
+
+- *(service)* explain how to bound server startup ([#1635](https://github.com/modelcontextprotocol/rust-sdk/pull/1635))
+
+## [3.14.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-macros-v3.13.0...rmcp-macros-v3.14.0) - 2026-12-14
+
+### Fixed
+
+- *(client)* reject elicitation requests for undeclared modes with -32602 ([#1597](https://github.com/modelcontextprotocol/rust-sdk/pull/1597))
+- *(macros)* drop the r# prefix from default tool and prompt names ([#1619](https://github.com/modelcontextprotocol/rust-sdk/pull/1619))
+
+### Other
+
+- add rmcp-codemode to related projects ([#1632](https://github.com/modelcontextprotocol/rust-sdk/pull/1632))
+
+## [3.13.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-macros-v3.12.1...rmcp-macros-v3.13.0) - 2026-12-09
+
+### Fixed
+
+- *(server)* reject unissued list cursors ([#1497](https://github.com/modelcontextprotocol/rust-sdk/pull/1497))
+
+## [3.12.1](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-macros-v3.12.0...rmcp-macros-v3.12.1) - 2026-12-02
+
+### Other
+
+- rename the contribution guide to CONTRIBUTING.md ([#1526](https://github.com/modelcontextprotocol/rust-sdk/pull/1526))
+- add rmcp-apps to the extending rmcp list ([#1502](https://github.com/modelcontextprotocol/rust-sdk/pull/1502))
+- mount Streamable HTTP examples with route_service ([#1490](https://github.com/modelcontextprotocol/rust-sdk/pull/1490))
+
 ## [3.12.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-macros-v3.11.0...rmcp-macros-v3.12.0) - 2026-11-26
 
 ### Fixed

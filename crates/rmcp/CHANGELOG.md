@@ -7,6 +7,129 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.15.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.14.0...rmcp-v3.15.0) - 2026-12-15
+
+### Added
+
+- *(deps)* make sha2 optional behind a default feature ([#1508](https://github.com/modelcontextprotocol/rust-sdk/pull/1508))
+
+### Fixed
+
+- *(auth)* read well-known metadata before probing the resource ([#1634](https://github.com/modelcontextprotocol/rust-sdk/pull/1634))
+- *(server)* add missing resultType on 2026-07-28 ([#1658](https://github.com/modelcontextprotocol/rust-sdk/pull/1658))
+- *(deps)* pin rmcp-macros to exact workspace version ([#1660](https://github.com/modelcontextprotocol/rust-sdk/pull/1660))
+- *(transport)* release stdio buffers after large messages ([#1657](https://github.com/modelcontextprotocol/rust-sdk/pull/1657))
+- *(auth)* check the issuer of every authorization metadata URL ([#1645](https://github.com/modelcontextprotocol/rust-sdk/pull/1645))
+
+### Other
+
+- *(service)* explain how to bound server startup ([#1635](https://github.com/modelcontextprotocol/rust-sdk/pull/1635))
+
+## [3.14.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.13.0...rmcp-v3.14.0) - 2026-12-14
+
+### Added
+
+- *(transport)* re-export process-wrap for child processes ([#1568](https://github.com/modelcontextprotocol/rust-sdk/pull/1568))
+- *(client)* report typed response decode errors ([#1473](https://github.com/modelcontextprotocol/rust-sdk/pull/1473))
+- *(auth)* expose the OAuth address policy for custom HTTP clients ([#1633](https://github.com/modelcontextprotocol/rust-sdk/pull/1633))
+
+### Fixed
+
+- *(streamable-http)* wait for the session worker before acknowledging a session close ([#1602](https://github.com/modelcontextprotocol/rust-sdk/pull/1602))
+- *(client)* reject elicitation requests for undeclared modes with -32602 ([#1597](https://github.com/modelcontextprotocol/rust-sdk/pull/1597))
+- *(client)* skip input handling on the final MRTR round ([#1594](https://github.com/modelcontextprotocol/rust-sdk/pull/1594))
+- *(client)* reject unsupported protocol versions in initialize result ([#1603](https://github.com/modelcontextprotocol/rust-sdk/pull/1603))
+- *(transport)* skip blank lines in JsonRpcMessageCodec ([#1639](https://github.com/modelcontextprotocol/rust-sdk/pull/1639))
+- *(model)* reject non-object params instead of sending an empty object ([#1599](https://github.com/modelcontextprotocol/rust-sdk/pull/1599))
+- *(model)* accept float-form schema integers ([#1604](https://github.com/modelcontextprotocol/rust-sdk/pull/1604))
+- *(auth)* reject CIMD client IDs with userinfo, fragments or dot segments ([#1626](https://github.com/modelcontextprotocol/rust-sdk/pull/1626))
+- *(transport)* answer 404 once a session's worker has quit ([#1637](https://github.com/modelcontextprotocol/rust-sdk/pull/1637))
+- *(macros)* drop the r# prefix from default tool and prompt names ([#1619](https://github.com/modelcontextprotocol/rust-sdk/pull/1619))
+- *(test)* run the stream recovery pause test on a paused clock ([#1638](https://github.com/modelcontextprotocol/rust-sdk/pull/1638))
+- *(auth)* keep explicit default port in advertised issuer ([#1498](https://github.com/modelcontextprotocol/rust-sdk/pull/1498))
+- *(transport)* stop keeping a session and GET stream at 2026-07-28 ([#1256](https://github.com/modelcontextprotocol/rust-sdk/pull/1256))
+- *(transport)* expose real client info in stateless mode ([#1615](https://github.com/modelcontextprotocol/rust-sdk/pull/1615))
+- *(transport)* keep decoding after a skipped line in JsonRpcMessageCodec ([#1629](https://github.com/modelcontextprotocol/rust-sdk/pull/1629))
+- *(transport)* answer DELETE for an unknown session with 404 ([#1624](https://github.com/modelcontextprotocol/rust-sdk/pull/1624))
+- *(test)* make two tests pass on Windows ([#1618](https://github.com/modelcontextprotocol/rust-sdk/pull/1618))
+- *(test)* time out stalled stdio reads per line ([#1616](https://github.com/modelcontextprotocol/rust-sdk/pull/1616))
+- *(service)* log service start, not initialize ([#1617](https://github.com/modelcontextprotocol/rust-sdk/pull/1617))
+- *(service)* keep cancellation writes from blocking request timeouts ([#1531](https://github.com/modelcontextprotocol/rust-sdk/pull/1531))
+- *(transport)* compare integer Mcp-Param headers numerically ([#1593](https://github.com/modelcontextprotocol/rust-sdk/pull/1593))
+
+### Other
+
+- *(transport)* point the line-length error at TokioChildProcessBuilder::max_line_length too ([#1649](https://github.com/modelcontextprotocol/rust-sdk/pull/1649))
+- add rmcp-codemode to related projects ([#1632](https://github.com/modelcontextprotocol/rust-sdk/pull/1632))
+
+### Fixed
+
+- *(model)* accept integer bounds written in float form ([#1581](https://github.com/modelcontextprotocol/rust-sdk/issues/1581))
+
+## [3.13.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.12.1...rmcp-v3.13.0) - 2026-12-09
+
+### Added
+
+- *(transport)* add max_line_length to TokioChildProcessBuilder ([#1522](https://github.com/modelcontextprotocol/rust-sdk/pull/1522))
+
+### Fixed
+
+- *(transport)* make transports enable their role ([#1600](https://github.com/modelcontextprotocol/rust-sdk/pull/1600))
+- *(server)* reject unissued list cursors ([#1497](https://github.com/modelcontextprotocol/rust-sdk/pull/1497))
+- *(transport)* finish a message left in the sink when `SinkStreamTransport` closes ([#1574](https://github.com/modelcontextprotocol/rust-sdk/pull/1574))
+- *(handler)* keep RequestContext meta on extract ([#1583](https://github.com/modelcontextprotocol/rust-sdk/pull/1583))
+- *(server)* fail a task whose operation panics ([#1596](https://github.com/modelcontextprotocol/rust-sdk/pull/1596))
+- *(transport)* keep session with open GET stream ([#1598](https://github.com/modelcontextprotocol/rust-sdk/pull/1598))
+- *(server)* withdraw a task input request when its future is dropped ([#1588](https://github.com/modelcontextprotocol/rust-sdk/pull/1588))
+- *(transport)* replay only events after Last-Event-ID on resume ([#1578](https://github.com/modelcontextprotocol/rust-sdk/pull/1578))
+- *(transport)* honor retry policy and server retry interval on SSE stream errors ([#1572](https://github.com/modelcontextprotocol/rust-sdk/pull/1572))
+- *(auth)* preserve OAuthState on failed and wrong-state transitions ([#1586](https://github.com/modelcontextprotocol/rust-sdk/pull/1586))
+- *(service)* log request payloads at trace only ([#1562](https://github.com/modelcontextprotocol/rust-sdk/pull/1562))
+- *(transport)* fail pending requests promptly on oversized responses ([#1552](https://github.com/modelcontextprotocol/rust-sdk/pull/1552))
+- *(transport)* finish a stdio frame whose send future is dropped ([#1558](https://github.com/modelcontextprotocol/rust-sdk/pull/1558))
+- *(server)* reject setLevel outside legacy lifecycle ([#1563](https://github.com/modelcontextprotocol/rust-sdk/pull/1563))
+- *(transport)* make the session feature build with the server role ([#1559](https://github.com/modelcontextprotocol/rust-sdk/pull/1559))
+- *(model)* reject a number beyond f32 in f32 fields ([#1554](https://github.com/modelcontextprotocol/rust-sdk/pull/1554))
+- *(transport)* cache tool headers when draining SSE replies ([#1539](https://github.com/modelcontextprotocol/rust-sdk/pull/1539))
+- *(test)* accept flattened license symlinks ([#1537](https://github.com/modelcontextprotocol/rust-sdk/pull/1537))
+- *(service)* stop progress for a request once its cancellation is read ([#1549](https://github.com/modelcontextprotocol/rust-sdk/pull/1549))
+- *(rmcp)* reject null CallToolRequestParams fields and ignore pre-init cancellations ([#1532](https://github.com/modelcontextprotocol/rust-sdk/pull/1532))
+- *(model)* preserve choices for optional elicitation enums ([#1550](https://github.com/modelcontextprotocol/rust-sdk/pull/1550))
+- *(transport)* keep session alive while a request is in flight ([#1535](https://github.com/modelcontextprotocol/rust-sdk/pull/1535))
+- support targets without 64-bit atomics ([#1538](https://github.com/modelcontextprotocol/rust-sdk/pull/1538))
+
+### Other
+
+- *(client)* allow concurrent response cache lookups ([#1545](https://github.com/modelcontextprotocol/rust-sdk/pull/1545))
+- *(server)* remove locks from thread-local schema caches ([#1544](https://github.com/modelcontextprotocol/rust-sdk/pull/1544))
+
+### Changed
+
+- *(transport)* the service loop may now drop a `Transport::send` future before it completes while the session continues (a pending progress write of a request the peer cancelled); a transport must not leave a partial message on the wire when its send future is dropped ([#1549](https://github.com/modelcontextprotocol/rust-sdk/pull/1549))
+
+## [3.12.1](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.12.0...rmcp-v3.12.1) - 2026-12-02
+
+### Fixed
+
+- *(server)* validate requests served by Router ([#1536](https://github.com/modelcontextprotocol/rust-sdk/pull/1536))
+- *(transport)* keep the server SSE retry interval across reconnects ([#1519](https://github.com/modelcontextprotocol/rust-sdk/pull/1519))
+- *(server)* advertise Router capabilities in initialize and discover ([#1515](https://github.com/modelcontextprotocol/rust-sdk/pull/1515))
+- *(server)* tolerate a client notification during the bootstrap window ([#1506](https://github.com/modelcontextprotocol/rust-sdk/pull/1506))
+- *(model)* omit params instead of sending null in custom requests and notifications ([#1517](https://github.com/modelcontextprotocol/rust-sdk/pull/1517))
+- *(client)* do not serve stale cache on authoritative MCP errors ([#1521](https://github.com/modelcontextprotocol/rust-sdk/pull/1521))
+- *(transport)* reply to oversized stdio requests ([#1471](https://github.com/modelcontextprotocol/rust-sdk/pull/1471))
+- *(auth)* accept AS-granted scopes beyond the ID-JAG in EMA flow ([#1481](https://github.com/modelcontextprotocol/rust-sdk/pull/1481))
+- *(service)* keep peer messaging active during response drain ([#1524](https://github.com/modelcontextprotocol/rust-sdk/pull/1524))
+
+### Other
+
+- *(deps)* update process-wrap requirement from 10.0 to 11.0 ([#1542](https://github.com/modelcontextprotocol/rust-sdk/pull/1542))
+- rename the contribution guide to CONTRIBUTING.md ([#1526](https://github.com/modelcontextprotocol/rust-sdk/pull/1526))
+- *(deps)* update jsonwebtoken requirement from 11 to 12 ([#1541](https://github.com/modelcontextprotocol/rust-sdk/pull/1541))
+- *(rmcp)* cover _meta alongside custom and tool fields in ServerResult ([#1197](https://github.com/modelcontextprotocol/rust-sdk/pull/1197))
+- add rmcp-apps to the extending rmcp list ([#1502](https://github.com/modelcontextprotocol/rust-sdk/pull/1502))
+- mount Streamable HTTP examples with route_service ([#1490](https://github.com/modelcontextprotocol/rust-sdk/pull/1490))
+
 ## [3.12.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.11.0...rmcp-v3.12.0) - 2026-11-26
 
 ### Added

@@ -44,6 +44,14 @@ impl ServiceRole for RoleServer {
     type InitializeError = ServerInitializeError;
     const IS_CLIENT: bool = false;
 
+    fn peer_request_method(peer_request: &Self::PeerReq) -> Option<&str> {
+        Some(peer_request.method())
+    }
+
+    fn peer_notification_method(peer_notification: &Self::PeerNot) -> Option<&str> {
+        Some(peer_notification.method())
+    }
+
     fn peer_cancelled_params(notification: &Self::PeerNot) -> Option<&CancelledNotificationParam> {
         match notification {
             ClientNotification::CancelledNotification(notification) => Some(&notification.params),
@@ -53,6 +61,46 @@ impl ServiceRole for RoleServer {
 
     fn outbound_subscription_id(notification: &Self::Not) -> Option<RequestId> {
         notification.get_meta().subscription_id()
+    }
+
+    fn outbound_progress_token(notification: &Self::Not) -> Option<crate::model::ProgressToken> {
+        match notification {
+            ServerNotification::ProgressNotification(notification) => {
+                Some(notification.params.progress_token.clone())
+            }
+            ServerNotification::CustomNotification(notification) => {
+                super::custom_progress_token(notification)
+            }
+            _ => None,
+        }
+    }
+
+    fn validate_peer_request(peer_request: &Self::PeerReq) -> Result<(), ErrorData> {
+        use serde::Deserialize as _;
+
+        use crate::model::{CallToolRequestMethod, CallToolRequestParams, ConstString as _};
+
+        if let ClientRequest::CustomRequest(request) = peer_request
+            && request.method == CallToolRequestMethod::VALUE
+        {
+            let detail = match &request.params {
+                Some(params) => ["arguments", "inputResponses", "requestState"]
+                    .into_iter()
+                    .find(|&field| params.get(field) == Some(&serde_json::Value::Null))
+                    .map(|field| format!("null value not allowed for field `{field}`"))
+                    .or_else(|| {
+                        CallToolRequestParams::deserialize(params)
+                            .err()
+                            .map(|err| err.to_string())
+                    }),
+                None => Some("missing params object for tools/call".to_string()),
+            };
+            return Err(ErrorData::invalid_params(
+                "invalid parameters for tools/call",
+                detail.map(|message| serde_json::json!({ "detail": message })),
+            ));
+        }
+        Ok(())
     }
 
     fn enforce_outbound_request(peer: &Peer<Self>) -> Result<(), ServiceError> {
@@ -431,6 +479,8 @@ impl<S: Service<RoleServer>> ServiceExt<RoleServer> for S {
     }
 }
 
+/// Serves `service` over `transport`; see [`ServiceExt::serve`] for how startup
+/// waits and how to bound it.
 pub async fn serve_server<S, T, E, A>(
     service: S,
     transport: T,
@@ -457,6 +507,8 @@ where
         .ok_or_else(|| ServerInitializeError::ConnectionClosed(context.to_string()))
 }
 
+/// Like [`serve_server`], but cancelling `ct` ends startup with
+/// [`ServerInitializeError::Cancelled`] or shuts down the running service.
 pub async fn serve_server_with_ct<S, T, E, A>(
     service: S,
     transport: T,
@@ -691,6 +743,16 @@ where
                     VecDeque::from([ClientJsonRpcMessage::request(request, id)]),
                     ct,
                 ));
+            }
+            // Notifications carry no response obligation, and before the first
+            // request there is nothing for one to act on (no in-flight requests to
+            // cancel or report progress for), so drop it and keep waiting for the
+            // committing request instead of ending the session.
+            ClientJsonRpcMessage::Notification(notification) => {
+                tracing::debug!(
+                    notification = ?notification.notification,
+                    "dropping a client notification received before the first request"
+                );
             }
             other => {
                 return Err(ServerInitializeError::ExpectedInitializeRequest(Some(
@@ -1093,16 +1155,11 @@ impl Peer<RoleServer> {
         if let Some(client_info) = self.peer_info() {
             if let Some(elicit_capability) = &client_info.capabilities.elicitation {
                 let mut modes = HashSet::new();
-                // Backward compatibility: if neither form nor url is specified, assume form
-                if elicit_capability.form.is_none() && elicit_capability.url.is_none() {
+                if elicit_capability.supports_form() {
                     modes.insert(ElicitationMode::Form);
-                } else {
-                    if elicit_capability.form.is_some() {
-                        modes.insert(ElicitationMode::Form);
-                    }
-                    if elicit_capability.url.is_some() {
-                        modes.insert(ElicitationMode::Url);
-                    }
+                }
+                if elicit_capability.supports_url() {
+                    modes.insert(ElicitationMode::Url);
                 }
                 modes
             } else {

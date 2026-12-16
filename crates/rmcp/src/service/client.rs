@@ -11,6 +11,7 @@ use std::{
 
 use cache::CacheGeneration;
 pub use cache::{ClientCacheConfig, MAX_CLIENT_CACHE_TTL};
+use serde::de::DeserializeOwned;
 use thiserror::Error;
 
 use super::*;
@@ -20,28 +21,63 @@ use crate::{
         CallToolResult, CancelTaskParams, CancelTaskRequest, CancelledNotification,
         CancelledNotificationParam, ClientConfig, ClientJsonRpcMessage, ClientNotification,
         ClientRequest, ClientResult, CompleteRequest, CompleteRequestParams, CompleteResult,
-        CompletionContext, CompletionInfo, DEFAULT_LIST_ALL_MAX_PAGES, DEFAULT_MRTR_MAX_ROUNDS,
-        DiscoverRequest, DiscoverRequestParams, DiscoverResult, ErrorData, GetExtensions, GetMeta,
-        GetPromptRequest, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
-        GetSkillRequest, GetSkillRequestMethod, GetSkillRequestParams, GetSkillResult,
-        GetTaskParams, GetTaskRequest, GetTaskResult, InitializeRequest, InitializeRequestParams,
-        InitializedNotification, InputRequest, InputRequiredResult, InputResponses,
-        JsonRpcResponse, ListPromptsRequest, ListPromptsResult, ListResourceTemplatesRequest,
-        ListResourceTemplatesResult, ListResourcesRequest, ListResourcesResult, ListSkillsRequest,
-        ListSkillsRequestMethod, ListSkillsResult, ListToolsRequest, ListToolsResult, MetaObject,
-        NumberOrString, PaginatedRequestParams, PaginatedResult, ProgressNotification,
-        ProgressNotificationParam, ProtocolVersion, ReadResourceDirectoryRequest,
-        ReadResourceDirectoryRequestMethod, ReadResourceDirectoryRequestParams,
-        ReadResourceDirectoryResult, ReadResourceRequest, ReadResourceRequestParams,
-        ReadResourceResponse, ReadResourceResult, Reference, RequestId, RequestMetaObject,
-        RootsListChangedNotification, ServerJsonRpcMessage, ServerNotification, ServerPeerInfo,
-        ServerRequest, ServerResult, SetLevelRequest, SetLevelRequestParams, SubscribeRequest,
-        SubscribeRequestParams, SubscriptionFilter, SubscriptionsListenRequest,
+        CompletionContext, CompletionInfo, ConstString, DEFAULT_LIST_ALL_MAX_PAGES,
+        DEFAULT_MRTR_MAX_ROUNDS, DiscoverRequest, DiscoverRequestMethod, DiscoverRequestParams,
+        DiscoverResult, ErrorData, GetExtensions, GetMeta, GetPromptRequest,
+        GetPromptRequestParams, GetPromptResponse, GetPromptResult, GetSkillRequest,
+        GetSkillRequestMethod, GetSkillRequestParams, GetSkillResult, GetTaskParams,
+        GetTaskRequest, GetTaskResult, InitializeRequest, InitializeRequestParams,
+        InitializeResult, InitializeResultMethod, InitializedNotification, InputRequest,
+        InputRequiredResult, InputResponses, JsonRpcResponse, ListPromptsRequest,
+        ListPromptsRequestMethod, ListPromptsResult, ListResourceTemplatesRequest,
+        ListResourceTemplatesRequestMethod, ListResourceTemplatesResult, ListResourcesRequest,
+        ListResourcesRequestMethod, ListResourcesResult, ListSkillsRequest,
+        ListSkillsRequestMethod, ListSkillsResult, ListToolsRequest, ListToolsRequestMethod,
+        ListToolsResult, MetaObject, NumberOrString, PaginatedRequestParams, PaginatedResult,
+        ProgressNotification, ProgressNotificationParam, ProtocolVersion,
+        ReadResourceDirectoryRequest, ReadResourceDirectoryRequestMethod,
+        ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult, ReadResourceRequest,
+        ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Reference, RequestId,
+        RequestMetaObject, RootsListChangedNotification, ServerJsonRpcMessage, ServerNotification,
+        ServerPeerInfo, ServerRequest, ServerResult, SetLevelRequest, SetLevelRequestParams,
+        SubscribeRequest, SubscribeRequestParams, SubscriptionFilter, SubscriptionsListenRequest,
         SubscriptionsListenRequestParams, SubscriptionsListenResult, UnsubscribeRequest,
         UnsubscribeRequestParams, UpdateTaskParams, UpdateTaskRequest,
     },
     transport::DynamicTransportError,
 };
+
+/// Recover the error discarded by the untagged result enum using the type
+/// expected by this call. Only the fallback variant still has the original JSON.
+fn typed_result_decode_error<T: DeserializeOwned>(
+    result: &ServerResult,
+) -> Option<(String, serde_json::Error)> {
+    let ServerResult::CustomResult(custom) = result else {
+        return None;
+    };
+    let error = serde_path_to_error::deserialize::<_, T>(&custom.0).err()?;
+    let path = error.path();
+    let path = if path.iter().next().is_none() {
+        String::new()
+    } else {
+        path.to_string()
+    };
+    Some((path, error.into_inner()))
+}
+
+fn unexpected_typed_result<T: DeserializeOwned>(
+    method: &'static str,
+    result: ServerResult,
+) -> ServiceError {
+    match typed_result_decode_error::<T>(&result) {
+        Some((path, source)) => ServiceError::ResponseDecode {
+            method,
+            path,
+            source,
+        },
+        None => ServiceError::UnexpectedResponse,
+    }
+}
 
 /// Recovers a `tools/call` reply that omits `content`, which the untagged
 /// [`ServerResult`] decodes as one of these other variants.
@@ -80,6 +116,17 @@ pub enum ClientInitializeError {
 
     #[error("expect initialized result, but received: {0:?}")]
     ExpectedInitResult(Option<ServerResult>),
+
+    /// A fallback `CustomResult` could not be decoded as the expected startup result.
+    /// A result already decoded as a different known variant yields `ExpectedInitResult`.
+    #[error("invalid {method} result{}{path}: {source}", if path.is_empty() { "" } else { " at " })]
+    ResponseDecode {
+        method: &'static str,
+        /// An empty path indicates an error at the result root.
+        path: String,
+        #[source]
+        source: serde_json::Error,
+    },
 
     #[error("conflict initialized response id: expected {0}, got {1}")]
     ConflictInitResponseId(RequestId, RequestId),
@@ -123,9 +170,27 @@ pub enum ClientInitializeError {
         discover: Box<ClientInitializeError>,
         fallback: Box<ClientInitializeError>,
     },
+
+    #[error(
+        "Incoming response exceeded the maximum line length ({max_line_length} bytes); \
+         raise it with AsyncRwTransport::with_max_line_length \
+         (or TokioChildProcessBuilder::max_line_length for a child process)"
+    )]
+    ResponseTooLarge { max_line_length: usize },
 }
 
 impl ClientInitializeError {
+    fn unexpected_result<T: DeserializeOwned>(method: &'static str, result: ServerResult) -> Self {
+        match typed_result_decode_error::<T>(&result) {
+            Some((path, source)) => Self::ResponseDecode {
+                method,
+                path,
+                source,
+            },
+            None => Self::ExpectedInitResult(Some(result)),
+        }
+    }
+
     pub fn transport<T: Transport<RoleClient> + 'static>(
         error: T::Error,
         context: impl Into<Cow<'static, str>>,
@@ -249,12 +314,22 @@ where
                 }
                 return Err(match &error.id {
                     Some(id) if expected_id.matches_response_id(id) => {
-                        ClientInitializeError::JsonRpcError(error.error)
+                        if let Some(max_line_length) = error.error.oversized_message_limit() {
+                            ClientInitializeError::ResponseTooLarge { max_line_length }
+                        } else {
+                            ClientInitializeError::JsonRpcError(error.error)
+                        }
                     }
                     // Spec: error id is optional; a server that cannot read
                     // the request id omits it. The error is still a response
                     // to our request, so it remains available to the caller.
-                    None => ClientInitializeError::JsonRpcError(error.error),
+                    None => {
+                        if let Some(max_line_length) = error.error.oversized_message_limit() {
+                            ClientInitializeError::ResponseTooLarge { max_line_length }
+                        } else {
+                            ClientInitializeError::JsonRpcError(error.error)
+                        }
+                    }
                     Some(id) => ClientInitializeError::UncorrelatedErrorResponse {
                         expected: expected_id.clone(),
                         received: id.clone(),
@@ -266,7 +341,11 @@ where
                 let ServerNotification::LoggingMessageNotification(logging) =
                     &mut notification.notification
                 else {
-                    tracing::warn!(?notification, "Received unexpected message");
+                    tracing::warn!(
+                        method = notification.notification.method(),
+                        "Received unexpected message"
+                    );
+                    tracing::trace!(?notification, "unexpected message payload");
                     continue;
                 };
 
@@ -311,7 +390,10 @@ where
                 }
             }
             // Server SHOULD NOT send any other messages before handshake. We ignore them anyway
-            _ => tracing::warn!(?message, "Received unexpected message"),
+            _ => {
+                tracing::warn!("Received unexpected message");
+                tracing::trace!(?message, "unexpected message payload");
+            }
         }
     }
 }
@@ -345,6 +427,14 @@ impl ServiceRole for RoleClient {
     type InitializeError = ClientInitializeError;
     const IS_CLIENT: bool = true;
 
+    fn peer_request_method(peer_request: &Self::PeerReq) -> Option<&str> {
+        Some(peer_request.method())
+    }
+
+    fn peer_notification_method(peer_notification: &Self::PeerNot) -> Option<&str> {
+        Some(peer_notification.method())
+    }
+
     fn configure_direct_peer(peer: &Peer<Self>, info: &Self::Info) {
         let Some(server_info) = peer.peer_info() else {
             return;
@@ -362,6 +452,18 @@ impl ServiceRole for RoleClient {
     fn peer_cancelled_params(notification: &Self::PeerNot) -> Option<&CancelledNotificationParam> {
         match notification {
             ServerNotification::CancelledNotification(notification) => Some(&notification.params),
+            _ => None,
+        }
+    }
+
+    fn outbound_progress_token(notification: &Self::Not) -> Option<crate::model::ProgressToken> {
+        match notification {
+            ClientNotification::ProgressNotification(notification) => {
+                Some(notification.params.progress_token.clone())
+            }
+            ClientNotification::CustomNotification(notification) => {
+                super::custom_progress_token(notification)
+            }
             _ => None,
         }
     }
@@ -1045,8 +1147,26 @@ where
     .await?;
 
     let ServerResult::InitializeResult(initialize_result) = response else {
-        return Err(ClientInitializeError::ExpectedInitResult(Some(response)));
+        return Err(
+            ClientInitializeError::unexpected_result::<InitializeResult>(
+                InitializeResultMethod::VALUE,
+                response,
+            ),
+        );
     };
+    let requested_version = &client_info_for_meta.protocol_version;
+    let supported_versions = service.supported_protocol_versions();
+    let server_version = &initialize_result.protocol_version;
+    if server_version != requested_version && !supported_versions.contains(server_version) {
+        let mut client_supported = supported_versions.into_owned();
+        if !client_supported.contains(requested_version) {
+            client_supported.push(requested_version.clone());
+        }
+        return Err(ClientInitializeError::NoCompatibleProtocolVersion {
+            client_supported,
+            server_supported: vec![initialize_result.protocol_version],
+        });
+    }
     // A server may answer `initialize` with a version that has no handshake
     // (e.g. a client pinned past `NO_INITIALIZE` talking to a server that
     // honors it). From there the lifecycle lives in per-request `_meta`, so the
@@ -1146,7 +1266,10 @@ where
                 return Ok(DiscoverOutcome::Modern);
             }
             Ok(response) => {
-                return Err(ClientInitializeError::ExpectedInitResult(Some(response)));
+                return Err(ClientInitializeError::unexpected_result::<DiscoverResult>(
+                    DiscoverRequestMethod::VALUE,
+                    response,
+                ));
             }
             Err(ClientInitializeError::JsonRpcError(error))
                 if error.code == crate::model::ErrorCode::UNSUPPORTED_PROTOCOL_VERSION =>
@@ -1203,6 +1326,50 @@ const PROMPT_LIST_CACHE_PREFIX: &str = "prompts/list:";
 const RESOURCE_LIST_CACHE_PREFIX: &str = "resources/list:";
 const RESOURCE_TEMPLATE_LIST_CACHE_PREFIX: &str = "resources/templates/list:";
 const RESOURCE_READ_CACHE_PREFIX: &str = "resources/read:";
+
+fn is_auth_transport_error(error: &ServiceError) -> bool {
+    if error.is_authorization_required() {
+        return true;
+    }
+    #[cfg(feature = "transport-streamable-http-client")]
+    if error.auth_challenge().is_some() {
+        return true;
+    }
+    false
+}
+
+/// Returns whether `error` represents an availability failure for which a
+/// stale cached response may be served under `serve_stale_on_error`.
+///
+/// Authoritative server rejections (`McpError`), authorization failures
+/// (401/403 / OAuth challenges), protocol mismatches (`UnexpectedResponse`
+/// and `ResponseDecode`), and explicit cancellations (`Cancelled`) must
+/// propagate instead of being masked by stale data.
+fn is_stale_fallback_eligible(error: &ServiceError) -> bool {
+    match error {
+        ServiceError::TransportClosed | ServiceError::Timeout { .. } => true,
+        ServiceError::TransportSend(_) => !is_auth_transport_error(error),
+        ServiceError::McpError(_)
+        | ServiceError::UnexpectedResponse
+        | ServiceError::ResponseDecode { .. }
+        | ServiceError::Cancelled { .. }
+        | ServiceError::SubscriptionLagged { .. }
+        | ServiceError::InputRequiredRoundsExceeded { .. }
+        | ServiceError::ListPaginationExceeded { .. }
+        | ServiceError::ResponseTooLarge { .. } => false,
+    }
+}
+
+/// Returns whether `error` is an authoritative rejection that should drop the
+/// corresponding cached entry so a later transient transport failure cannot
+/// resurrect deleted or unauthorized data.
+fn should_invalidate_cache_on_error(error: &ServiceError) -> bool {
+    match error {
+        ServiceError::McpError(_) => true,
+        ServiceError::TransportSend(_) => is_auth_transport_error(error),
+        _ => false,
+    }
+}
 
 // Cache keys are built only from the request method plus the parameters that
 // affect the result (SEP-2549). Request `_meta` (progress tokens, trace
@@ -1451,8 +1618,9 @@ impl Peer<RoleClient> {
         let result = match result {
             Ok(result) => result,
             Err(error) => {
-                if let Some(ServerResult::DiscoverResult(result)) =
-                    self.stale_cached_response(&cache_key).await
+                if let Some(ServerResult::DiscoverResult(result)) = self
+                    .stale_cached_response_on_error(&cache_key, &error)
+                    .await
                 {
                     return Ok(result);
                 }
@@ -1473,6 +1641,20 @@ impl Peer<RoleClient> {
             }
             _ => Err(ServiceError::UnexpectedResponse),
         }
+    }
+
+    async fn stale_cached_response_on_error(
+        &self,
+        logical_key: &str,
+        error: &ServiceError,
+    ) -> Option<ServerResult> {
+        if is_stale_fallback_eligible(error) {
+            return self.stale_cached_response(logical_key).await;
+        }
+        if should_invalidate_cache_on_error(error) {
+            self.invalidate_cached_response(logical_key).await;
+        }
+        None
     }
 
     async fn cache_result(
@@ -1729,7 +1911,7 @@ impl Peer<RoleClient> {
             Err(error) => {
                 if let Some(key) = cache_key.as_deref()
                     && let Some(ServerResult::ReadResourceResult(result)) =
-                        self.stale_cached_response(key).await
+                        self.stale_cached_response_on_error(key, &error).await
                 {
                     return Ok(ReadResourceResponse::Complete(result));
                 }
@@ -1814,8 +1996,9 @@ impl Peer<RoleClient> {
                     self.invalidate_prompt_cache().await;
                     return Err(error);
                 }
-                if let Some(ServerResult::ListPromptsResult(result)) =
-                    self.stale_cached_response(&cache_key).await
+                if let Some(ServerResult::ListPromptsResult(result)) = self
+                    .stale_cached_response_on_error(&cache_key, &error)
+                    .await
                 {
                     return Ok(result);
                 }
@@ -1834,7 +2017,10 @@ impl Peer<RoleClient> {
                 .await;
                 Ok(result)
             }
-            _ => Err(ServiceError::UnexpectedResponse),
+            result => Err(unexpected_typed_result::<ListPromptsResult>(
+                ListPromptsRequestMethod::VALUE,
+                result,
+            )),
         }
     }
 
@@ -1867,8 +2053,9 @@ impl Peer<RoleClient> {
                         .await;
                     return Err(error);
                 }
-                if let Some(ServerResult::ListResourcesResult(result)) =
-                    self.stale_cached_response(&cache_key).await
+                if let Some(ServerResult::ListResourcesResult(result)) = self
+                    .stale_cached_response_on_error(&cache_key, &error)
+                    .await
                 {
                     return Ok(result);
                 }
@@ -1887,7 +2074,10 @@ impl Peer<RoleClient> {
                 .await;
                 Ok(result)
             }
-            _ => Err(ServiceError::UnexpectedResponse),
+            result => Err(unexpected_typed_result::<ListResourcesResult>(
+                ListResourcesRequestMethod::VALUE,
+                result,
+            )),
         }
     }
 
@@ -1920,8 +2110,9 @@ impl Peer<RoleClient> {
                         .await;
                     return Err(error);
                 }
-                if let Some(ServerResult::ListResourceTemplatesResult(result)) =
-                    self.stale_cached_response(&cache_key).await
+                if let Some(ServerResult::ListResourceTemplatesResult(result)) = self
+                    .stale_cached_response_on_error(&cache_key, &error)
+                    .await
                 {
                     return Ok(result);
                 }
@@ -1940,7 +2131,10 @@ impl Peer<RoleClient> {
                 .await;
                 Ok(result)
             }
-            _ => Err(ServiceError::UnexpectedResponse),
+            result => Err(unexpected_typed_result::<ListResourceTemplatesResult>(
+                ListResourceTemplatesRequestMethod::VALUE,
+                result,
+            )),
         }
     }
 
@@ -1979,8 +2173,9 @@ impl Peer<RoleClient> {
                     self.invalidate_tool_cache().await;
                     return Err(error);
                 }
-                if let Some(ServerResult::ListToolsResult(result)) =
-                    self.stale_cached_response(&cache_key).await
+                if let Some(ServerResult::ListToolsResult(result)) = self
+                    .stale_cached_response_on_error(&cache_key, &error)
+                    .await
                 {
                     return Ok(result);
                 }
@@ -1999,7 +2194,10 @@ impl Peer<RoleClient> {
                 .await;
                 Ok(result)
             }
-            _ => Err(ServiceError::UnexpectedResponse),
+            result => Err(unexpected_typed_result::<ListToolsResult>(
+                ListToolsRequestMethod::VALUE,
+                result,
+            )),
         }
     }
 
@@ -2381,12 +2579,12 @@ where
         max_rounds: usize,
     ) -> Result<CallToolResult, ServiceError> {
         let mut state_only_rounds = 0usize;
-        for _round in 0..max_rounds {
+        for round in 0..max_rounds {
             match self.peer.call_tool_once(params.clone()).await? {
                 CallToolResponse::Complete(result) => return Ok(result),
                 CallToolResponse::InputRequired(result) => {
                     let (input_responses, request_state) = self
-                        .prepare_input_required_retry(result, &mut state_only_rounds)
+                        .prepare_mrtr_retry(result, &mut state_only_rounds, round, max_rounds)
                         .await?;
                     params.input_responses = input_responses;
                     params.request_state = request_state;
@@ -2430,12 +2628,12 @@ where
         max_rounds: usize,
     ) -> Result<GetPromptResult, ServiceError> {
         let mut state_only_rounds = 0usize;
-        for _round in 0..max_rounds {
+        for round in 0..max_rounds {
             match self.peer.get_prompt_once(params.clone()).await? {
                 GetPromptResponse::Complete(result) => return Ok(result),
                 GetPromptResponse::InputRequired(result) => {
                     let (input_responses, request_state) = self
-                        .prepare_input_required_retry(result, &mut state_only_rounds)
+                        .prepare_mrtr_retry(result, &mut state_only_rounds, round, max_rounds)
                         .await?;
                     params.input_responses = input_responses;
                     params.request_state = request_state;
@@ -2476,12 +2674,12 @@ where
         max_rounds: usize,
     ) -> Result<ReadResourceResult, ServiceError> {
         let mut state_only_rounds = 0usize;
-        for _round in 0..max_rounds {
+        for round in 0..max_rounds {
             match self.peer.read_resource_once(params.clone()).await? {
                 ReadResourceResponse::Complete(result) => return Ok(result),
                 ReadResourceResponse::InputRequired(result) => {
                     let (input_responses, request_state) = self
-                        .prepare_input_required_retry(result, &mut state_only_rounds)
+                        .prepare_mrtr_retry(result, &mut state_only_rounds, round, max_rounds)
                         .await?;
                     params.input_responses = input_responses;
                     params.request_state = request_state;
@@ -2491,10 +2689,12 @@ where
         Err(ServiceError::InputRequiredRoundsExceeded { max_rounds })
     }
 
-    async fn prepare_input_required_retry(
+    async fn prepare_mrtr_retry(
         &self,
         result: InputRequiredResult,
         state_only_rounds: &mut usize,
+        round: usize,
+        max_rounds: usize,
     ) -> Result<(Option<InputResponses>, Option<String>), ServiceError> {
         let had_input_requests = result
             .input_requests
@@ -2502,6 +2702,9 @@ where
             .is_some_and(|requests| !requests.is_empty());
         if !had_input_requests && result.request_state.is_none() {
             return Err(ServiceError::UnexpectedResponse);
+        }
+        if round + 1 == max_rounds {
+            return Err(ServiceError::InputRequiredRoundsExceeded { max_rounds });
         }
 
         let responses = self
@@ -2952,6 +3155,36 @@ mod tests {
             },
             expected
         );
+    }
+
+    #[tokio::test]
+    async fn cache_hit_and_miss_can_share_a_read_lock() {
+        use std::{pin::pin, task::Poll};
+
+        let peer = disconnected_peer();
+        peer.set_response_cache_config(
+            ClientCacheConfig::default().with_serve_stale_on_error(false),
+        )
+        .await;
+        let key = list_response_cache_key(TOOL_LIST_CACHE_PREFIX, &None);
+        let result = tools_result(Some(60_000), Some(CacheScope::Public));
+        peer.cache_response(
+            key.clone(),
+            ServerResult::ListToolsResult(result.clone()),
+            result.ttl_ms,
+            result.cache_scope,
+        )
+        .await;
+
+        let _read_guard = peer.response_cache.read().await;
+        assert!(matches!(
+            futures::poll!(pin!(peer.cached_response(&key))),
+            Poll::Ready(Some(ServerResult::ListToolsResult(_)))
+        ));
+        assert!(matches!(
+            futures::poll!(pin!(peer.cached_response("missing"))),
+            Poll::Ready(None)
+        ));
     }
 
     #[tokio::test]
@@ -3464,5 +3697,64 @@ mod list_page_cap_tests {
         .await
         .expect("finishing exactly on the last allowed page must succeed");
         assert_eq!(result.items.len(), 2);
+    }
+
+    #[test]
+    fn stale_fallback_predicate_only_allows_availability_failures() {
+        assert!(is_stale_fallback_eligible(&ServiceError::TransportClosed));
+        assert!(is_stale_fallback_eligible(&ServiceError::Timeout {
+            timeout: std::time::Duration::from_secs(1),
+        }));
+        let generic_transport = ServiceError::TransportSend(DynamicTransportError::from_parts(
+            "test-transport",
+            std::any::TypeId::of::<()>(),
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "connection reset",
+            )),
+        ));
+        assert!(is_stale_fallback_eligible(&generic_transport));
+        assert!(!should_invalidate_cache_on_error(&generic_transport));
+
+        let mcp_err = ServiceError::McpError(ErrorData::resource_not_found("missing", None));
+        assert!(!is_stale_fallback_eligible(&mcp_err));
+        assert!(should_invalidate_cache_on_error(&mcp_err));
+
+        assert!(!is_stale_fallback_eligible(
+            &ServiceError::UnexpectedResponse
+        ));
+        assert!(!should_invalidate_cache_on_error(
+            &ServiceError::UnexpectedResponse
+        ));
+
+        let cancelled = ServiceError::Cancelled { reason: None };
+        assert!(!is_stale_fallback_eligible(&cancelled));
+        assert!(!should_invalidate_cache_on_error(&cancelled));
+
+        #[cfg(feature = "transport-streamable-http-client")]
+        {
+            use crate::transport::streamable_http_client::{
+                AuthRequiredError, InsufficientScopeError,
+            };
+
+            let err_401 = ServiceError::TransportSend(DynamicTransportError::from_parts(
+                "http",
+                std::any::TypeId::of::<()>(),
+                Box::new(AuthRequiredError::new("Bearer".to_string())),
+            ));
+            assert!(!is_stale_fallback_eligible(&err_401));
+            assert!(should_invalidate_cache_on_error(&err_401));
+
+            let err_403 = ServiceError::TransportSend(DynamicTransportError::from_parts(
+                "http",
+                std::any::TypeId::of::<()>(),
+                Box::new(InsufficientScopeError::new(
+                    "Bearer error=\"insufficient_scope\"".to_string(),
+                    Some("read".to_string()),
+                )),
+            ));
+            assert!(!is_stale_fallback_eligible(&err_403));
+            assert!(should_invalidate_cache_on_error(&err_403));
+        }
     }
 }

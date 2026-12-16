@@ -171,6 +171,13 @@ during startup, use `serve_with_ct()` with a `CancellationToken`. Tokio's stdin
 uses a blocking read that cannot be cancelled, so runtime shutdown may still wait
 for input or EOF; see [Tokio's stdin documentation](https://docs.rs/tokio/latest/tokio/io/fn.stdin.html).
 
+`serve()` puts no limit on the startup wait. A client can keep it pending by
+sending only requests that establish no lifecycle, such as `ping`. If the server
+accepts connections from peers you do not trust, wrap the call in
+`tokio::time::timeout`, or start it with `serve_with_ct()` and cancel that token;
+both drop the transport. Streamable HTTP creates a session only for an
+`initialize` request, so this wait does not arise there.
+
 For example, build the counter server from the repository root, then let the
 MCP Inspector CLI launch it and list its tools:
 
@@ -836,12 +843,24 @@ match action {
 ### Client-side
 
 Implement `ClientHandler::create_elicitation()`, matching on the request variant
-to handle form vs. URL mode:
+to handle form vs. URL mode. Declare the modes you support in `get_info()`
+(`ClientCapabilities::elicitation`): requests for an undeclared mode are rejected
+with `-32602` before your handler runs.
 
 ```rust,ignore
 use rmcp::{ClientHandler, model::*, service::{RequestContext, RoleClient}};
 
 impl ClientHandler for MyClient {
+    fn get_info(&self) -> ClientConfig {
+        let mut info = ClientConfig::default();
+        info.capabilities.elicitation = Some(
+            ElicitationCapability::new()
+                .with_form(FormElicitationCapability::new())
+                .with_url(UrlElicitationCapability::new()),
+        );
+        info
+    }
+
     async fn create_elicitation(
         &self,
         request: ElicitRequestParams,
@@ -1882,6 +1901,7 @@ See [Oauth_support](docs/OAUTH_SUPPORT.md) for details.
 
 - [rmcp-actix-web](https://gitlab.com/lx-industries/rmcp-actix-web) - An `actix_web` backend for `rmcp`
 - [rmcp-apps](https://gitlab.com/lx-industries/rmcp-apps) - Typed MCP Apps extension (`io.modelcontextprotocol/ui`) for `rmcp`
+- [rmcp-codemode](https://github.com/driftcell/rmcp-codemode) - Code Mode middleware for `rmcp` with BM25F tool search, `.d.ts` generation, and sandboxed QuickJS execution
 - [rmcp-openapi](https://gitlab.com/lx-industries/rmcp-openapi) - Transform OpenAPI definition endpoints into MCP tools
 
 ### Built with `rmcp`
@@ -1909,15 +1929,15 @@ See [Oauth_support](docs/OAUTH_SUPPORT.md) for details.
 
 ## Development
 
-### Tips for Contributors
+### Contributing
 
-See [docs/CONTRIBUTE.MD](docs/CONTRIBUTE.MD) to get some tips for contributing.
+See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for the contributing guide.
 
 ### Triage
 
 New issues and pull requests are labeled by an automated pass and then assigned to
 the maintainer on weekly rotation, who owns the final call. See
-[docs/CONTRIBUTE.MD](docs/CONTRIBUTE.MD#triage) for the rotation and the response-time
+[docs/CONTRIBUTING.md](docs/CONTRIBUTING.md#triage) for the rotation and the response-time
 expectations.
 
 ### Using Dev Container

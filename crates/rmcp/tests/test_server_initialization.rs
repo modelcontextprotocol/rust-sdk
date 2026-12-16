@@ -11,9 +11,10 @@ use rmcp::{
         ClientJsonRpcMessage, DiscoverResult, ProtocolVersion, ServerCapabilities, ServerConfig,
         ServerJsonRpcMessage, ServerResult,
     },
-    service::RequestContext,
+    service::{RequestContext, ServerInitializeError},
     transport::{IntoTransport, Transport},
 };
+use tokio_util::sync::CancellationToken;
 
 fn msg(raw: &str) -> ClientJsonRpcMessage {
     serde_json::from_str(raw).expect("invalid test message JSON")
@@ -677,4 +678,128 @@ async fn server_init_buffers_multiple_requests_before_initialized() {
         "server should initialize successfully with multiple buffered messages"
     );
     result.unwrap().cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn pre_init_cancelled_notification_is_ignored_and_server_continues() {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server_handle =
+        tokio::spawn(async move { TestServer::new().serve(server_transport).await });
+    let mut client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+
+    // 1) Cancellation before any request (unknown request id) must be ignored.
+    client
+        .send(msg(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":99}}"#,
+        ))
+        .await
+        .unwrap();
+
+    // 2) server/discover followed by cancellation of that discover request must also be ignored.
+    client
+        .send(discover_request(1, "2026-07-28", true))
+        .await
+        .unwrap();
+    let discover_resp = client.receive().await.unwrap();
+    assert!(
+        matches!(discover_resp, ServerJsonRpcMessage::Response(_)),
+        "expected discover response, got: {discover_resp:?}"
+    );
+    client
+        .send(msg(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
+        ))
+        .await
+        .unwrap();
+
+    // Subsequent standard initialize must still succeed cleanly.
+    client
+        .send(msg(r#"{
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "0.0.1" }
+            }
+        }"#))
+        .await
+        .unwrap();
+    let init_resp = client.receive().await.unwrap();
+    assert!(
+        matches!(
+            init_resp,
+            ServerJsonRpcMessage::Response(ref r)
+                if matches!(r.result, ServerResult::InitializeResult(_))
+        ),
+        "expected InitializeResult after pre-init cancellations, got: {init_resp:?}"
+    );
+    client.send(initialized_notification()).await.unwrap();
+
+    let service = server_handle
+        .await
+        .unwrap()
+        .expect("server should remain running and complete initialization");
+    service.cancel().await.unwrap();
+}
+
+const STARTUP_DEADLINE: Duration = Duration::from_millis(50);
+
+/// Never selects a lifecycle: answers every pong with another ping until the
+/// server hangs up.
+async fn ping_until_disconnected(mut client: impl Transport<rmcp::RoleClient>) {
+    for id in 0.. {
+        if client.send(ping_request(id)).await.is_err() || client.receive().await.is_none() {
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn startup_deadline_elapses_while_client_only_pings() {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+    tokio::spawn(ping_until_disconnected(client));
+
+    let startup =
+        tokio::time::timeout(STARTUP_DEADLINE, TestServer::new().serve(server_transport)).await;
+
+    assert!(
+        startup.is_err(),
+        "a client that only pings must not outlast the startup deadline"
+    );
+}
+
+#[tokio::test]
+async fn abandoning_startup_disconnects_client() {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+    let pinger = tokio::spawn(ping_until_disconnected(client));
+
+    let _elapsed =
+        tokio::time::timeout(STARTUP_DEADLINE, TestServer::new().serve(server_transport)).await;
+
+    let disconnected = tokio::time::timeout(Duration::from_secs(5), pinger).await;
+    assert!(
+        disconnected.is_ok(),
+        "the client should see the transport close once startup is abandoned"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_startup_token_ends_bootstrap_after_pre_init_ping() {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let ct = CancellationToken::new();
+    let startup = tokio::spawn(TestServer::new().serve_with_ct(server_transport, ct.clone()));
+    let mut client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+    client.send(ping_request(1)).await.unwrap();
+    let _pong = client.receive().await.unwrap();
+
+    ct.cancel();
+
+    assert!(matches!(
+        startup.await.unwrap(),
+        Err(ServerInitializeError::Cancelled)
+    ));
 }

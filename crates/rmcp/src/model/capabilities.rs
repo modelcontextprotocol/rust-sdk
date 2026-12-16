@@ -144,6 +144,16 @@ impl ElicitationCapability {
         self.url = Some(url);
         self
     }
+
+    /// Whether form mode is declared. An empty object means form mode only.
+    pub fn supports_form(&self) -> bool {
+        self.form.is_some() || self.url.is_none()
+    }
+
+    /// Whether URL mode is declared.
+    pub fn supports_url(&self) -> bool {
+        self.url.is_some()
+    }
 }
 
 /// Sampling capability with optional sub-capabilities (SEP-1577).

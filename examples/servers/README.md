@@ -50,7 +50,7 @@ A working MCP server demonstrating elicitation for user name collection.
 - `context.peer.elicit::<T>()` API usage
 - Type-safe elicitation with `elicit_safe!` macro
 - JSON Schema validation with schemars
-- Tools: `greet_user` (collects name), `reset_name` (clears stored name)
+- Tools: `greet_user` (collects name), `reset_name` (clears stored name), `secure_tool_call` (URL-mode elicitation via `context.peer.elicit_url()`)
 
 ### Elicitation with Enum Inference config (`elicitation_enum_inference.rs`)
 

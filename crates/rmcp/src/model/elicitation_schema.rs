@@ -107,11 +107,19 @@ pub struct StringSchema {
     pub description: Option<Cow<'static, str>>,
 
     /// Minimum string length
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_impl::json_integer::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub min_length: Option<u32>,
 
     /// Maximum string length
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_impl::json_integer::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_length: Option<u32>,
 
     /// String format - limited to: "email", "uri", "date", "date-time"
@@ -374,15 +382,27 @@ pub struct IntegerSchema {
     pub description: Option<Cow<'static, str>>,
 
     /// Minimum value (inclusive)
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_impl::json_integer::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub minimum: Option<i64>,
 
     /// Maximum value (inclusive)
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_impl::json_integer::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub maximum: Option<i64>,
 
     /// Default value
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_impl::json_integer::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub default: Option<i64>,
 }
 
@@ -685,9 +705,17 @@ pub struct UntitledMultiSelectEnumSchema {
     pub title: Option<Cow<'static, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<Cow<'static, str>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_impl::json_integer::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub min_items: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_impl::json_integer::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_items: Option<u64>,
     pub items: UntitledItems,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -706,9 +734,17 @@ pub struct TitledMultiSelectEnumSchema {
     pub title: Option<Cow<'static, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<Cow<'static, str>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_impl::json_integer::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub min_items: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_impl::json_integer::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_items: Option<u64>,
     pub items: TitledItems,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1264,6 +1300,41 @@ impl<'de> Deserialize<'de> for ElicitationSchema {
     }
 }
 
+#[cfg(feature = "schemars")]
+fn strip_nullable_properties(schema: &mut crate::model::JsonObject) {
+    use serde_json::Value;
+
+    let Some(Value::Object(properties)) = schema.get_mut("properties") else {
+        return;
+    };
+
+    for property in properties.values_mut().filter_map(Value::as_object_mut) {
+        // Schemars can include JSON null as a choice for Option<Enum>.
+        // MCP form enums have string choices and use required to express optionality.
+        if let Some(Value::Array(choices)) = property.get_mut("enum")
+            && !choices.is_empty()
+        {
+            choices.retain(|choice| !choice.is_null());
+            if choices.is_empty() {
+                property.remove("enum");
+            }
+        }
+
+        if let Some(kind) = property.get_mut("type")
+            && let Value::Array(types) = kind
+        {
+            let mut non_null = types.iter().filter(|value| value.as_str() != Some("null"));
+            if let (Some(single), None) = (non_null.next(), non_null.next())
+                && single.is_string()
+            {
+                *kind = single.clone();
+            }
+        }
+
+        property.remove("nullable");
+    }
+}
+
 impl ElicitationSchema {
     /// Create a new elicitation schema with the given properties
     pub fn new(properties: BTreeMap<String, PrimitiveSchemaDefinition>) -> Self {
@@ -1304,7 +1375,7 @@ impl ElicitationSchema {
     /// Generate an ElicitationSchema from a Rust type that implements JsonSchema
     ///
     /// This is a convenience method that combines schema generation and conversion.
-    /// It uses the same schema generation settings as the rest of the MCP SDK.
+    /// Generated nullable properties are adapted to the MCP form schema.
     ///
     /// # Example
     ///
@@ -1339,7 +1410,10 @@ impl ElicitationSchema {
         let schema = generator.into_root_schema_for::<T>();
         let object = serde_json::to_value(schema).expect("failed to serialize schema");
         match object {
-            serde_json::Value::Object(object) => Self::from_json_schema(object),
+            serde_json::Value::Object(mut object) => {
+                strip_nullable_properties(&mut object);
+                Self::from_json_schema(object)
+            }
             _ => panic!(
                 "Schema serialization produced non-object value: expected JSON object but got {:?}",
                 object
@@ -1820,6 +1894,73 @@ mod tests {
 
     fn integer_schema_json() -> serde_json::Value {
         serde_json::to_value(IntegerSchema::new().range(0, 150)).unwrap()
+    }
+
+    #[rstest]
+    #[case::float_form(r#"{"type":"integer","minimum":0.0,"maximum":100.0,"default":5.0}"#)]
+    #[case::exponent_form(r#"{"type":"integer","minimum":0,"maximum":1e2,"default":5}"#)]
+    fn integer_schema_accepts_integers_in_float_form(#[case] raw: &str) {
+        let PrimitiveSchemaDefinition::Integer(schema) = serde_json::from_str(raw).unwrap() else {
+            panic!("expected an integer schema");
+        };
+        assert_eq!(
+            (schema.minimum, schema.maximum, schema.default),
+            (Some(0), Some(100), Some(5))
+        );
+    }
+
+    #[test]
+    fn length_and_item_bounds_accept_integers_in_float_form() {
+        let string: StringSchema =
+            serde_json::from_value(json!({"type": "string", "minLength": 1.0, "maxLength": 1e1}))
+                .unwrap();
+        assert_eq!((string.min_length, string.max_length), (Some(1), Some(10)));
+
+        let untitled: UntitledMultiSelectEnumSchema = serde_json::from_value(json!({
+            "type": "array",
+            "minItems": 1.0,
+            "maxItems": 2.0,
+            "items": {"type": "string", "enum": ["a", "b"]}
+        }))
+        .unwrap();
+        assert_eq!((untitled.min_items, untitled.max_items), (Some(1), Some(2)));
+
+        let titled: TitledMultiSelectEnumSchema = serde_json::from_value(json!({
+            "type": "array",
+            "minItems": 1.0,
+            "maxItems": 2.0,
+            "items": {"anyOf": [{"const": "a", "title": "A"}, {"const": "b", "title": "B"}]}
+        }))
+        .unwrap();
+        assert_eq!((titled.min_items, titled.max_items), (Some(1), Some(2)));
+    }
+
+    #[rstest]
+    #[case::integer(r#"{"type":"integer","minimum":0,"maximum":150.0}"#)]
+    #[case::string(r#"{"type":"string","minLength":1.0,"maxLength":10}"#)]
+    #[case::titled_multi_select(
+        r#"{"type":"array","minItems":1.0,"maxItems":5.0,"items":{"anyOf":[{"const":"a","title":"A"}]}}"#
+    )]
+    fn primitive_schema_reads_float_form_bounds_like_integer_form(#[case] raw: &str) {
+        let float_form: PrimitiveSchemaDefinition = serde_json::from_str(raw).unwrap();
+        let integer_form: PrimitiveSchemaDefinition =
+            serde_json::from_str(&raw.replace(".0", "")).unwrap();
+        assert_eq!(float_form, integer_form);
+    }
+
+    #[rstest]
+    #[case::fractional(json!({"type": "integer", "maximum": 99.5}))]
+    #[case::above_2_pow_53(json!({"type": "integer", "maximum": 1e300}))]
+    #[case::negative_length(json!({"type": "string", "minLength": -1}))]
+    fn non_integral_or_out_of_range_bounds_are_rejected(#[case] value: serde_json::Value) {
+        let result = serde_json::from_value::<PrimitiveSchemaDefinition>(value);
+        assert!(result.is_err(), "{result:?}");
+    }
+
+    #[test]
+    fn integer_schema_without_bounds_still_deserializes() {
+        let schema: IntegerSchema = serde_json::from_value(json!({"type": "integer"})).unwrap();
+        assert_eq!(schema, IntegerSchema::new());
     }
 
     fn boolean_schema_json() -> serde_json::Value {
@@ -2418,6 +2559,7 @@ mod tests {
         use serde::{Deserialize, Serialize};
         use serde_json::json;
 
+        use super::super::strip_nullable_properties;
         use crate::model::ElicitationSchema;
 
         #[derive(Debug, Serialize, Deserialize, JsonSchema, Default)]
@@ -2437,6 +2579,54 @@ mod tests {
             First,
             Second,
             Third,
+        }
+
+        #[test]
+        fn optional_enum_inference_preserves_choices() -> Result<()> {
+            #[derive(JsonSchema)]
+            #[allow(dead_code)]
+            struct Form {
+                optional_choice: Option<UntitledEnum>,
+                required_choice: UntitledEnum,
+                note: Option<String>,
+                score: Option<f64>,
+            }
+
+            let schema = serde_json::to_value(ElicitationSchema::from_type::<Form>()?)?;
+            let choice = json!({"type": "string", "enum": ["First", "Second", "Third"]});
+
+            assert_eq!(schema["properties"]["optional_choice"], choice);
+            assert_eq!(schema["properties"]["required_choice"], choice);
+            assert_eq!(schema["properties"]["note"], json!({"type": "string"}));
+            assert_eq!(schema["properties"]["score"], json!({"type": "number"}));
+            assert_eq!(schema["required"], json!(["required_choice"]));
+            Ok(())
+        }
+
+        #[test]
+        fn generated_property_normalization_handles_nullable_types() {
+            let mut schema = json!({
+                "properties": {
+                    "choice": {"type": ["null", "string"], "enum": [null, "null", "First"]},
+                    "note": {"type": ["string", "null"], "enum": [null], "nullable": true},
+                    "union": {"type": ["string", "number", "null"]},
+                }
+            });
+            strip_nullable_properties(schema.as_object_mut().unwrap());
+
+            assert_eq!(
+                schema["properties"]["choice"],
+                json!({
+                    "type": "string", "enum": ["null", "First"]
+                })
+            );
+            assert_eq!(schema["properties"]["note"], json!({"type": "string"}));
+            assert_eq!(
+                schema["properties"]["union"],
+                json!({
+                    "type": ["string", "number", "null"]
+                })
+            );
         }
 
         fn default_untitled_multi_select() -> Vec<UntitledEnum> {
