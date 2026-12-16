@@ -411,6 +411,21 @@ macro_rules! server_handler_methods {
             std::future::ready(Ok(()))
         }
         // handle requests
+        /// Handle the `initialize` request.
+        ///
+        /// Nothing sent through `context.peer` reaches the client before the
+        /// response returned here, so the peer behaves differently until this
+        /// returns:
+        ///
+        /// - A notification sent through `context.peer` is queued and written
+        ///   right after the `InitializeResult`. `Ok` means it was queued, not
+        ///   yet sent.
+        /// - Queued notifications are dropped if this returns an error.
+        /// - A request sent through the peer fails at once with
+        ///   [`ServiceError::McpError`](crate::ServiceError::McpError) carrying
+        ///   [`ErrorCode::INVALID_REQUEST`], including one sent by a task spawned
+        ///   here. Send requests after initialization, for example from
+        ///   [`Self::on_initialized`].
         fn initialize(
             &self,
             request: InitializeRequestParams,

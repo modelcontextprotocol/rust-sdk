@@ -1750,6 +1750,7 @@ where
         peer,
         peer_rx,
         VecDeque::new(),
+        false,
         ct,
     )
 }
@@ -1789,6 +1790,7 @@ fn serve_inner<R, S, T>(
     peer: Peer<R>,
     mut peer_rx: tokio::sync::mpsc::Receiver<PeerSinkMessage<R>>,
     initial_messages: VecDeque<RxJsonRpcMessage<R>>,
+    input_ended: bool,
     ct: CancellationToken,
 ) -> RunningService<R, S>
 where
@@ -1877,6 +1879,9 @@ where
             }
             let evt = if let Some(m) = batch_messages.pop_front() {
                 Event::PeerMessage(m)
+            } else if input_ended && draining.is_none() {
+                tracing::info!("input stream terminated");
+                Event::Quit(QuitReason::Closed, Duration::from_secs(5))
             } else {
                 tokio::select! {
                     m = sink_proxy_rx.recv(), if !sink_proxy_rx.is_closed() || !sink_proxy_rx.is_empty() => {
@@ -2881,6 +2886,7 @@ mod request_timeout_tests {
                                     peer.clone(),
                                     outbound.take().unwrap(),
                                     Default::default(),
+                                    false,
                                     CancellationToken::new(),
                                 ));
                                 let mut line = String::new();
@@ -2936,6 +2942,7 @@ mod request_timeout_tests {
                                     peer.clone(),
                                     outbound.take().unwrap(),
                                     Default::default(),
+                                    false,
                                     CancellationToken::new(),
                                 ));
                                 let mut line = String::new();
@@ -3013,6 +3020,7 @@ mod request_timeout_tests {
                     peer,
                     outbound,
                     Default::default(),
+                    false,
                     CancellationToken::new(),
                 );
                 let mut remote = BufReader::new(remote);
