@@ -52,6 +52,9 @@ pub(super) fn terminal(error: &EventsError) -> bool {
 pub struct EventDescriptor {
     /// Event type name.
     pub name: String,
+    /// Optional human-readable name for display. Clients show `name` when it is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// Human-readable description, empty when omitted by the peer.
     #[serde(default)]
     pub description: String,
@@ -78,12 +81,19 @@ impl EventDescriptor {
     ) -> Self {
         Self {
             name: name.into(),
+            title: None,
             description: description.into(),
             delivery,
             input_schema,
             payload_schema,
             meta: None,
         }
+    }
+
+    /// Set the display title. Replacing a descriptor with a new title changes the catalog.
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
     }
 }
 
@@ -497,6 +507,42 @@ impl From<ErrorData> for EventsError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn descriptor_title_is_optional_on_the_wire() {
+        let descriptor = EventDescriptor::new(
+            "email.received",
+            "",
+            vec![DeliveryMode::Poll],
+            Default::default(),
+            Default::default(),
+        );
+        assert!(
+            serde_json::to_value(&descriptor)
+                .unwrap()
+                .get("title")
+                .is_none()
+        );
+        let titled = serde_json::to_value(descriptor.with_title("Email received")).unwrap();
+        assert_eq!(titled["title"], "Email received");
+        let read: EventDescriptor = serde_json::from_value(json!({
+            "name": "email.received",
+            "title": "Email received",
+            "delivery": ["poll"],
+            "inputSchema": {},
+            "payloadSchema": {}
+        }))
+        .unwrap();
+        assert_eq!(read.title.as_deref(), Some("Email received"));
+        let untitled: EventDescriptor = serde_json::from_value(json!({
+            "name": "email.received",
+            "delivery": ["poll"],
+            "inputSchema": {},
+            "payloadSchema": {}
+        }))
+        .unwrap();
+        assert!(untitled.title.is_none());
+    }
 
     #[test]
     fn cursor_defaults_and_completion() {

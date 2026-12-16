@@ -122,6 +122,12 @@ impl Descriptor {
         }
     }
 
+    /// Set the display title advertised in `events/list`.
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.wire.title = Some(title.into());
+        self
+    }
+
     /// Check access before reading a source. Omitting the hook means allow-all.
     pub fn authorize<F, Fut>(mut self, authorize: F) -> Self
     where

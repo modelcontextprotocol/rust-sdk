@@ -1629,6 +1629,64 @@ events_test!(catalog_change_before_watcher, {
     client.cancel().await.unwrap();
 });
 
+events_test!(title_is_optional_and_its_change_updates_the_catalog, {
+    let runtime = EventsServer::new();
+    register(&runtime, "untitled");
+    runtime
+        .register_check(
+            descriptor("titled").with_title("Titled event"),
+            |_, _, _| ready(Ok(CheckedBatch::new("head"))),
+        )
+        .unwrap();
+    let client = exchange(
+        App {
+            events: Some(runtime.clone()),
+            ..App::default()
+        },
+        modern(),
+    )
+    .await;
+    let Ok(ServerResult::CustomResult(listed)) = call(client.peer(), "events/list", None).await
+    else {
+        panic!("events/list did not return a custom result");
+    };
+    let wire = listed.0["events"].as_array().unwrap();
+    let entry = |name: &str| wire.iter().find(|event| event["name"] == name).unwrap();
+    assert_eq!(entry("titled")["title"], "Titled event");
+    assert!(entry("untitled").get("title").is_none());
+
+    let mut stream = client
+        .listen(SubscriptionFilter::builder().events_list_changed().build())
+        .await
+        .unwrap();
+    runtime
+        .replace(
+            descriptor("titled").with_title("Renamed event"),
+            Replacement::Additive,
+        )
+        .unwrap();
+    let notice = stream.next().await.unwrap().unwrap();
+    assert!(
+        matches!(notice, ServerNotification::CustomNotification(ref n) if n.method == "notifications/events/list_changed")
+    );
+    let page = EventsClient::new(client.peer().clone())
+        .list_page(None)
+        .await
+        .unwrap();
+    let title = |name: &str| {
+        page.events
+            .iter()
+            .find(|event| event.name == name)
+            .unwrap()
+            .title
+            .clone()
+    };
+    assert_eq!(title("titled").as_deref(), Some("Renamed event"));
+    assert_eq!(title("untitled"), None);
+    stream.cancel().await.unwrap();
+    client.cancel().await.unwrap();
+});
+
 events_test!(
     additive_replace_during_authorization_and_new_catalog_name,
     {
