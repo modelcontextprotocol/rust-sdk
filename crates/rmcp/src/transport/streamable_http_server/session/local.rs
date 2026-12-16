@@ -369,9 +369,10 @@ impl CachedTx {
 /// A standalone stream opened while the primary one was still connected.
 struct ShadowStream {
     tx: Sender<ServerSseMessage>,
-    /// The first common event this stream has not been sent, replayed from
-    /// when the stream takes over as the primary. `None` with an event store,
-    /// which replays on its own.
+    /// For a stream resumed with `Last-Event-ID`: the first common event it
+    /// has not been sent, replayed from when it takes over as the primary.
+    /// `None` for a fresh stream, whose client read the events sent meanwhile
+    /// on the primary.
     from_index: Option<usize>,
 }
 
@@ -779,14 +780,9 @@ impl LocalSessionWorker {
     ) -> Result<StreamableHttpMessageReceiver, SessionError> {
         // A new stream has read nothing: replay the whole cache.
         let from_index = self.event_store.is_none().then_some(0);
-        // If it becomes a shadow instead, it has missed nothing yet: on taking
-        // over it is owed the events sent from now on.
-        let shadow_from_index = self
-            .event_store
-            .is_none()
-            .then(|| self.common.next_event_id().index);
-        self.resume_or_shadow_common(from_index, shadow_from_index)
-            .await
+        // If it becomes a shadow instead, it is owed no replay when it takes
+        // over: the client was reading the primary until then.
+        self.resume_or_shadow_common(from_index, None).await
     }
 
     /// Resume the common channel, or create a shadow stream if the primary is

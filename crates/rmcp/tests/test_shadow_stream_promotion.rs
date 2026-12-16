@@ -44,8 +44,12 @@ impl ServerHandler for TestServer {
         let peer = context.peer.clone();
         let trigger = self.trigger.clone();
         tokio::spawn(async move {
-            trigger.notified().await;
-            let _ = peer.notify_tool_list_changed().await;
+            loop {
+                trigger.notified().await;
+                if peer.notify_tool_list_changed().await.is_err() {
+                    break;
+                }
+            }
         });
     }
 }
@@ -220,5 +224,52 @@ async fn resumed_standalone_stream_takes_over_when_the_old_one_closes() {
         delivered,
         "the resumed standalone stream never received the notification sent after \
          the stream it replaced had closed"
+    );
+}
+
+/// Counts how often `needle` arrives on the stream within `window`.
+async fn count_received(resp: reqwest::Response, needle: &str, window: Duration) -> usize {
+    let mut stream = resp.bytes_stream();
+    let mut text = String::new();
+    let _ = tokio::time::timeout(window, async {
+        while let Some(Ok(chunk)) = stream.next().await {
+            text.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    })
+    .await;
+    text.matches(needle).count()
+}
+
+/// A fresh second stream is not owed what the client already read on the
+/// first one: after taking over it gets only what is sent from then on.
+#[tokio::test]
+async fn fresh_second_stream_is_not_replayed_what_the_first_delivered() {
+    let ct = CancellationToken::new();
+    let trigger = Arc::new(Notify::new());
+    let url = start_test_server(ct.clone(), trigger.clone()).await;
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+    let session_id = open_session(&client, &url).await;
+
+    let first = open_get(&client, &url, &session_id, None).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let second = open_get(&client, &url, &session_id, None).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Delivered on the first stream, which is then dropped.
+    trigger.notify_one();
+    assert!(receives(first, "tools/list_changed", Duration::from_secs(3)).await);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    trigger.notify_one();
+    let received = count_received(second, "tools/list_changed", Duration::from_secs(2)).await;
+
+    ct.cancel();
+    assert_eq!(
+        received, 1,
+        "the second stream should get the new notification once, without the one \
+         the first stream already delivered"
     );
 }
