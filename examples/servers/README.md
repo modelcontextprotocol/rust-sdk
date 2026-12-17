@@ -27,6 +27,16 @@ A server using streamable HTTP transport for MCP communication, with axum.
 - Provides counter tools via HTTP streaming
 - Demonstrates streamable HTTP transport configuration
 
+### Server Card Streamable HTTP Server (`server_card_streamhttp.rs`)
+
+The counter server, plus a Server Card (SEP-2127) and an AI Catalog so clients can
+discover it from its host name.
+
+- Serves MCP at `/mcp`, the card at `/mcp/server-card` and the catalog at
+  `/.well-known/ai-catalog.json`
+- Builds the card from the server's own `serverInfo`
+- Run with `cargo run -p mcp-server-examples --example servers_server_card_streamhttp`
+
 ### Modern Subscription Server (`subscriptions_streamhttp.rs`)
 
 A stateless `2026-07-28` server that opens `subscriptions/listen` response
