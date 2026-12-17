@@ -83,6 +83,9 @@ impl TaskContext {
                     None,
                 ))
             })?;
+            if entry.cancel_requested {
+                return Err(TaskExit::Cancelled);
+            }
             if !entry.used_input_keys.insert(key.clone()) {
                 return Err(TaskExit::Error(McpError::internal_error(
                     format!("inputRequests key {key:?} was already used for this task"),
@@ -852,6 +855,42 @@ mod tests {
         assert_eq!(
             manager.get_task(&task.task_id).unwrap().status(),
             TaskStatus::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn request_input_after_cancel_returns_cancelled() {
+        let manager = TaskManager::new();
+        let (exit_tx, exit_rx) = oneshot::channel::<bool>();
+        let task = manager.spawn(TaskOptions::default(), |ctx| {
+            Box::pin(async move {
+                ctx.cancelled().await;
+                let request: InputRequest = serde_json::from_value(serde_json::json!({
+                    "method": "elicitation/create",
+                    "params": {
+                        "message": "Asked after cancel",
+                        "requestedSchema": {"type": "object", "properties": {}}
+                    }
+                }))
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                let result = ctx.request_input("after-cancel", request).await;
+                let _ = exit_tx.send(matches!(result, Err(TaskExit::Cancelled)));
+                result.map(|_| ok_result("unexpected input"))
+            })
+        });
+
+        manager.cancel_task(&task.task_id).unwrap();
+        let cancelled = tokio::time::timeout(std::time::Duration::from_secs(5), exit_rx)
+            .await
+            .expect("request_input after cancel must not park")
+            .expect("exit channel should not be dropped");
+        assert!(
+            cancelled,
+            "request_input after cancel should return Cancelled"
+        );
+        assert_ne!(
+            manager.get_task(&task.task_id).unwrap().status(),
+            TaskStatus::InputRequired
         );
     }
 
