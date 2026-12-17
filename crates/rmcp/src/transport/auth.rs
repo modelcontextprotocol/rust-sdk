@@ -1714,6 +1714,8 @@ impl AuthorizationManager {
     ///   [`Self::configure_client_credentials`], [`Self::register_client`] and
     ///   the private key JWT exchange of [`Self::exchange_client_credentials`]
     ///   return the same errors for metadata passed to [`Self::set_metadata`].
+    ///   So does [`Self::initialize_from_store`], before it changes any
+    ///   stored credentials.
     ///
     /// The value is compared with the metadata's `issuer` as a string, so pass
     /// the issuer exactly as the authorization server publishes it. Only a
@@ -1793,6 +1795,10 @@ impl AuthorizationManager {
                     .resolve_metadata_with(None, ResourceProbe::LastResort)
                     .await?;
                 self.metadata = Some(resolution.metadata);
+            } else if let Some(metadata) = self.metadata.as_ref() {
+                // Metadata passed to set_metadata skipped the check that
+                // discovery makes, so make it before the store changes.
+                self.check_expected_issuer(metadata)?;
             }
 
             if let (Some(stored_issuer), Some(current_issuer)) =
@@ -11343,6 +11349,58 @@ mod tests {
             (stored.client_id.as_str(), stored.token_response.is_some()),
             ("saved-client", true)
         );
+    }
+
+    #[rstest]
+    #[case::registered_client("saved-client")]
+    #[case::cimd_client("https://client.example.com/metadata.json")]
+    #[tokio::test]
+    async fn initialize_from_store_keeps_stored_credentials_when_the_set_metadata_issuer_is_not_expected(
+        #[case] client_id: &str,
+    ) {
+        let client = RecordingOAuthHttpClient::default();
+        let store = InMemoryCredentialStore::new();
+        store
+            .save(
+                StoredCredentials::new(
+                    client_id.to_string(),
+                    Some(make_token_response("saved-token", Some(3600))),
+                    vec![],
+                    Some(AuthorizationManager::now_epoch_secs()),
+                )
+                .with_issuer(Some("https://auth.example.com".to_string())),
+            )
+            .await
+            .unwrap();
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client.clone()),
+        )
+        .await
+        .unwrap();
+        manager
+            .set_expected_issuer("https://auth.example.com")
+            .unwrap();
+        manager.set_credential_store(store.clone());
+        manager.set_metadata(metadata_with_issuer(Some("https://other.example.com")));
+
+        let error = manager.initialize_from_store().await.unwrap_err();
+        let stored = store.load().await.unwrap().unwrap();
+
+        assert_eq!(
+            error.to_string(),
+            "Authorization server issuer mismatch: expected https://auth.example.com, received https://other.example.com"
+        );
+        assert_eq!(
+            (
+                stored.client_id.as_str(),
+                stored.token_response.is_some(),
+                stored.issuer.as_deref()
+            ),
+            (client_id, true, Some("https://auth.example.com"))
+        );
+        assert!(manager.oauth_client.is_none());
+        assert!(client.requests().is_empty());
     }
 
     #[derive(Debug, Clone, Copy)]
