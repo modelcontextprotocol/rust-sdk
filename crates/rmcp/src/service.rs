@@ -556,7 +556,7 @@ pub(crate) use std::sync::atomic::AtomicU32 as AtomicCounter;
 #[cfg(target_has_atomic = "64")]
 pub(crate) use std::sync::atomic::AtomicU64 as AtomicCounter;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ops::Deref,
     sync::{
         Arc, Weak,
@@ -587,6 +587,15 @@ pub(crate) fn remove_pending_request<T>(
             .numeric_string_value()
             .and_then(|id| pending_requests.remove(&RequestId::Number(id)))
     })
+}
+
+/// [`remove_pending_request`] for the requests that lost their response waiter.
+fn remove_unanswered_request(unanswered: &mut HashSet<RequestId>, response_id: &RequestId) {
+    if !unanswered.remove(response_id)
+        && let Some(id) = response_id.numeric_string_value()
+    {
+        unanswered.remove(&RequestId::Number(id));
+    }
 }
 
 #[derive(Debug, Default)]
@@ -643,10 +652,60 @@ struct PendingResponse<T> {
     responder: Responder<T>,
     is_subscription: bool,
 }
+/// The requests of this side in flight. The three parts change together, so
+/// they are kept behind one lock.
+#[derive(Debug)]
+struct Responses<T> {
+    /// The waiters of the requests that are still pending.
+    pending: HashMap<RequestId, PendingResponse<T>>,
+    /// Requests of this side that lost their response waiter while still
+    /// pending: the waiter timed out or the subscription lagged, and a
+    /// cancellation was queued; or the service loop stopped reading. That
+    /// cancellation is still due. The service loop forgets a request when it
+    /// hands the cancellation to the transport, reads a response, or fails to
+    /// send the request.
+    unanswered: HashSet<RequestId>,
+    /// Set when the service loop ends. No request is marked unanswered
+    /// afterwards: nothing would forget it.
+    ended: bool,
+}
+
+impl<T> Default for Responses<T> {
+    fn default() -> Self {
+        Self {
+            pending: HashMap::new(),
+            unanswered: HashSet::new(),
+            ended: false,
+        }
+    }
+}
+
+impl<T> Responses<T> {
+    /// See [`PeerState::settle`].
+    fn settle(&mut self, response_id: &RequestId) -> Option<PendingResponse<T>> {
+        remove_unanswered_request(&mut self.unanswered, response_id);
+        remove_pending_request(&mut self.pending, response_id)
+    }
+
+    /// See [`PeerState::cancellation_due`].
+    fn cancellation_due(&mut self, id: &RequestId) -> bool {
+        let unanswered = self.unanswered.remove(id);
+        unanswered || self.pending.contains_key(id)
+    }
+
+    /// Marks a request that lost its waiter while still pending, for a caller
+    /// that has queued the cancellation.
+    fn mark_unanswered(&mut self, id: RequestId) {
+        if !self.ended {
+            self.unanswered.insert(id);
+        }
+    }
+}
+
 /// Shared with response waiters so timeout cleanup does not depend on a write.
 #[derive(Debug)]
 struct PeerState<T, N> {
-    responses: std::sync::Mutex<HashMap<RequestId, PendingResponse<T>>>,
+    responses: std::sync::Mutex<Responses<T>>,
     subscription_channels: std::sync::RwLock<SubscriptionChannelMap<N>>,
     timeout_cancellation_semaphore: OnceLock<Arc<Semaphore>>,
 }
@@ -660,11 +719,28 @@ impl<T, N> PeerState<T, N> {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<RequestId, PendingResponse<T>>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Responses<T>> {
         match self.responses.lock() {
             Ok(responses) => responses,
             Err(poisoned) => poisoned.into_inner(),
         }
+    }
+
+    /// Takes the waiter of the request that a response with this id answers.
+    /// A cancellation of that request is no longer due.
+    fn settle(&self, response_id: &RequestId) -> Option<PendingResponse<T>> {
+        self.lock().settle(response_id)
+    }
+
+    /// Whether a cancellation that this side created for its own request is
+    /// still due. It is due while the request has a registered waiter, and
+    /// once for a request marked unanswered: the mark is taken here. It is
+    /// not due for any other request: the service loop read a response to it,
+    /// failed to send it, rejected it while closing, or took its waiter after
+    /// sending an earlier cancellation; or the request lost its waiter and no
+    /// cancellation could be queued for it.
+    fn cancellation_due(&self, id: &RequestId) -> bool {
+        self.lock().cancellation_due(id)
     }
 }
 
@@ -674,8 +750,15 @@ struct PendingResponsesGuard<T, N>(Arc<PeerState<T, N>>);
 
 impl<T, N> Drop for PendingResponsesGuard<T, N> {
     fn drop(&mut self) {
-        let responses = std::mem::take(&mut *self.0.lock());
-        drop(responses);
+        let (pending, unanswered) = {
+            let mut responses = self.0.lock();
+            responses.ended = true;
+            (
+                std::mem::take(&mut responses.pending),
+                std::mem::take(&mut responses.unanswered),
+            )
+        };
+        drop((pending, unanswered));
     }
 }
 
@@ -686,6 +769,10 @@ impl<T, N> Drop for PendingResponsesGuard<T, N> {
 pub(crate) struct RequestRegistration<T, N> {
     id: RequestId,
     timed_out: AtomicBool,
+    /// Set by the service loop, under the lock on the responses, when it takes
+    /// the request off the outbound queue. From then on a request without a
+    /// registered responder is over, unless it is marked unanswered.
+    taken: AtomicBool,
     // Follow the original peer without extending its subscriptions' lifetime
     // when the public handle is retargeted and the original peer shuts down.
     state: Weak<PeerState<T, N>>,
@@ -903,7 +990,8 @@ impl<R: ServiceRole> RequestHandle<R> {
     /// Wait for the response, subject to the configured timeouts.
     ///
     /// Timeout cancellation is best-effort and may be dropped when the outbound
-    /// queue or the per-peer timeout cancellation limit is full. Local request
+    /// queue or the per-peer timeout cancellation limit is full. It is not sent
+    /// once the service loop has read a response to the request. Local request
     /// state is removed regardless; stalled writes can still delay graceful quit.
     pub async fn await_response(mut self) -> Result<R::PeerResp, ServiceError> {
         let timeout = self.options.timeout;
@@ -938,11 +1026,7 @@ impl<R: ServiceRole> RequestHandle<R> {
         // A closed response sender also needs cleanup, but public fields may
         // now identify an unrelated request. Preserve the existing cleanup
         // policy for delivered results and timeouts.
-        let cleanup_registration = result.is_ok()
-            || (std::ptr::eq(
-                Arc::as_ptr(&self.peer.state),
-                self.registration.state.as_ptr(),
-            ) && self.id == self.registration.id);
+        let cleanup_registration = result.is_ok() || self.names_original_request();
         if cleanup_registration {
             if result.is_err() {
                 if let Some((_, original_sender)) = &self.progress_reset_rx {
@@ -968,24 +1052,53 @@ impl<R: ServiceRole> RequestHandle<R> {
         result.unwrap_or(Err(ServiceError::TransportClosed))
     }
 
+    /// Whether the public peer and id still name the request this handle was
+    /// created for.
+    fn names_original_request(&self) -> bool {
+        std::ptr::eq(
+            Arc::as_ptr(&self.peer.state),
+            self.registration.state.as_ptr(),
+        ) && self.id == self.registration.id
+    }
+
     fn send_timeout_cancel_notification(&mut self, reason: &str) {
         // Cancellation is best-effort: a stalled transport must not delay the timeout.
         self.rx.close();
+        let id = self.id.clone();
+        let reason = Some(reason.to_owned());
+        let original = self.names_original_request();
+        let registration = &self.registration;
+        let Some(state) = registration.state.upgrade() else {
+            registration.timed_out.store(true, Ordering::Release);
+            self.peer.try_timeout_cancel_request(id, reason);
+            return;
+        };
+        let mut responses = state.lock();
         // The request may still be queued. Publish expiration before removing
-        // its responder, so the service loop cannot register a closed waiter later.
-        self.registration.timed_out.store(true, Ordering::Release);
-        if let Some(state) = self.registration.state.upgrade() {
-            let mut responses = state.lock();
-            // The public receiver may have been moved to another waiter.
-            if responses
-                .get(&self.registration.id)
-                .is_some_and(|response| response.responder.is_closed())
-            {
-                responses.remove(&self.registration.id);
-            }
+        // its responder, so the service loop cannot register a closed waiter
+        // later. It is published under the lock: the loop has then either
+        // taken the request already or will find it expired.
+        registration.timed_out.store(true, Ordering::Release);
+        // The public receiver may have been moved to another waiter.
+        let unanswered = if responses
+            .pending
+            .get(&registration.id)
+            .is_some_and(|response| response.responder.is_closed())
+        {
+            responses.pending.remove(&registration.id);
+            true
+        } else {
+            // A request the loop has not taken yet is sent without its
+            // expired waiter.
+            !registration.taken.load(Ordering::Acquire)
+        };
+        let queued = self.peer.try_timeout_cancel_request(id.clone(), reason);
+        // The request has lost its waiter while still pending. Mark it, so
+        // that the loop sends the queued cancellation unless it reads a
+        // response first.
+        if queued && unanswered && original {
+            responses.mark_unanswered(id);
         }
-        self.peer
-            .try_timeout_cancel_request(self.id.clone(), Some(reason.to_owned()));
     }
 
     async fn await_response_with_progress_timeout(
@@ -1041,7 +1154,16 @@ impl<R: ServiceRole> RequestHandle<R> {
         }
     }
 
-    /// Cancel this request
+    /// Cancel this request.
+    ///
+    /// The notification is sent only while the request is still pending. Once
+    /// the service loop has read a response to it, the loop sends nothing and
+    /// reports success.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport error when the service loop has stopped, or when
+    /// the notification cannot be sent.
     pub async fn cancel(self, reason: Option<String>) -> Result<(), ServiceError> {
         Self::cleanup_progress_timeout_watcher(
             &self.peer.progress_timeout_watchers,
@@ -1050,17 +1172,7 @@ impl<R: ServiceRole> RequestHandle<R> {
         )
         .await;
         self.peer.unregister_subscription(&self.id);
-        let notification = CancelledNotification {
-            params: CancelledNotificationParam {
-                request_id: Some(self.id),
-                reason,
-                meta: None,
-            },
-            method: crate::model::CancelledNotificationMethod,
-            extensions: Default::default(),
-        };
-        self.peer.send_notification(notification.into()).await?;
-        Ok(())
+        self.peer.cancel_pending_request(self.id, reason).await
     }
 
     async fn cleanup_progress_timeout_watcher(
@@ -1089,6 +1201,10 @@ pub(crate) enum PeerSinkMessage<R: ServiceRole> {
         notification: R::Not,
         /// The peer request whose handler sent it, if any.
         origin: Option<RequestId>,
+        /// Set on a `notifications/cancelled` the SDK creates for a request
+        /// of this side: the service loop hands it to the transport only
+        /// while that request is still pending.
+        cancels_pending: Option<RequestId>,
         responder: Responder<Result<(), ServiceError>>,
         cancellation_permit: Option<OwnedSemaphorePermit>,
     },
@@ -1235,6 +1351,7 @@ impl<R: ServiceRole> Peer<R> {
             .send(PeerSinkMessage::Notification {
                 notification,
                 origin,
+                cancels_pending: None,
                 responder,
                 cancellation_permit: None,
             })
@@ -1295,6 +1412,7 @@ impl<R: ServiceRole> Peer<R> {
         let registration = Arc::new(RequestRegistration {
             id: id.clone(),
             timed_out: AtomicBool::new(false),
+            taken: AtomicBool::new(false),
             state: Arc::downgrade(&self.state),
         });
         let (responder, receiver) = tokio::sync::oneshot::channel();
@@ -1388,7 +1506,8 @@ impl<R: ServiceRole> Peer<R> {
         }
     }
 
-    fn try_timeout_cancel_request(&self, id: RequestId, reason: Option<String>) {
+    /// Returns whether the cancellation was queued.
+    fn try_timeout_cancel_request(&self, id: RequestId, reason: Option<String>) -> bool {
         let Ok(permit) = self
             .state
             .timeout_cancellation_semaphore
@@ -1397,22 +1516,20 @@ impl<R: ServiceRole> Peer<R> {
             .try_acquire_owned()
         else {
             tracing::debug!(%id, "timeout cancellation limit reached; dropping notification");
-            return;
+            return false;
         };
-        self.try_send_cancellation(id, reason, Some(permit));
+        self.try_send_cancellation(id, reason, Some(permit))
     }
 
-    pub(crate) fn try_cancel_request(&self, id: RequestId, reason: Option<String>) {
-        self.try_send_cancellation(id, reason, None);
+    /// Best-effort cancellation of a request this side sent. The service loop
+    /// sends it only while the request is still pending. Returns whether the
+    /// cancellation was queued.
+    pub(crate) fn try_cancel_request(&self, id: RequestId, reason: Option<String>) -> bool {
+        self.try_send_cancellation(id, reason, None)
     }
 
-    fn try_send_cancellation(
-        &self,
-        id: RequestId,
-        reason: Option<String>,
-        cancellation_permit: Option<OwnedSemaphorePermit>,
-    ) {
-        let notification = CancelledNotification {
+    fn cancelled_notification(id: RequestId, reason: Option<String>) -> R::Not {
+        CancelledNotification {
             params: CancelledNotificationParam {
                 request_id: Some(id),
                 reason,
@@ -1420,16 +1537,53 @@ impl<R: ServiceRole> Peer<R> {
             },
             method: crate::model::CancelledNotificationMethod,
             extensions: Default::default(),
-        };
+        }
+        .into()
+    }
+
+    /// Returns whether the cancellation was queued.
+    fn try_send_cancellation(
+        &self,
+        id: RequestId,
+        reason: Option<String>,
+        cancellation_permit: Option<OwnedSemaphorePermit>,
+    ) -> bool {
         let (responder, _receiver) = tokio::sync::oneshot::channel();
         if let Err(error) = self.tx.try_send(PeerSinkMessage::Notification {
-            notification: notification.into(),
+            notification: Self::cancelled_notification(id.clone(), reason),
             origin: None,
+            cancels_pending: Some(id),
             responder,
             cancellation_permit,
         }) {
             tracing::debug!(%error, "cancellation notification could not be queued");
+            return false;
         }
+        true
+    }
+
+    /// Cancel a request this side sent, and wait until the service loop has
+    /// dealt with the `notifications/cancelled`.
+    ///
+    /// The loop hands it to the transport only while the request is still
+    /// pending. Otherwise the loop sends nothing and reports success.
+    async fn cancel_pending_request(
+        &self,
+        id: RequestId,
+        reason: Option<String>,
+    ) -> Result<(), ServiceError> {
+        let (responder, receiver) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(PeerSinkMessage::Notification {
+                notification: Self::cancelled_notification(id.clone(), reason),
+                origin: None,
+                cancels_pending: Some(id),
+                responder,
+                cancellation_permit: None,
+            })
+            .await
+            .map_err(|_m| ServiceError::TransportClosed)?;
+        receiver.await.map_err(|_e| ServiceError::TransportClosed)?
     }
 
     async fn notify_progress_timeout_watcher(&self, progress_token: &ProgressToken) {
@@ -1820,8 +1974,11 @@ where
     let serve_loop_ct = ct.child_token();
     let peer_return: Peer<R> = peer.clone();
     let current_span = tracing::Span::current();
+    // Created before the task is spawned, so that a task dropped before it
+    // first runs cleans up too.
+    let responders_guard = PendingResponsesGuard(local_responder_pool.clone());
     let handle = spawn_service_task(async move {
-        let _responders_guard = PendingResponsesGuard(local_responder_pool.clone());
+        let _responders_guard = responders_guard;
         let mut transport = transport.into_transport();
         let mut batch_messages = initial_messages;
         let mut send_task_set = tokio::task::JoinSet::<SendTaskResult>::new();
@@ -1958,13 +2115,25 @@ where
                     sink_proxy_tx.take();
                     // No further input will be read, so peer requests cannot finish.
                     // Notifications and response sends still run through this loop.
-                    local_responder_pool.lock().clear();
+                    // The requests of this side stay unanswered, so a
+                    // cancellation of one of them is still sent.
+                    let mut responses = local_responder_pool.lock();
+                    let ended = responses.pending.drain().map(|(id, _)| id).collect::<Vec<_>>();
+                    responses.unanswered.extend(ended);
                 }
                 Event::SendTaskResult(SendTaskResult::Request { id, result }) => {
-                    if let Err(e) = result
-                        && let Some(responder) = local_responder_pool.lock().remove(&id) {
+                    if let Err(e) = result {
+                        let responder = {
+                            let mut responses = local_responder_pool.lock();
+                            // The request failed to send and its caller is told
+                            // so: it is no longer pending.
+                            responses.unanswered.remove(&id);
+                            responses.pending.remove(&id)
+                        };
+                        if let Some(responder) = responder {
                             let _ = responder.responder.send(Err(ServiceError::TransportSend(e)));
                         }
+                    }
                 }
                 Event::SendTaskResult(SendTaskResult::Notification {
                     responder,
@@ -1980,7 +2149,7 @@ where
                     let _ = responder.send(response);
                     if let Some(param) = cancellation_param
                         && let Some(request_id) = &param.request_id
-                            && let Some(responder) = local_responder_pool.lock().remove(request_id) {
+                            && let Some(responder) = local_responder_pool.lock().pending.remove(request_id) {
                                 tracing::info!(id = %request_id, reason = param.reason, "cancelled");
                                 let _response_result = responder.responder.send(Err(ServiceError::Cancelled {
                                     reason: param.reason.clone(),
@@ -2025,17 +2194,24 @@ where
                     registration,
                 }) => {
                     if draining.is_some() {
+                        {
+                            // The request ends here, unsent: no cancellation is due.
+                            let mut responses = local_responder_pool.lock();
+                            registration.taken.store(true, Ordering::Release);
+                            responses.unanswered.remove(&id);
+                        }
                         let _ = responder.send(Err(ServiceError::TransportClosed));
                         continue;
                     }
                     let is_subscription = R::is_subscription_request(&request);
                     {
                         let mut responses = local_responder_pool.lock();
+                        registration.taken.store(true, Ordering::Release);
                         // Check under the same lock used by timeout cleanup. A
                         // queued request must not resurrect a timed-out responder,
                         // unless its public receiver was transferred to a live waiter.
                         if !registration.timed_out.load(Ordering::Acquire) || !responder.is_closed() {
-                            responses.insert(id.clone(), PendingResponse {
+                            responses.pending.insert(id.clone(), PendingResponse {
                                 responder,
                                 is_subscription,
                             });
@@ -2054,6 +2230,7 @@ where
                 Event::ProxyMessage(PeerSinkMessage::Notification {
                     notification,
                     origin,
+                    cancels_pending,
                     responder,
                     cancellation_permit,
                 }) => {
@@ -2112,6 +2289,16 @@ where
                         }
                         Err(notification) => notification,
                     };
+                    // A cancellation the SDK creates for a request of this side
+                    // is handed to the transport only while that request is
+                    // still pending.
+                    if let Some(id) = cancels_pending
+                        && !local_responder_pool.cancellation_due(&id)
+                    {
+                        tracing::debug!(%id, "not cancelling a request that is no longer pending");
+                        let _ = responder.send(Ok(()));
+                        continue;
+                    }
                     let send = transport.send(JsonRpcMessage::notification(notification));
                     let current_span = tracing::Span::current();
                     send_task_set.spawn(send.map(move |result| SendTaskResult::Notification {
@@ -2128,7 +2315,7 @@ where
                 })) => {
                     tracing::debug!(%id, method = R::peer_request_method(&request), "received request");
                     tracing::trace!(%id, ?request, "received request payload");
-                    let association = peer_request_association(&request, &local_responder_pool.lock());
+                    let association = peer_request_association(&request, &local_responder_pool.lock().pending);
                     if let Err(error) = R::enforce_peer_request_association(
                         &request,
                         peer.peer_info().as_deref(),
@@ -2214,9 +2401,9 @@ where
                             if R::peer_cancels_subscriptions(&peer) {
                                 if let Some(request_id) = request_id.as_ref() {
                                     let mut responses = local_responder_pool.lock();
-                                    if responses.get(request_id)
+                                    if responses.pending.get(request_id)
                                         .is_some_and(|pending| pending.is_subscription)
-                                        && let Some(pending) = responses.remove(request_id)
+                                        && let Some(pending) = responses.pending.remove(request_id)
                                     {
                                         let _ = pending.responder.send(Err(ServiceError::Cancelled {
                                             reason: cancelled.reason.clone(),
@@ -2252,18 +2439,24 @@ where
                                     capacity,
                                     "subscription notification buffer full"
                                 );
-                                if R::IS_CLIENT
-                                    && let Some(responder) =
-                                        local_responder_pool.lock().remove(&subscription_id)
-                                {
+                                peer.unregister_subscription(&subscription_id);
+                                let reason = Some("subscription notification buffer full".to_owned());
+                                let mut responses = local_responder_pool.lock();
+                                let lagged = if R::IS_CLIENT {
+                                    responses.pending.remove(&subscription_id)
+                                } else {
+                                    None
+                                };
+                                let queued = peer.try_cancel_request(subscription_id.clone(), reason);
+                                if let Some(responder) = lagged {
                                     let _ = responder.responder
                                         .send(Err(ServiceError::SubscriptionLagged { capacity }));
+                                    // The request has lost its waiter while still
+                                    // pending: the queued cancellation stays due.
+                                    if queued {
+                                        responses.mark_unanswered(subscription_id);
+                                    }
                                 }
-                                peer.unregister_subscription(&subscription_id);
-                                peer.try_cancel_request(
-                                    subscription_id,
-                                    Some("subscription notification buffer full".to_owned()),
-                                );
                             }
                             Err(mpsc::error::TrySendError::Closed(_)) => {
                                 peer.unregister_subscription(&subscription_id);
@@ -2305,9 +2498,7 @@ where
                     id,
                     ..
                 })) => {
-                    if let Some(responder) =
-                        remove_pending_request(&mut local_responder_pool.lock(), &id)
-                    {
+                    if let Some(responder) = local_responder_pool.settle(&id) {
                         let response_result = responder.responder.send(Ok(result));
                         if let Err(_error) = response_result {
                             tracing::warn!(%id, "Error sending response");
@@ -2321,9 +2512,7 @@ where
                         tracing::debug!(?error, "received id-less peer error");
                         continue;
                     };
-                    if let Some(responder) =
-                        remove_pending_request(&mut local_responder_pool.lock(), &id)
-                    {
+                    if let Some(responder) = local_responder_pool.settle(&id) {
                         let service_error = if error.is_transport_closed() {
                             ServiceError::TransportClosed
                         } else if let Some(max_line_length) = error.oversized_message_limit() {
@@ -2591,6 +2780,70 @@ mod sep2260_marker_tests {
     }
 }
 
+#[cfg(test)]
+mod cancellation_due_tests {
+    use super::*;
+
+    type State = PeerState<(), ()>;
+
+    fn waiter() -> PendingResponse<()> {
+        let (responder, _receiver) = tokio::sync::oneshot::channel();
+        PendingResponse {
+            responder,
+            is_subscription: false,
+        }
+    }
+
+    fn lose_waiter_while_pending(state: &State, id: &RequestId) {
+        state.lock().mark_unanswered(id.clone());
+    }
+
+    #[test]
+    fn due_while_the_request_has_a_waiter() {
+        let state = State::new();
+        let id = RequestId::Number(1);
+        assert!(!state.cancellation_due(&id));
+        state.lock().pending.insert(id.clone(), waiter());
+        assert!(state.cancellation_due(&id));
+    }
+
+    #[test]
+    fn due_once_after_the_request_lost_its_waiter() {
+        let state = State::new();
+        let id = RequestId::Number(1);
+        lose_waiter_while_pending(&state, &id);
+        assert!(state.cancellation_due(&id));
+        assert!(!state.cancellation_due(&id));
+    }
+
+    #[test]
+    fn nothing_is_marked_after_the_service_loop_ended() {
+        let state = Arc::new(State::new());
+        let id = RequestId::Number(1);
+        lose_waiter_while_pending(&state, &id);
+        drop(PendingResponsesGuard(state.clone()));
+        assert!(!state.cancellation_due(&id));
+        lose_waiter_while_pending(&state, &id);
+        assert!(!state.cancellation_due(&id));
+    }
+
+    #[test]
+    fn not_due_after_a_response_was_read() {
+        let id = RequestId::Number(1);
+        // A response may carry a numeric id as a string.
+        for response_id in [id.clone(), RequestId::String("1".into())] {
+            let state = State::new();
+            lose_waiter_while_pending(&state, &id);
+            assert!(state.settle(&response_id).is_none());
+            assert!(!state.cancellation_due(&id));
+
+            state.lock().pending.insert(id.clone(), waiter());
+            assert!(state.settle(&response_id).is_some());
+            assert!(!state.cancellation_due(&id));
+        }
+    }
+}
+
 #[cfg(all(test, feature = "server"))]
 mod request_timeout_tests {
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -2631,6 +2884,104 @@ mod request_timeout_tests {
                 .await
                 .contains_key(&token)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_keeps_a_cancellation_due_only_when_it_is_queued() {
+        for queue_full in [false, true] {
+            let (peer, mut outbound) =
+                Peer::<RoleServer>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+            let handle = peer
+                .send_request_with_option(
+                    crate::model::ServerRequest::PingRequest(Default::default()),
+                    PeerRequestOptions::with_timeout(Duration::from_millis(5)),
+                )
+                .await
+                .unwrap();
+            let id = handle.id.clone();
+            // Keep the request pending.
+            let _request = outbound.recv().await.unwrap();
+            let _permits = if queue_full {
+                Some(
+                    peer.tx
+                        .reserve_many(Peer::<RoleServer>::CLIENT_CHANNEL_BUFFER_SIZE)
+                        .await
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+
+            let result = handle.await_response().await;
+            assert!(matches!(result, Err(ServiceError::Timeout { .. })));
+            assert_eq!(peer.state.cancellation_due(&id), !queue_full);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_after_the_service_loop_ended_marks_nothing() {
+        let (peer, outbound) =
+            Peer::<RoleServer>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        let handle = peer
+            .send_request_with_option(
+                crate::model::ServerRequest::PingRequest(Default::default()),
+                PeerRequestOptions::with_timeout(Duration::from_millis(5)),
+            )
+            .await
+            .unwrap();
+        let id = handle.id.clone();
+        // The loop ends by unwinding: its queue, still holding the request,
+        // is dropped only after its guard.
+        drop(PendingResponsesGuard(peer.state.clone()));
+
+        let result = handle.await_response().await;
+        assert!(matches!(result, Err(ServiceError::Timeout { .. })));
+        assert!(!peer.state.cancellation_due(&id));
+        drop(outbound);
+    }
+
+    #[test]
+    fn dropping_a_service_task_before_it_runs_clears_its_requests() {
+        // Nothing drives the runtime and the local set of the service task.
+        let service_runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let service_tasks = tokio::task::LocalSet::new();
+        let (io, _remote) = tokio::io::duplex(4096);
+        let running = {
+            let _runtime = service_runtime.enter();
+            let _tasks = service_tasks.enter();
+            serve_directly::<RoleServer, _, _, _, _>(TestServer, io, None)
+        };
+        let peer = running.peer().clone();
+
+        let callers = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let id = callers.block_on(async {
+            let handle = peer
+                .send_request_with_option(
+                    crate::model::ServerRequest::PingRequest(Default::default()),
+                    PeerRequestOptions::with_timeout(Duration::from_millis(5)),
+                )
+                .await
+                .unwrap();
+            let id = handle.id.clone();
+            let result = handle.await_response().await;
+            assert!(matches!(result, Err(ServiceError::Timeout { .. })));
+            id
+        });
+        // The timeout queued its cancellation and marked the request.
+        assert!(peer.state.lock().unanswered.contains(&id));
+
+        drop(service_tasks);
+        drop(service_runtime);
+        assert!(peer.state.lock().ended);
+        assert!(peer.state.lock().pending.is_empty());
+        assert!(peer.state.lock().unanswered.is_empty());
+        drop(running);
     }
 
     #[cfg(feature = "client")]
@@ -2891,7 +3242,7 @@ mod request_timeout_tests {
                                 ));
                                 let mut line = String::new();
                                 remote.read_line(&mut line).await.unwrap();
-                                assert!(peer.state.lock().contains_key(&id));
+                                assert!(peer.state.lock().pending.contains_key(&id));
                             }
                             let _limit = if blocked == "limit" {
                                 Some(
@@ -2924,7 +3275,7 @@ mod request_timeout_tests {
                                 Err(ServiceError::Timeout { .. })
                             ));
                             assert!(
-                                peer.state.lock().is_empty(),
+                                peer.state.lock().pending.is_empty(),
                                 "timeout retained its responder"
                             );
                             assert!(
@@ -2948,7 +3299,7 @@ mod request_timeout_tests {
                                 let mut line = String::new();
                                 remote.read_line(&mut line).await.unwrap();
                                 assert!(
-                                    peer.state.lock().is_empty(),
+                                    peer.state.lock().pending.is_empty(),
                                     "queued request resurrected its responder"
                                 );
                             }
@@ -2978,15 +3329,15 @@ mod request_timeout_tests {
                     .unwrap();
                 let mut remote = BufReader::new(remote);
                 remote.read_line(&mut String::new()).await.unwrap();
-                assert_eq!(peer.state.lock().len(), 1);
+                assert_eq!(peer.state.lock().pending.len(), 1);
                 running.cancel().await.unwrap();
                 assert!(matches!(
                     handle.await_response().await,
                     Err(ServiceError::TransportClosed)
                 ));
                 let responses = peer.state.lock();
-                assert!(responses.is_empty());
-                assert_eq!(responses.capacity(), 0);
+                assert!(responses.pending.is_empty());
+                assert_eq!(responses.pending.capacity(), 0);
             })
             .await;
     }
