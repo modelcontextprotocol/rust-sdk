@@ -482,6 +482,22 @@ Use the concrete scopes your provider returned in the token response, not the on
 - If none of the scopes you set are in the original grant, refresh fails with `AuthError::TokenRefreshFailed` instead of leaving `scope` out, since that would hand back the full grant.
 - A refresh never shrinks the stored grant, even when the provider returns a narrower access token.
 
+## Stored credentials
+
+Saved credentials record the authorization server they came from in `StoredCredentials::issuer`: its `issuer`, or its token endpoint when its metadata has no `issuer`. The SDK records it on every save.
+
+`initialize_from_store` restores tokens, and a refresh uses them, only when the recorded server is the one the client is configured for. Otherwise `initialize_from_store` returns `false` and a refresh returns `AuthError::AuthorizationRequired`, so the application needs to start a new authorization.
+
+**Behaviour change:** earlier releases accepted credentials with no recorded issuer. Credentials saved that way now need one re-authorization. The credentials saved after it record their authorization server.
+
+- A custom `CredentialStore` needs to persist `issuer`. Serializing the whole `StoredCredentials` does this.
+- Credentials you build yourself, for example to import tokens, need `with_issuer`:
+
+```rust ignore
+let credentials = StoredCredentials::new(client_id, Some(token_response), granted_scopes, None)
+    .with_issuer(Some("https://auth.example.com".to_string()));
+```
+
 ## Security Considerations
 
 - **PKCE S256 always enforced**: never falls back to `plain` or no challenge. OAuth 2.1 mandates S256 as Mandatory To Implement for servers.
