@@ -1006,8 +1006,7 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
             let Some(mut message) = message.transpose()? else {
                 break;
             };
-            // SEP-2260: mark inbound requests with the stream they arrived on
-            // for the client receive-side association check.
+            // Handlers read the stream a request arrived on to route it.
             if let ServerJsonRpcMessage::Request(request) = &mut message {
                 request.request.extensions_mut().insert(origin.clone());
             }
@@ -2668,9 +2667,7 @@ mod tests {
     }
 
     /// SEP-1699 resumes a broken POST SSE stream via GET + Last-Event-ID
-    /// beneath `execute_sse_stream`, so the SEP-2260 origin marker must span
-    /// resumes; if reconnection were hoisted above the marker attach point,
-    /// replayed associated requests would be wrongly rejected with -32602.
+    /// beneath `execute_sse_stream`, so the origin marker must span resumes.
     #[tokio::test]
     async fn resumed_post_stream_requests_keep_outbound_origin() {
         let initial = futures::stream::iter([Ok(Sse {
