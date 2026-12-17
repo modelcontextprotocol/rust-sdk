@@ -281,10 +281,11 @@ pub struct StoredCredentials {
     /// The authorization server these credentials came from: its `issuer`, or
     /// its token endpoint when its metadata has no `issuer`.
     ///
-    /// The SDK records this on every save, and
-    /// [`AuthorizationManager::initialize_from_store`] restores tokens only
-    /// when it names the current authorization server, so keep it when
-    /// persisting credentials.
+    /// The SDK records this on every save.
+    /// [`AuthorizationManager::initialize_from_store`] restores tokens, and
+    /// [`AuthorizationManager::refresh_token`] refreshes them, only when it
+    /// names the expected authorization server, so keep it when persisting
+    /// credentials.
     #[serde(default)]
     pub issuer: Option<String>,
 }
@@ -307,9 +308,11 @@ impl std::fmt::Debug for StoredCredentials {
 impl StoredCredentials {
     /// Create a new `StoredCredentials` instance.
     ///
-    /// No authorization server is recorded. Call [`Self::with_issuer`] if
-    /// [`AuthorizationManager::initialize_from_store`] will load these
-    /// credentials.
+    /// No authorization server is recorded, so
+    /// [`AuthorizationManager::initialize_from_store`] discards these
+    /// credentials and [`AuthorizationManager::refresh_token`] refuses them.
+    /// Call [`Self::with_issuer`] before saving credentials the SDK will load
+    /// or refresh.
     pub fn new(
         client_id: String,
         token_response: Option<OAuthTokenResponse>,
@@ -2745,7 +2748,8 @@ impl AuthorizationManager {
             return Err(AuthError::AuthorizationRequired);
         }
         // A refresh goes to the server this client was configured for, so
-        // credentials recorded for another server need a new authorization.
+        // credentials not recorded for that server, including credentials with
+        // no recorded server, need a new authorization.
         if stored_credentials.recorded_for(
             self.client_issuer.as_deref(),
             oauth_client.token_uri().as_str(),
@@ -10338,7 +10342,7 @@ mod tests {
             token_response: Some(make_token_response("short-lived", Some(expires_in))),
             granted_scopes: vec![],
             token_received_at: Some(SHORT_LIVED_NOW - age_secs),
-            issuer: None,
+            issuer: Some("http://localhost/token".into()),
         };
         manager.credential_store.save(stored).await.unwrap();
         manager
@@ -10530,7 +10534,7 @@ mod tests {
                 token_response: Some(stored_token),
                 granted_scopes: vec![],
                 token_received_at: Some(AuthorizationManager::now_epoch_secs() - stored_age_secs),
-                issuer: None,
+                issuer: Some(format!("http://{addr}/token")),
             })
             .await
             .unwrap();
@@ -11164,7 +11168,7 @@ mod tests {
                 )),
                 granted_scopes: vec![],
                 token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-                issuer: None,
+                issuer: Some(format!("http://{addr}/token")),
             })
             .await
             .unwrap();
@@ -11311,7 +11315,7 @@ mod tests {
                 )),
                 granted_scopes: vec![],
                 token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-                issuer: None,
+                issuer: Some(format!("http://{addr}/token")),
             })
             .await
             .unwrap();
@@ -11524,7 +11528,7 @@ mod tests {
             )),
             granted_scopes: vec!["read".to_string(), "write".to_string()],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-            issuer: None,
+            issuer: Some(format!("{base_url}/token")),
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -11562,7 +11566,7 @@ mod tests {
             )),
             granted_scopes: vec![],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-            issuer: None,
+            issuer: Some(format!("{base_url}/token")),
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -11601,7 +11605,7 @@ mod tests {
             )),
             granted_scopes: vec!["read".to_string()],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-            issuer: None,
+            issuer: Some(format!("{base_url}/token")),
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -11641,7 +11645,7 @@ mod tests {
             )),
             granted_scopes: vec!["read".to_string(), "offline_access".to_string()],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-            issuer: None,
+            issuer: Some(format!("{base_url}/token")),
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -11679,7 +11683,7 @@ mod tests {
             )),
             granted_scopes: vec![],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-            issuer: None,
+            issuer: Some(format!("{base_url}/token")),
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -11718,7 +11722,7 @@ mod tests {
             )),
             granted_scopes: vec!["mcp_api".to_string(), "refresh_token".to_string()],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-            issuer: None,
+            issuer: Some(format!("{base_url}/token")),
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -11750,7 +11754,7 @@ mod tests {
             )),
             granted_scopes: grant.iter().map(|s| s.to_string()).collect(),
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-            issuer: None,
+            issuer: Some(format!("{base_url}/token")),
         };
         manager.credential_store.save(stored).await.unwrap();
         manager
@@ -11838,7 +11842,7 @@ mod tests {
             )),
             granted_scopes: vec!["read".to_string(), "write".to_string()],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-            issuer: None,
+            issuer: Some(format!("{base_url}/token")),
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -11885,7 +11889,7 @@ mod tests {
             )),
             granted_scopes: vec![],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-            issuer: None,
+            issuer: Some(format!("{base_url}/token")),
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -11949,7 +11953,7 @@ mod tests {
             )),
             granted_scopes: vec![],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-            issuer: None,
+            issuer: Some(format!("{base_url}/token")),
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -12046,7 +12050,8 @@ mod tests {
             Some(make_token_response_with_refresh("old-token", "old-refresh")),
             vec!["read".into()],
             Some(AuthorizationManager::now_epoch_secs()),
-        );
+        )
+        .with_issuer(Some("https://auth.example.com/token".into()));
         let credential_store = InMemoryCredentialStore::new();
         credential_store.save(credentials).await.unwrap();
         RefreshStore {
@@ -12320,10 +12325,16 @@ mod tests {
     }
 
     #[rstest]
-    #[case::metadata_with_another_issuer(Some("https://auth.example.com"))]
-    #[case::metadata_without_an_issuer(None)]
+    #[case::metadata_with_another_issuer(
+        Some("https://old.example.com"),
+        Some("https://auth.example.com")
+    )]
+    #[case::metadata_without_an_issuer(Some("https://old.example.com"), None)]
+    #[case::no_recorded_issuer(None, Some("https://auth.example.com"))]
+    #[case::no_recorded_issuer_and_metadata_without_one(None, None)]
     #[tokio::test]
-    async fn refresh_requires_authorization_when_stored_issuer_differs(
+    async fn refresh_requires_authorization_unless_stored_issuer_matches(
+        #[case] stored_issuer: Option<&str>,
         #[case] metadata_issuer: Option<&str>,
     ) {
         let store = refresh_store().await;
@@ -12333,7 +12344,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
-            .with_issuer(Some("https://old.example.com".into()));
+            .with_issuer(stored_issuer.map(str::to_string));
         store.credentials.save(credentials.clone()).await.unwrap();
         let http_client = refresh_http_client(&store);
         let manager = refresh_manager_configured_for(
@@ -12457,12 +12468,15 @@ mod tests {
         manager.configure_client(test_client_config()).unwrap();
         manager
             .credential_store
-            .save(StoredCredentials::new(
-                "my-client".into(),
-                Some(make_token_response_with_refresh("old-token", "old-refresh")),
-                vec!["read".into()],
-                Some(AuthorizationManager::now_epoch_secs()),
-            ))
+            .save(
+                StoredCredentials::new(
+                    "my-client".into(),
+                    Some(make_token_response_with_refresh("old-token", "old-refresh")),
+                    vec!["read".into()],
+                    Some(AuthorizationManager::now_epoch_secs()),
+                )
+                .with_issuer(Some(format!("{base_url}/token"))),
+            )
             .await
             .unwrap();
         *manager.current_scopes.write().await = vec!["stale".into()];
