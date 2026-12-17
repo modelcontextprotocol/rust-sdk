@@ -197,6 +197,33 @@ async fn test_client_credentials_flow_client_secret() {
 }
 
 #[tokio::test]
+async fn test_client_credentials_flow_with_expected_issuer() {
+    let (base_url, _addr) = start_mock_server().await;
+
+    let mut oauth_state = OAuthState::new(&base_url, None).await.unwrap();
+    oauth_state.set_expected_issuer(base_url.as_str()).unwrap();
+
+    let config = ClientCredentialsConfig::ClientSecret {
+        client_id: "test-m2m-client".to_string(),
+        client_secret: "test-m2m-secret".to_string(),
+        scopes: vec!["read".to_string()],
+        resource: Some(base_url.clone()),
+    };
+
+    oauth_state
+        .authenticate_client_credentials(config)
+        .await
+        .unwrap();
+
+    let manager = oauth_state
+        .into_authorization_manager()
+        .expect("Should be in Authorized state");
+
+    let token = manager.get_access_token().await.unwrap();
+    assert_eq!(token, "m2m-access-token-12345");
+}
+
+#[tokio::test]
 async fn test_client_credentials_discovers_path_inserted_oauth_metadata() {
     let (base_url, _addr) = start_path_insert_metadata_server().await;
     let resource_url = format!("{base_url}/mcp");

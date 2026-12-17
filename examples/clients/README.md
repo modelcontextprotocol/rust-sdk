@@ -62,6 +62,7 @@ A client demonstrating how to authenticate with an MCP server using OAuth.
 A client demonstrating the OAuth 2.0 Client Credentials flow from SEP-1046.
 
 - Accepts the server URL, client ID, and client secret as command-line arguments
+- Optionally accepts the issuer of the authorization server the client is registered with, and fails unless the server's metadata names that issuer
 - Authenticates without an interactive browser or callback server
 - Establishes an authorized connection and retrieves the available tools
 
@@ -117,7 +118,7 @@ cargo run -p mcp-client-examples --example clients_oauth_client
 
 # Run the OAuth Client Credentials example
 cargo run -p mcp-client-examples --example clients_client_credentials -- \
-  <server_url> <client_id> <client_secret>
+  <server_url> <client_id> <client_secret> [expected_issuer]
 
 # Run the sampling standard I/O client example
 cargo run -p mcp-client-examples --example clients_sampling_stdio
