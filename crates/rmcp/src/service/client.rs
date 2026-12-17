@@ -105,6 +105,13 @@ fn contentless_call_tool_result(result: ServerResult) -> Option<CallToolResult> 
     })
 }
 
+/// Whether `result` is a spec `EmptyResult`. One may carry `_meta` or
+/// `resultType`, and then decodes as the same variants a contentless
+/// `tools/call` reply does.
+fn is_empty_result(result: ServerResult) -> bool {
+    contentless_call_tool_result(result).is_some()
+}
+
 /// It represents the error that may occur when serving the client.
 ///
 /// if you want to handle the error, you can use `serve_client_with_ct` or `serve_client` with `Result<RunningService<RoleClient, S>, ClientError>`
@@ -1462,9 +1469,10 @@ macro_rules! method {
                     extensions: Default::default(),
                 }))
                 .await?;
-            match result {
-                ServerResult::EmptyResult(_) => Ok(()),
-                _ => Err(ServiceError::UnexpectedResponse),
+            if is_empty_result(result) {
+                Ok(())
+            } else {
+                Err(ServiceError::UnexpectedResponse)
             }
         }
     };
@@ -1749,9 +1757,10 @@ impl Peer<RoleClient> {
                 params,
             )))
             .await?;
-        match result {
-            ServerResult::TaskAckResult(_) | ServerResult::EmptyResult(_) => Ok(()),
-            _ => Err(ServiceError::UnexpectedResponse),
+        if is_empty_result(result) {
+            Ok(())
+        } else {
+            Err(ServiceError::UnexpectedResponse)
         }
     }
 
@@ -1763,9 +1772,10 @@ impl Peer<RoleClient> {
                 params,
             )))
             .await?;
-        match result {
-            ServerResult::TaskAckResult(_) | ServerResult::EmptyResult(_) => Ok(()),
-            _ => Err(ServiceError::UnexpectedResponse),
+        if is_empty_result(result) {
+            Ok(())
+        } else {
+            Err(ServiceError::UnexpectedResponse)
         }
     }
 
