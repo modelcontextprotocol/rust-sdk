@@ -2749,7 +2749,7 @@ impl AuthorizationManager {
         if stored_credentials.recorded_for(
             self.client_issuer.as_deref(),
             oauth_client.token_uri().as_str(),
-        ) == Some(false)
+        ) != Some(true)
         {
             tracing::warn!(
                 stored_issuer = ?stored_credentials.issuer,
