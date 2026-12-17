@@ -269,12 +269,70 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_router_deferred_notifier_e2e() {
-        let mut router = Router::new(DummyHandler).with_tool(tool::ToolRoute::new_dyn(
+    fn test_tool() -> tool::ToolRoute<DummyHandler> {
+        tool::ToolRoute::new_dyn(
             Tool::new("my_tool", "test", Arc::new(Default::default())),
             |_ctx| Box::pin(async { Ok(CallToolResult::default().into()) }),
-        ));
+        )
+    }
+
+    #[tokio::test]
+    async fn bound_notifier_from_outside_local_set_runs_middleware_once() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        use crate::{
+            ServiceError,
+            extension::{Middleware, MiddlewareFuture, Next, Server},
+            service::serve_directly,
+        };
+
+        struct Count(Arc<AtomicUsize>);
+        impl Middleware<RoleServer> for Count {
+            fn notify<'a>(
+                &'a self,
+                notification: ServerNotification,
+                _: &'a Peer<RoleServer>,
+                next: Next<'a, ServerNotification, (), ServiceError>,
+            ) -> MiddlewareFuture<'a, Result<(), ServiceError>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                next.run(notification)
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut server = Server::new(DummyHandler);
+        server.layer(Count(calls.clone()));
+        let server = server.build()?;
+        let (io, remote) = tokio::io::duplex(4096);
+        let local = tokio::task::LocalSet::new();
+        let running = local
+            .run_until(async { serve_directly::<RoleServer, _, _, _, _>(server, io, None) })
+            .await;
+
+        // A synchronous router update need not run inside the service's LocalSet.
+        let mut tools = tool::ToolRouter::new().with_route(test_tool());
+        tools.bind_peer_notifier(running.peer());
+        tools.disable_route("my_tool");
+
+        let mut line = String::new();
+        let mut reader = BufReader::new(remote);
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            reader.read_line(&mut line),
+        );
+        local.run_until(read).await??;
+        let message: serde_json::Value = serde_json::from_str(&line)?;
+        assert_eq!(message["method"], "notifications/tools/list_changed");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        local.run_until(running.cancel()).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_router_deferred_notifier_e2e() {
+        let mut router = Router::new(DummyHandler).with_tool(test_tool());
 
         let id_provider: Arc<dyn RequestIdProvider> =
             Arc::new(AtomicU32RequestIdProvider::default());
