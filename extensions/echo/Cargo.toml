@@ -1,0 +1,16 @@
+[package]
+name = "mcp-example-echo"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+rmcp = { path = "../../crates/rmcp", default-features = false, features = ["server"] }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+rmcp = { path = "../../crates/rmcp", default-features = false, features = ["client"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
