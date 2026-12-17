@@ -1718,8 +1718,8 @@ impl AuthorizationManager {
     /// The value is compared with the metadata's `issuer` as a string, so pass
     /// the issuer exactly as the authorization server publishes it. Only a
     /// trailing slash on an issuer without a path is ignored. When a resource
-    /// names several authorization servers, the first one that publishes
-    /// metadata is the one compared.
+    /// names several authorization servers, discovery uses the one whose
+    /// metadata names this issuer.
     ///
     /// Call this before metadata is resolved or set. It returns an error once
     /// the manager holds metadata, so that every OAuth client the manager
