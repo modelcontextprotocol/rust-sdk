@@ -2518,6 +2518,20 @@ mod request_timeout_tests {
     struct TestServer;
     impl crate::ServerHandler for TestServer {}
 
+    fn timeout_options() -> [fn() -> PeerRequestOptions; 4] {
+        const TIMEOUT: Duration = Duration::from_millis(5);
+        [
+            || PeerRequestOptions::with_timeout(TIMEOUT),
+            || PeerRequestOptions::with_timeout(TIMEOUT).reset_timeout_on_progress(),
+            || PeerRequestOptions::no_options().with_max_total_timeout(TIMEOUT),
+            || {
+                PeerRequestOptions::with_timeout(Duration::from_secs(60))
+                    .reset_timeout_on_progress()
+                    .with_max_total_timeout(TIMEOUT)
+            },
+        ]
+    }
+
     #[tokio::test(start_paused = true)]
     async fn timeout_does_not_wait_for_outbound_capacity() {
         let (peer, mut outbound) =
@@ -2760,7 +2774,10 @@ mod request_timeout_tests {
     async fn timeout_cleanup_does_not_depend_on_cancellation_delivery() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                for initially_untimed in [false, true] {
+                let cases = timeout_options()
+                    .into_iter()
+                    .flat_map(|options| [(options, false), (options, true)]);
+                for (options, initially_untimed) in cases {
                     for queued in [false, true] {
                         for blocked in ["none", "limit", "full", "closed"] {
                             // Closing a running service already clears all responders; the
@@ -2785,9 +2802,7 @@ mod request_timeout_tests {
                                 )
                                 .await
                                 .unwrap();
-                            handle.options =
-                                PeerRequestOptions::with_timeout(Duration::from_millis(5))
-                                    .reset_timeout_on_progress();
+                            handle.options = options();
                             let token = handle.progress_token.clone();
                             let id = handle.id.clone();
                             // Public handle fields may be changed; cleanup belongs to the
@@ -2884,7 +2899,10 @@ mod request_timeout_tests {
     async fn retargeted_timeout_cleans_up_only_its_registration() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                for swap_receivers in [false, true] {
+                let cases = timeout_options()
+                    .into_iter()
+                    .flat_map(|options| [(options, false), (options, true)]);
+                for (options, swap_receivers) in cases {
                     let mut peers = Vec::new();
                     let mut remotes = Vec::new();
                     let mut services = Vec::new();
@@ -2900,6 +2918,7 @@ mod request_timeout_tests {
                             peer.clone(),
                             outbound,
                             Default::default(),
+                            false,
                             CancellationToken::new(),
                         ));
                         peers.push(peer);
@@ -2908,7 +2927,7 @@ mod request_timeout_tests {
                     let mut first = peers[0]
                         .send_request_with_option(
                             crate::model::ServerRequest::PingRequest(Default::default()),
-                            PeerRequestOptions::with_timeout(Duration::from_millis(5)),
+                            options(),
                         )
                         .await
                         .unwrap();

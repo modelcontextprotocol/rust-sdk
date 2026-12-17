@@ -485,6 +485,8 @@ impl ServiceRole for RoleClient {
 
     // 2026-07-28 removed every server-to-client request (SEP-2575, SEP-2322).
     // Match by name: a malformed built-in request deserializes as `CustomRequest`.
+    // The error goes out even on Streamable HTTP, which forbids client responses,
+    // so the server gets an answer instead of waiting for a timeout.
     fn enforce_peer_request(
         peer_request: &Self::PeerReq,
         peer_info: Option<&Self::PeerInfo>,
