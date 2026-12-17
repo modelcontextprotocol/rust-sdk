@@ -18,11 +18,12 @@ use axum::{
 };
 use futures::{StreamExt, stream};
 use rmcp::{
-    ServiceError, ServiceExt,
+    ClientServiceExt, ServiceError, ServiceExt,
     model::{ClientConfig, ProtocolVersion},
-    service::ClientInitializeError,
+    service::{ClientInitializeError, ClientLifecycleMode},
     transport::{
         StreamableHttpClientTransport,
+        common::client_side_sse::{FixedInterval, NeverRetry},
         streamable_http_client::{StreamableHttpClientTransportConfig, StreamableHttpError},
     },
 };
@@ -116,12 +117,267 @@ async fn initialize_sse_error_with_stream_held_open_returns_jsonrpc_error() {
     assert_initialize_jsonrpc_error(uri).await;
 }
 
-type PostLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
+type RequestLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+fn initialize_result(id: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0", "id": id,
+        "result": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "serverInfo": {"name": "mock", "version": "1"}
+        }
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Handshake {
+    Stateless,
+    Session,
+    Fallback,
+    Recovery,
+}
+
+async fn spawn_interrupted_initialize(
+    handshake: Handshake,
+    session: Option<&'static str>,
+    log: RequestLog,
+) -> String {
+    let requests = log.clone();
+    let pending = Arc::new(Mutex::new(None));
+    let resume = pending.clone();
+    let gets = log;
+    let router = Router::new().route(
+        "/mcp",
+        post(move |headers: HeaderMap, body: Bytes| {
+            let requests = requests.clone();
+            let pending = pending.clone();
+            async move {
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let method = request["method"].as_str().unwrap();
+                let id = request["id"].clone();
+                let sid = headers
+                    .get("mcp-session-id")
+                    .map(|v| v.to_str().unwrap().to_owned());
+                let mut log = requests.lock().unwrap();
+                let first = log.is_empty();
+                log.push((method.to_owned(), sid.clone()));
+                match method {
+                    "server/discover" => json_response(
+                        json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "error": {"code": -32601, "message": "Method not found"}
+                        }),
+                        None,
+                    ),
+                    "initialize" if handshake == Handshake::Recovery && first => {
+                        json_response(initialize_result(id), Some("old"))
+                    }
+                    "initialize" => {
+                        *pending.lock().unwrap() = Some((id, tokio::time::Instant::now()));
+                        let mut response =
+                            Response::builder().header("content-type", "text/event-stream");
+                        if let Some(session) = session {
+                            response = response.header("mcp-session-id", session);
+                        }
+                        response
+                            .body(Body::from("id: 17\nretry: 20\ndata:\n\n"))
+                            .unwrap()
+                    }
+                    "notifications/initialized" => {
+                        Response::builder().status(202).body(Body::empty()).unwrap()
+                    }
+                    "tools/list" if sid.as_deref() == Some("old") => {
+                        Response::builder().status(404).body(Body::empty()).unwrap()
+                    }
+                    "tools/list" => json_response(
+                        json!({"jsonrpc":"2.0", "id":id, "result":{"tools":[]}}),
+                        None,
+                    ),
+                    _ => panic!("unexpected POST {method}"),
+                }
+            }
+        })
+        .get(move |headers: HeaderMap| {
+            let resume = resume.clone();
+            let gets = gets.clone();
+            async move {
+                // A session can also open a standalone listener after startup.
+                let Some(cursor) = headers.get("last-event-id") else {
+                    return Response::builder().status(405).body(Body::empty()).unwrap();
+                };
+                let sid = headers
+                    .get("mcp-session-id")
+                    .map(|v| v.to_str().unwrap().to_owned());
+                gets.lock()
+                    .unwrap()
+                    .push((format!("GET {}", cursor.to_str().unwrap()), sid));
+                assert_eq!(headers["authorization"], "Bearer test");
+                assert_eq!(headers["x-test"], "custom");
+                let (id, start) = resume.lock().unwrap().take().unwrap();
+                assert!(start.elapsed() >= Duration::from_millis(20));
+                sse_response(initialize_result(id), true)
+            }
+        }),
+    );
+    spawn(router).await
+}
+
+#[rstest::rstest]
+#[case::stateless(Handshake::Stateless)]
+#[case::session(Handshake::Session)]
+#[case::discover_fallback(Handshake::Fallback)]
+#[case::session_recovery(Handshake::Recovery)]
+#[tokio::test]
+async fn initialize_resumes_without_reposting(#[case] handshake: Handshake) {
+    let session = (handshake != Handshake::Stateless).then_some("new");
+    let log = RequestLog::default();
+    let uri = spawn_interrupted_initialize(handshake, session, log.clone()).await;
+    let mut config = StreamableHttpClientTransportConfig::with_uri(uri).auth_header("test");
+    config.custom_headers.insert(
+        http::HeaderName::from_static("x-test"),
+        "custom".parse().unwrap(),
+    );
+    // The server's 20 ms retry must override a delay longer than the test timeout.
+    let mut policy = FixedInterval::default();
+    policy.duration = Duration::from_secs(60);
+    config.retry_config = Arc::new(policy);
+    let mode = if handshake == Handshake::Fallback {
+        ClientLifecycleMode::Auto {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            legacy_version: Some(ProtocolVersion::V_2025_11_25),
+        }
+    } else {
+        ClientLifecycleMode::Initialize
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let client = ClientConfig::default()
+            .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
+            .serve_with_lifecycle(StreamableHttpClientTransport::from_config(config), mode)
+            .await
+            .unwrap();
+        client.list_tools(None).await.unwrap();
+        client.cancel().await.unwrap();
+    })
+    .await
+    .expect("initialize must finish without waiting for SSE EOF");
+
+    let mut expected = Vec::new();
+    if handshake == Handshake::Fallback {
+        expected.push(("server/discover".into(), None));
+    }
+    if handshake == Handshake::Recovery {
+        expected.extend([
+            ("initialize".into(), None),
+            ("notifications/initialized".into(), Some("old".into())),
+            ("tools/list".into(), Some("old".into())),
+        ]);
+    }
+    expected.extend([
+        ("initialize".into(), None),
+        ("GET 17".into(), session.map(str::to_owned)),
+        (
+            "notifications/initialized".into(),
+            session.map(str::to_owned),
+        ),
+        ("tools/list".into(), session.map(str::to_owned)),
+    ]);
+    assert_eq!(*log.lock().unwrap(), expected);
+}
+
+#[rstest::rstest]
+#[case::no_cursor("retry: 1\ndata:\n\n", true)]
+#[case::reset("id: 17\nretry: 1\ndata:\n\nid:\ndata:\n\n", true)]
+#[case::disabled("id: 17\nretry: 1\ndata:\n\n", false)]
+#[case::invalid_json("id: 17\nretry: 1\ndata: invalid\n\n", true)]
+#[tokio::test]
+async fn failed_initialize_does_not_retry(#[case] body: &'static str, #[case] retry: bool) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let calls = log.clone();
+    let router = Router::new().route(
+        "/mcp",
+        axum::routing::any(move |method: http::Method| {
+            calls.lock().unwrap().push(method);
+            async move {
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from(body))
+                    .unwrap()
+            }
+        }),
+    );
+    let mut config = StreamableHttpClientTransportConfig::with_uri(spawn(router).await);
+    if !retry {
+        config.retry_config = Arc::new(NeverRetry::default());
+    }
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        ClientConfig::default()
+            .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
+            .serve(StreamableHttpClientTransport::from_config(config)),
+    )
+    .await
+    .expect("non-resumable initialization must fail promptly");
+    assert!(matches!(
+        result,
+        Err(ClientInitializeError::ConnectionClosed(_))
+    ));
+    assert_eq!(*log.lock().unwrap(), [http::Method::POST]);
+}
+
+fn interrupted_initialize() -> Response<Body> {
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from("id: 17\nretry: 1\ndata:\n\n"))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn cancellation_stops_an_in_flight_initialize_resume() {
+    let resuming = Arc::new(tokio::sync::Notify::new());
+    let started = resuming.clone();
+    let router = Router::new().route(
+        "/mcp",
+        post(|| async { interrupted_initialize() }).get(move || {
+            started.notify_one();
+            std::future::pending::<Response<Body>>()
+        }),
+    );
+    let transport = StreamableHttpClientTransport::from_uri(spawn(router).await);
+    let cancel = transport.cancel_token();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let startup = tokio::spawn(().serve(transport));
+        resuming.notified().await;
+        cancel.cancel();
+        assert!(startup.await.unwrap().is_err());
+    })
+    .await
+    .expect("cancellation should stop the pending resume GET");
+}
+
+#[tokio::test]
+async fn resumed_initialize_preserves_jsonrpc_error() {
+    let pending = Arc::new(Mutex::new(None));
+    let resume = pending.clone();
+    let router = Router::new().route(
+        "/mcp",
+        post(move |body: Bytes| {
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            *pending.lock().unwrap() = Some(request["id"].clone());
+            async { interrupted_initialize() }
+        })
+        .get(move |headers: HeaderMap| async move {
+            assert_eq!(headers["last-event-id"], "17");
+            let id = resume.lock().unwrap().take().unwrap();
+            sse_response(initialize_error(id), true)
+        }),
+    );
+    assert_initialize_jsonrpc_error(spawn(router).await).await;
+}
 
 /// Accepts the first initialize as session `s1`, expires `s1` on the next
 /// request, and answers the re-initialize with an error.
-async fn spawn_reinit_error_server(error_over_sse: bool) -> (String, PostLog) {
-    let log = PostLog::default();
+async fn spawn_reinit_error_server(error_over_sse: bool) -> (String, RequestLog) {
+    let log = RequestLog::default();
     let initialized = Arc::new(Mutex::new(false));
     let router = Router::new().route(
         "/mcp",
@@ -141,18 +397,9 @@ async fn spawn_reinit_error_server(error_over_sse: bool) -> (String, PostLog) {
                     let first_initialize = method == "initialize"
                         && !std::mem::replace(&mut *initialized.lock().unwrap(), true);
                     match method.as_str() {
-                        "initialize" if first_initialize => json_response(
-                            json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {
-                                    "protocolVersion": "2025-11-25",
-                                    "capabilities": {},
-                                    "serverInfo": { "name": "mock", "version": "1" }
-                                }
-                            }),
-                            Some("s1"),
-                        ),
+                        "initialize" if first_initialize => {
+                            json_response(initialize_result(id), Some("s1"))
+                        }
                         "initialize" if error_over_sse => sse_response(initialize_error(id), true),
                         "initialize" => json_response(initialize_error(id), None),
                         "notifications/initialized" => {

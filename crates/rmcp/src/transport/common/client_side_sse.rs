@@ -402,6 +402,37 @@ where
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Option<Self::Item>> {
         loop {
+            let event = match ready!(self.as_mut().poll_next_event(cx, false)) {
+                Some(Ok(event)) => event,
+                Some(Err(error)) => return Poll::Ready(Some(Err(error))),
+                None => return Poll::Ready(None),
+            };
+            if let Some(data) = event.data {
+                match serde_json::from_str::<ServerJsonRpcMessage>(&data) {
+                    Ok(message) => return Poll::Ready(Some(Ok(message))),
+                    Err(e) => {
+                        let last_id = self.last_event_id.as_deref().unwrap_or("");
+                        tracing::debug!(last_event_id=%last_id, "failed to deserialize server message: {e}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<R: SseStreamReconnect> SseAutoReconnectStream<R> {
+    /// Initialization needs the same reconnect logic but must surface malformed JSON.
+    pub(crate) fn into_events(self) -> impl Stream<Item = Result<Sse, R::Error>> + Unpin {
+        let mut stream = Box::pin(self);
+        futures::stream::poll_fn(move |cx| stream.as_mut().poll_next_event(cx, true))
+    }
+
+    fn poll_next_event(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        include_control_events: bool,
+    ) -> Poll<Option<Result<Sse, R::Error>>> {
+        loop {
             let mut this = self.as_mut().project();
             // let this_state = this.state.as_mut().project()
             let state = this.state.as_mut().project();
@@ -413,15 +444,17 @@ where
                                 *this.server_retry_interval =
                                     Some(Duration::from_millis(new_server_retry));
                             }
+                            // An empty id resets the cursor. An omitted id leaves it unchanged.
                             if let Some(ref event_id) = sse.id {
-                                *this.last_event_id = Some(event_id.clone());
+                                *this.last_event_id =
+                                    (!event_id.is_empty()).then(|| event_id.clone());
                             }
                             // Only treat blank/`message` events as JSON-RPC payloads.
                             // Other control frames (endpoint, ping, etc.) are passed to
                             // the reconnection handler.
                             let is_message_event =
                                 matches!(sse.event.as_deref(), None | Some("") | Some("message"));
-                            if !is_message_event {
+                            if !include_control_events && !is_message_event {
                                 match this.connector.handle_control_event(&sse) {
                                     Ok(()) => continue,
                                     Err(e) => {
@@ -430,23 +463,7 @@ where
                                     }
                                 }
                             }
-                            if let Some(data) = sse.data {
-                                match serde_json::from_str::<ServerJsonRpcMessage>(&data) {
-                                    Err(e) => {
-                                        // Downgrade to debug to avoid noisy logs when servers emit
-                                        // non-JSON payloads as message frames. Include last_event_id
-                                        // to aid troubleshooting while keeping default behaviour.
-                                        let last_id = this.last_event_id.as_deref().unwrap_or("");
-                                        tracing::debug!(last_event_id=%last_id, "failed to deserialize server message: {e}");
-                                        continue;
-                                    }
-                                    Ok(message) => {
-                                        return Poll::Ready(Some(Ok(message)));
-                                    }
-                                };
-                            } else {
-                                continue;
-                            }
+                            return Poll::Ready(Some(Ok(sse)));
                         }
                         Some(Err(e)) => {
                             if is_event_too_large_error(&e) {

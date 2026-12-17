@@ -341,9 +341,22 @@ impl StreamableHttpPostResponse {
     where
         E: std::error::Error + Send + Sync + 'static,
     {
+        self.expect_initialized_with(|stream, _| stream.map(|event| event.map_err(Into::into)))
+            .await
+    }
+
+    async fn expect_initialized_with<E, S>(
+        self,
+        events: impl FnOnce(BoxedSseStream, Option<&str>) -> S,
+    ) -> Result<(ServerJsonRpcMessage, Option<String>), StreamableHttpError<E>>
+    where
+        E: std::error::Error + Send + Sync + 'static,
+        S: Stream<Item = Result<Sse, StreamableHttpError<E>>> + Unpin,
+    {
         match self {
             Self::Json(message, session_id) => Ok((message, session_id)),
-            Self::Sse(mut stream, session_id) => {
+            Self::Sse(stream, session_id) => {
+                let mut stream = events(stream, session_id.as_deref());
                 while let Some(event) = stream.next().await {
                     let event = event?;
                     let payload = event.data.unwrap_or_default();
@@ -901,13 +914,9 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         }
     }
 
-    /// Convert an SSE stream into JSON-RPC messages with reconnect semantics.
-    ///
-    /// This is used for request-scoped SSE responses as well as the standalone
-    /// GET stream. A request-scoped stream can close before its response arrives,
-    /// and SEP-1699 requires the client to honor `retry` and resume with
-    /// `Last-Event-ID` in that case.
-    fn reconnecting_sse_to_jsonrpc(
+    /// Resume a request-scoped SSE stream via GET after a server-supplied
+    /// event ID, honoring the retry interval (SEP-1699).
+    fn reconnecting_response_stream(
         stream: BoxedSseStream,
         client: C,
         session_id: Option<Arc<str>>,
@@ -916,8 +925,7 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         custom_headers: HashMap<HeaderName, HeaderValue>,
         max_sse_event_size: usize,
         retry_config: Arc<dyn SseRetryPolicy>,
-    ) -> impl Stream<Item = Result<ServerJsonRpcMessage, StreamableHttpError<C::Error>>> + Send + 'static
-    {
+    ) -> SseAutoReconnectStream<StreamableHttpClientReconnect<C>> {
         SseAutoReconnectStream::new_after_event_id(
             stream,
             StreamableHttpClientReconnect {
@@ -946,7 +954,7 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         max_sse_event_size: usize,
         retry_config: Arc<dyn SseRetryPolicy>,
     ) -> BoxStream<'static, Result<ServerJsonRpcMessage, StreamableHttpError<C::Error>>> {
-        Self::reconnecting_sse_to_jsonrpc(
+        Self::reconnecting_response_stream(
             stream,
             client,
             session_id,
@@ -1097,6 +1105,30 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         });
     }
 
+    // Resume the original initialize POST, including the session it just created.
+    // There are no negotiated protocol headers until we read its response.
+    async fn read_initialize_response(
+        response: StreamableHttpPostResponse,
+        client: C,
+        config: &StreamableHttpClientTransportConfig,
+    ) -> Result<(ServerJsonRpcMessage, Option<String>), StreamableHttpError<C::Error>> {
+        response
+            .expect_initialized_with(move |stream, session_id| {
+                Self::reconnecting_response_stream(
+                    stream,
+                    client,
+                    session_id.map(Arc::from),
+                    config.uri.clone(),
+                    config.auth_header.clone(),
+                    config.custom_headers.clone(),
+                    config.max_sse_event_size,
+                    config.retry_config.clone(),
+                )
+                .into_events()
+            })
+            .await
+    }
+
     /// Performs a transparent re-initialization handshake after a session-expired 404.
     ///
     /// Takes an owned clone of the client (avoiding `&self` across `.await` so the
@@ -1110,10 +1142,7 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
     async fn perform_reinitialization(
         client: C,
         saved_init_request: ClientJsonRpcMessage,
-        uri: Arc<str>,
-        auth_header: Option<String>,
-        custom_headers: HashMap<HeaderName, HeaderValue>,
-        response_limits: StreamableHttpResponseLimits,
+        config: &StreamableHttpClientTransportConfig,
     ) -> Result<
         (
             Option<Arc<str>>,
@@ -1122,18 +1151,18 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         ),
         StreamableHttpError<C::Error>,
     > {
-        let (init_msg, new_session_id_str) = client
+        let response = client
             .post_message_with_response_limits(
-                uri.clone(),
+                config.uri.clone(),
                 saved_init_request,
                 None,
-                auth_header.clone(),
-                custom_headers.clone(),
-                response_limits,
+                config.auth_header.clone(),
+                config.custom_headers.clone(),
+                config.response_limits(),
             )
-            .await?
-            .expect_initialized::<C::Error>()
             .await?;
+        let (init_msg, new_session_id_str) =
+            Self::read_initialize_response(response, client.clone(), config).await?;
         if let ServerJsonRpcMessage::Error(error) = init_msg {
             return Err(StreamableHttpError::ReinitializationFailed(error.error));
         }
@@ -1141,7 +1170,7 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         let new_session_id: Option<Arc<str>> = new_session_id_str.map(|s| Arc::from(s.as_str()));
 
         let (negotiated_version, new_protocol_headers) =
-            negotiate_version_headers(&init_msg, custom_headers);
+            negotiate_version_headers(&init_msg, config.custom_headers.clone());
         warn_on_sessionless_version(new_session_id.as_ref(), &negotiated_version);
 
         let initialized_notification = ClientJsonRpcMessage::notification(
@@ -1159,12 +1188,12 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         );
         client
             .post_message_with_response_limits(
-                uri,
+                config.uri.clone(),
                 initialized_notification,
                 session_id_for_version(new_session_id.as_ref(), &negotiated_version),
-                auth_header,
+                config.auth_header.clone(),
                 initialized_headers,
-                response_limits,
+                config.response_limits(),
             )
             .await?
             .expect_accepted_or_json::<C::Error>()?;
@@ -1247,9 +1276,21 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
         {
             Ok(res) => {
                 let _ = responder.send(Ok(()));
-                res.expect_initialized::<C::Error>().await.map_err(
-                    WorkerQuitReason::fatal_context("process initialize response"),
-                )?
+                let result = if is_legacy_startup {
+                    transport_task_ct
+                        .run_until_cancelled(Self::read_initialize_response(
+                            res,
+                            self.client.clone(),
+                            &config,
+                        ))
+                        .await
+                        .ok_or(WorkerQuitReason::Cancelled)?
+                } else {
+                    res.expect_initialized::<C::Error>().await
+                };
+                result.map_err(WorkerQuitReason::fatal_context(
+                    "process initialize response",
+                ))?
             }
             Err(err) => {
                 let msg = format!("{:?}", err);
@@ -1390,10 +1431,7 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                         Self::perform_reinitialization(
                             self.client.clone(),
                             saved_init_request.clone().expect("session recovery requires an initialize request"),
-                            config.uri.clone(),
-                            config.auth_header.clone(),
-                            config.custom_headers.clone(),
-                            config.response_limits(),
+                            &config,
                         ),
                     ) => result.unwrap_or(Err(StreamableHttpError::SessionRecoveryTimeout)),
                 };
@@ -1664,9 +1702,14 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                                 continue;
                             }
                         };
-                        let (initialize_response, new_session_id) = response
-                            .expect_initialized::<C::Error>()
+                        let (initialize_response, new_session_id) = transport_task_ct
+                            .run_until_cancelled(Self::read_initialize_response(
+                                response,
+                                self.client.clone(),
+                                &config,
+                            ))
                             .await
+                            .ok_or(WorkerQuitReason::Cancelled)?
                             .map_err(WorkerQuitReason::fatal_context(
                                 "process fallback initialize response",
                             ))?;
