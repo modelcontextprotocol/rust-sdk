@@ -179,6 +179,33 @@ fn parse_http_url(url: &str) -> Result<Url, DiscoveryError> {
         .ok_or_else(|| DiscoveryError::InvalidUrl(url.to_owned()))
 }
 
+/// Outbound request target after the discovery URL policy is applied.
+#[derive(Clone, Debug)]
+struct FetchRequestUrl(Url);
+
+impl FetchRequestUrl {
+    fn from_policy_url(url: Url, policy: &AddressPolicy) -> Result<Self, DiscoveryError> {
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(DiscoveryError::InvalidUrl(url.to_string()));
+        }
+        if url.scheme() == "http" && !is_loopback_url(&url) {
+            return Err(DiscoveryError::InsecureUrl(url));
+        }
+        if !policy.allows_url(&url) {
+            return Err(DiscoveryError::DisallowedAddress(url));
+        }
+        Ok(Self(url))
+    }
+
+    fn as_url(&self) -> &Url {
+        &self.0
+    }
+
+    fn into_url(self) -> Url {
+        self.0
+    }
+}
+
 /// Configures a [`DiscoveryClient`].
 #[derive(Debug)]
 pub struct DiscoveryClientBuilder {
@@ -338,19 +365,11 @@ impl DiscoveryClient {
 
     /// Returns the final URL, after same-origin redirects, and the body.
     async fn get(&self, url: Url, media_type: &str) -> Result<(Url, Bytes), DiscoveryError> {
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(DiscoveryError::InvalidUrl(url.to_string()));
-        }
-        if url.scheme() == "http" && !is_loopback_url(&url) {
-            return Err(DiscoveryError::InsecureUrl(url));
-        }
-        if !self.policy.allows_url(&url) {
-            return Err(DiscoveryError::DisallowedAddress(url));
-        }
+        let fetch_url = FetchRequestUrl::from_policy_url(url, &self.policy)?;
 
         let mut response = self
             .http
-            .get(url.clone())
+            .get(fetch_url.as_url().clone())
             .header(
                 header::ACCEPT,
                 format!("{media_type}, application/json;q=0.9"),
@@ -358,11 +377,15 @@ impl DiscoveryClient {
             .send()
             .await?;
         let status = response.status();
+        let requested = fetch_url.into_url();
         if status.is_redirection() {
-            return Err(DiscoveryError::CrossOriginRedirect(url));
+            return Err(DiscoveryError::CrossOriginRedirect(requested));
         }
         if !status.is_success() {
-            return Err(DiscoveryError::Status { url, status });
+            return Err(DiscoveryError::Status {
+                url: requested,
+                status,
+            });
         }
 
         let final_url = response.url().clone();

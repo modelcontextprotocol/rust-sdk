@@ -32,7 +32,7 @@ rustls = ["client", "reqwest?/rustls"]
 native-tls = ["client", "reqwest?/native-tls"]
 
 [dependencies]
-rmcp = { version = "3.12.1", path = "../rmcp", default-features = false }
+rmcp = { version = "3.15.0", path = "../rmcp", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2"

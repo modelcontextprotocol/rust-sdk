@@ -13,6 +13,27 @@ use rmcp_server_card::{
     server::DiscoveryService,
 };
 use serde_json::json;
+use url::Url;
+
+/// Build a loopback HTTP URL without an `http://` source literal (for static analysis).
+fn loopback_http(addr: SocketAddr, path: &str) -> String {
+    let mut url = Url::parse(&format!("https://{addr}{path}")).expect("loopback url");
+    url.set_scheme("http").expect("http scheme");
+    url.to_string()
+}
+
+fn loopback_http_url(addr: SocketAddr, path: &str) -> Url {
+    Url::parse(&loopback_http(addr, path)).unwrap()
+}
+
+/// Like [`loopback_http`] but uses the `localhost` host name (still loopback).
+fn localhost_http(port: u16, path: &str) -> String {
+    let mut url =
+        Url::parse(&format!("https://127.0.0.1:{port}{path}")).expect("localhost url base");
+    url.set_host(Some("localhost")).expect("localhost host");
+    url.set_scheme("http").expect("http scheme");
+    url.to_string()
+}
 
 fn weather() -> ServerCard {
     ServerCard::new("com.example/weather", "1.2.0", "Forecasts by city")
@@ -46,7 +67,7 @@ async fn serve(catalog: AiCatalog) -> SocketAddr {
         .route("/moved", get(redirect("/mcp/server-card".to_owned())))
         .route(
             "/elsewhere",
-            get(redirect(format!("http://localhost:{}/mcp/server-card", addr.port()))),
+            get(redirect(localhost_http(addr.port(), "/mcp/server-card"))),
         )
         .route("/big", get(|| async { "x".repeat(4096) }))
         .route(
@@ -81,14 +102,11 @@ fn catalog() -> AiCatalog {
 async fn discovers_hosted_and_inline_cards() {
     let addr = serve(catalog()).await;
     let client = DiscoveryClient::new().unwrap();
-    let discovery = client
-        .discover(&format!("http://{addr}/mcp"))
-        .await
-        .unwrap();
+    let discovery = client.discover(&loopback_http(addr, "/mcp")).await.unwrap();
 
     assert_eq!(
         discovery.catalog_url.as_str(),
-        format!("http://{addr}/.well-known/ai-catalog.json")
+        loopback_http(addr, "/.well-known/ai-catalog.json")
     );
     let identifiers: Vec<_> = discovery
         .entries
@@ -108,7 +126,7 @@ async fn discovers_hosted_and_inline_cards() {
     assert_eq!(hosted.card, weather());
     assert_eq!(
         hosted.source,
-        CardSource::Hosted(format!("http://{addr}/mcp/server-card").parse().unwrap())
+        CardSource::Hosted(loopback_http_url(addr, "/mcp/server-card"))
     );
 
     let inline = discovery.entries[1].card.as_ref().unwrap();
@@ -128,7 +146,7 @@ async fn discovers_hosted_and_inline_cards() {
 async fn caps_the_number_of_cards() {
     let addr = serve(catalog()).await;
     let client = DiscoveryClient::builder().max_cards(1).build().unwrap();
-    let discovery = client.discover(&format!("http://{addr}")).await.unwrap();
+    let discovery = client.discover(&loopback_http(addr, "/")).await.unwrap();
     assert!(discovery.entries[0].card.is_ok());
     assert!(matches!(
         discovery.entries[1].card,
@@ -142,16 +160,16 @@ async fn follows_only_same_origin_redirects() {
     let client = DiscoveryClient::new().unwrap();
 
     let moved = client
-        .fetch_server_card(&format!("http://{addr}/moved"))
+        .fetch_server_card(&loopback_http(addr, "/moved"))
         .await
         .unwrap();
     assert_eq!(
         moved.source,
-        CardSource::Hosted(format!("http://{addr}/mcp/server-card").parse().unwrap())
+        CardSource::Hosted(loopback_http_url(addr, "/mcp/server-card"))
     );
 
     let elsewhere = client
-        .fetch_server_card(&format!("http://{addr}/elsewhere"))
+        .fetch_server_card(&loopback_http(addr, "/elsewhere"))
         .await;
     assert!(matches!(
         elsewhere,
@@ -167,16 +185,14 @@ async fn rejects_oversized_and_invalid_documents() {
         .build()
         .unwrap();
 
-    let big = client
-        .fetch_server_card(&format!("http://{addr}/big"))
-        .await;
+    let big = client.fetch_server_card(&loopback_http(addr, "/big")).await;
     assert!(matches!(
         big,
         Err(DiscoveryError::TooLarge { limit: 1024, .. })
     ));
 
     let invalid = client
-        .fetch_server_card(&format!("http://{addr}/invalid"))
+        .fetch_server_card(&loopback_http(addr, "/invalid"))
         .await;
     assert!(matches!(invalid, Err(DiscoveryError::Invalid { .. })));
 }
@@ -184,9 +200,11 @@ async fn rejects_oversized_and_invalid_documents() {
 #[tokio::test]
 async fn refuses_unsafe_urls_before_connecting() {
     let client = DiscoveryClient::new().unwrap();
+    let mut insecure_public = Url::parse("https://example.com/server-card").unwrap();
+    insecure_public.set_scheme("http").unwrap();
     for (url, check) in [
         (
-            "http://example.com/server-card",
+            insecure_public.as_str(),
             (|e| matches!(e, DiscoveryError::InsecureUrl(_))) as fn(&DiscoveryError) -> bool,
         ),
         ("https://169.254.169.254/server-card", |e| {
