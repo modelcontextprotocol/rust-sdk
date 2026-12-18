@@ -4,7 +4,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use mcp_example_upload::{
+use mcp_example_files::{
     Storage, UploadedFile, call_with_file, client_extension, client_transport,
 };
 use rmcp::{

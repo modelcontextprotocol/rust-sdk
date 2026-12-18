@@ -1,30 +1,27 @@
+mod common;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
 
 use bytes::Bytes;
-use mcp_example_upload::{
-    ID, MAX_INLINE, MAX_SIZE, Storage, call_with_file, client_extension, client_transport,
+use common::{Result, Trace, connect_to, http_client};
+use mcp_example_files::{
+    ID, MAX_INLINE, MAX_SIZE, Storage, call_with_file, client_extension, download_only,
 };
 use rmcp::{
-    ClientLifecycleMode, ClientServiceExt, ErrorData, RoleClient, RoleServer, ServerHandler,
-    Service, ServiceError, ServiceExt,
-    extension::{Client, Extension, Server},
+    ErrorData, RoleClient, RoleServer, ServerHandler, Service, ServiceError,
+    extension::Extension,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ErrorCode, JsonObject,
-        ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerConfig, Tool,
+        ListToolsResult, PaginatedRequestParams, ServerConfig, Tool,
     },
     service::{RequestContext, RunningService},
 };
 use serde_json::{Value, json};
-use tokio::io::{
-    AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf, duplex, split,
-};
-
-#[path = "../src/tools.rs"]
-mod tools;
-use tools::Tools;
+#[path = "../examples/fingerprint/handler.rs"]
+mod fingerprint_tool;
+use fingerprint_tool::Tools;
 
 const TOOL: &str = "fingerprint";
 
@@ -43,73 +40,12 @@ async fn fingerprint<S: Service<RoleClient>>(
     .await
 }
 
-type Trace = Arc<Mutex<Vec<Value>>>;
-type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-// Record the JSON actually sent and optionally inject a bad response.
-async fn relay(
-    rx: ReadHalf<DuplexStream>,
-    mut tx: WriteHalf<DuplexStream>,
-    trace: Trace,
-    edit: fn(&mut Value),
-) {
-    let mut lines = BufReader::new(rx).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let mut message: Value = serde_json::from_str(&line).unwrap();
-        if message["result"]["resultType"] == "input_required"
-            || message["result"].get("structuredContent").is_some()
-        {
-            edit(&mut message["result"]);
-        }
-        let frame = format!("{message}\n");
-        trace.lock().unwrap().push(message);
-        if tx.write_all(frame.as_bytes()).await.is_err() {
-            break;
-        }
-    }
-}
-
 async fn connect(
     store: &Storage,
     extension: Option<Extension<RoleClient>>,
     edit: fn(&mut Value),
 ) -> Result<(RunningService<RoleClient, impl Service<RoleClient>>, Trace)> {
     connect_to(Tools, store, extension, edit).await
-}
-
-async fn connect_to(
-    tools: impl ServerHandler,
-    store: &Storage,
-    extension: Option<Extension<RoleClient>>,
-    edit: fn(&mut Value),
-) -> Result<(RunningService<RoleClient, impl Service<RoleClient>>, Trace)> {
-    let mut server = Server::new(tools);
-    server.register(store.extension())?;
-    let mut client = Client::new(());
-    if let Some(ext) = extension {
-        client.register(ext)?;
-    }
-    let trace = Trace::default();
-    let (a, to_server) = duplex(8192);
-    let (b, to_client) = duplex(8192);
-    let (from_server, to_server) = split(to_server);
-    let (from_client, to_client) = split(to_client);
-    tokio::spawn(relay(from_client, to_server, trace.clone(), |_| {}));
-    tokio::spawn(relay(from_server, to_client, trace.clone(), edit));
-    let server = server.build()?;
-    tokio::spawn(async move {
-        server.serve(a).await.unwrap().waiting().await.unwrap();
-    });
-    let client = client
-        .build()?
-        .serve_with_lifecycle(
-            client_transport(b),
-            ClientLifecycleMode::Discover {
-                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-            },
-        )
-        .await?;
-    Ok((client, trace))
 }
 
 #[tokio::test]
@@ -334,10 +270,7 @@ async fn upload(
     let meta = input.meta.unwrap();
     let url = meta[ID]["uploads"][0]["url"].as_str().unwrap();
     assert!(url.starts_with(&format!("http://{}/uploads/", store.address)));
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+    let http = http_client()?;
     assert_eq!(http.put(url).body(body).send().await?.status(), 204);
     Ok(params.with_request_state(input.request_state.unwrap()))
 }
@@ -425,7 +358,15 @@ async fn a_changed_or_removed_tool_invalidates_the_pending_upload() -> Result {
     let mut renamed = original.clone();
     renamed.title = Some("A new title".into());
 
-    for replacement in [Some(changed), Some(ordinary), Some(renamed), None] {
+    let mut gated = original.clone();
+    gated.meta = Some(download_only());
+    for replacement in [
+        Some(changed),
+        Some(ordinary),
+        Some(renamed),
+        Some(gated),
+        None,
+    ] {
         let retry = upload(&client, &store, params.clone(), "abc").await?;
         // Restoring the original definition must not revive rejected state.
         for definition in [replacement, Some(original.clone())] {
@@ -487,10 +428,7 @@ async fn state_cannot_substitute_for_bytes_or_be_reused() -> Result {
         client.call_tool(retry(file.clone())).await?.is_error,
         Some(true)
     );
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+    let http = http_client()?;
     assert_eq!(http.put(&url).body("ab").send().await?.status(), 400);
     assert_eq!(http.put(&url).body("abc").send().await?.status(), 204);
     assert_eq!(http.put(&url).body("abc").send().await?.status(), 409);

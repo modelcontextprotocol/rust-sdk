@@ -1,13 +1,18 @@
-//! The upload flow of SEP-3635, using the SEP-3371 builders and middleware.
-//! The library handles one top-level file argument per tool. The binary supplies the tools.
+//! SEP-3635 upload and download flows using SEP-3371 builders and middleware.
+//! Runnable applications live under examples/.
 
 mod client;
+mod download;
 mod server;
 mod transfer;
 mod uploaded_file;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-pub use client::{UPLOAD_STOPPED, call_with_file, client_extension, client_transport};
+pub use client::{
+    DownloadedFile, UPLOAD_STOPPED, call_with_file, client_extension, client_transport,
+    receive_file,
+};
+pub use download::{DownloadableFile, download_only};
 use rmcp::model::JsonObject;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

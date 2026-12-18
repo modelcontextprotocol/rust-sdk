@@ -1,5 +1,5 @@
 [package]
-name = "mcp-example-upload"
+name = "mcp-example-files"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"

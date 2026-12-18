@@ -9,7 +9,7 @@ use std::{
 use axum::{
     Router,
     extract::{DefaultBodyLimit, Path, State},
-    routing::put,
+    routing::{get, put},
 };
 use base64::{
     Engine,
@@ -31,13 +31,15 @@ use tokio::{net::TcpListener, task::JoinHandle};
 use uuid::Uuid;
 
 use crate::{
-    FileInput, ID, MAX_INLINE, MAX_SIZE, settings, sha256, supports_upload,
+    FileInput, ID, MAX_INLINE, MAX_SIZE,
+    download::{self, Downloads},
+    settings, sha256, supports_upload,
     uploaded_file::with_file,
 };
 
 const STATE_PREFIX: &str = "io.modelcontextprotocol/files:";
-const TTL: Duration = Duration::from_secs(120);
-const MAX_PENDING: usize = 8;
+pub(crate) const TTL: Duration = Duration::from_secs(120);
+pub(crate) const MAX_PENDING: usize = 8;
 
 struct Pending {
     tool: Tool,
@@ -54,6 +56,7 @@ type Slots = Arc<Mutex<HashMap<String, Pending>>>;
 pub struct Storage {
     pub address: SocketAddr,
     slots: Slots,
+    downloads: Downloads,
     task: JoinHandle<std::io::Result<()>>,
 }
 
@@ -68,7 +71,13 @@ impl Storage {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let slots = Slots::default();
+        let downloads = Downloads::default();
         let app = Router::new()
+            .route(
+                "/downloads/{token}",
+                get(download::retrieve).head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+            )
+            .with_state(downloads.clone())
             .route("/uploads/{token}", put(stage))
             .layer(DefaultBodyLimit::max(MAX_SIZE as usize))
             .with_state(slots.clone());
@@ -76,6 +85,7 @@ impl Storage {
         Ok(Self {
             address,
             slots,
+            downloads,
             task,
         })
     }
@@ -84,9 +94,10 @@ impl Storage {
     pub fn extension(&self) -> Extension<RoleServer> {
         let mut caps = settings();
         caps.insert("maxInlineBytes".into(), MAX_INLINE.into());
-        Extension::new(ID, caps).layer(Uploads {
+        Extension::new(ID, caps).layer(Files {
             address: self.address,
             slots: self.slots.clone(),
+            downloads: self.downloads.clone(),
         })
     }
 }
@@ -119,9 +130,10 @@ async fn stage(State(slots): State<Slots>, Path(token): Path<Uuid>, body: Bytes)
     StatusCode::NO_CONTENT
 }
 
-struct Uploads {
+struct Files {
     address: SocketAddr,
     slots: Slots,
+    downloads: Downloads,
 }
 
 enum Step {
@@ -187,19 +199,33 @@ fn verified(file: &FileInput, bytes: &Bytes) -> bool {
             .is_none_or(|d| d.value == sha256(bytes))
 }
 
-impl Uploads {
+impl Files {
     fn prepare(
         &self,
         params: &CallToolRequestParams,
         tool: Option<&Tool>,
         ctx: &RequestContext<RoleServer>,
+        can_download: bool,
     ) -> Result<Step, ErrorData> {
         let mut fields = tool.into_iter().flat_map(file_fields);
         let field = fields.next();
         let state = params.request_state.as_deref();
-        // A Files retry must never fall through to a replacement ordinary tool.
-        if field.is_none() && !state.is_some_and(|s| s.starts_with(STATE_PREFIX)) {
-            return Ok(Step::Pass);
+        let check_download = || {
+            if !can_download && tool.is_some_and(download::required) {
+                let mut required = ClientCapabilities::default();
+                let settings = rmcp::model::JsonObject::from_iter([("download".into(), json!({}))]);
+                required.extensions = Some([(ID.into(), settings)].into());
+                return Err(ErrorData::missing_required_client_capability(required));
+            }
+            Ok(())
+        };
+        // On a Files retry, invalidate a changed definition before checking
+        // capabilities, even when the replacement is now download-only.
+        if !state.is_some_and(|s| s.starts_with(STATE_PREFIX)) {
+            check_download()?;
+            if field.is_none() {
+                return Ok(Step::Pass);
+            }
         }
         if params.input_responses.is_some()
             || ctx.protocol_version() != Some(ProtocolVersion::V_2026_07_28)
@@ -228,6 +254,7 @@ impl Uploads {
                 slots.remove(state);
                 return Err(invalid_state());
             }
+            check_download()?;
             if args != slot.arguments {
                 return Err(invalid_state());
             }
@@ -307,7 +334,7 @@ impl Uploads {
     }
 }
 
-impl Middleware<RoleServer> for Uploads {
+impl Middleware<RoleServer> for Files {
     fn receive<'a>(
         &'a self,
         request: ClientRequest,
@@ -315,30 +342,50 @@ impl Middleware<RoleServer> for Uploads {
         next: Next<'a, ClientRequest, ServerResult, ErrorData>,
     ) -> MiddlewareFuture<'a, Result<ServerResult, ErrorData>> {
         Box::pin(async move {
-            if matches!(&request, ClientRequest::ListToolsRequest(_)) {
+            if !matches!(
+                &request,
+                ClientRequest::ListToolsRequest(_) | ClientRequest::CallToolRequest(_)
+            ) {
+                return next.run(request).await;
+            }
+            let caps = ctx.client_capabilities().and_then(|c| c.extensions);
+            let files = caps
+                .as_ref()
+                .and_then(|e| e.get(ID))
+                .filter(|v| !v.contains_key("revision"));
+            let can_download = ctx.protocol_version() == Some(ProtocolVersion::V_2026_07_28)
+                && files
+                    .and_then(|v| v.get("download"))
+                    .is_some_and(Value::is_object);
+
+            let ClientRequest::CallToolRequest(call) = &request else {
                 let mut reply = next.run(request).await?;
-                let visible = ctx
-                    .client_capabilities()
-                    .and_then(|c| c.extensions)
-                    .is_some_and(|ext| ext.get(ID).is_some_and(|v| !v.contains_key("revision")));
-                if !visible && let ServerResult::ListToolsResult(list) = &mut reply {
-                    list.tools.retain(|tool| file_fields(tool).next().is_none());
+                if let ServerResult::ListToolsResult(list) = &mut reply {
+                    list.tools.retain_mut(|tool| {
+                        (files.is_some() || file_fields(tool).next().is_none())
+                            && download::visible(tool, can_download)
+                    });
                 }
                 return Ok(reply);
-            }
-            let ClientRequest::CallToolRequest(call) = &request else {
-                return next.run(request).await;
             };
             let tool = ctx.get_tool(&call.params.name).await?;
-            match self.prepare(&call.params, tool.as_ref(), &ctx)? {
-                Step::Pass => next.run(request).await,
-                Step::RequestUpload(input) => Ok(ServerResult::InputRequiredResult(input)),
-                Step::Reject(reason) => Ok(ServerResult::CallToolResult(
-                    CallToolResult::structured_error(json!({"error": reason})),
-                )),
-                Step::Run(bytes, value) => {
-                    with_file(value, bytes, async move { next.run(request).await }).await
+            let step = self.prepare(&call.params, tool.as_ref(), &ctx, can_download)?;
+            let handler = async move {
+                match step {
+                    Step::Pass => next.run(request).await,
+                    Step::RequestUpload(input) => Ok(ServerResult::InputRequiredResult(input)),
+                    Step::Reject(reason) => Ok(ServerResult::CallToolResult(
+                        CallToolResult::structured_error(json!({"error": reason})),
+                    )),
+                    Step::Run(bytes, value) => {
+                        with_file(value, bytes, async move { next.run(request).await }).await
+                    }
                 }
+            };
+            if can_download {
+                self.downloads.dispatch(self.address, handler).await
+            } else {
+                handler.await
             }
         })
     }

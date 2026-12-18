@@ -1,5 +1,9 @@
 //! The host selects the bytes and the allowed origin. A server can choose neither.
-use std::{cell::Cell, net::SocketAddr};
+use std::{
+    cell::{Cell, OnceCell},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
@@ -25,10 +29,68 @@ use crate::{
 };
 
 pub fn client_extension(origin: SocketAddr) -> Extension<RoleClient> {
-    Extension::new(ID, settings()).layer(Sender(origin))
+    let mut caps = settings();
+    caps.insert("download".into(), json!({}));
+    Extension::new(ID, caps).layer(Sender(origin))
 }
 
 struct Sender(SocketAddr);
+
+/// The verified local copy is removed with this handle.
+pub struct DownloadedFile {
+    _directory: tempfile::TempDir,
+    path: PathBuf,
+}
+
+impl DownloadedFile {
+    pub fn as_path(&self) -> &Path {
+        &self.path
+    }
+
+    async fn save(bytes: Bytes) -> Result<Self, ServiceError> {
+        tokio::task::spawn_blocking(move || -> std::io::Result<Self> {
+            let mut builder = tempfile::Builder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            let directory = builder.tempdir()?;
+            // Neither the path nor its permissions come from the server.
+            let path = directory.path().join("file");
+            let mut file = std::fs::File::create_new(&path)?;
+            std::io::Write::write_all(&mut file, &bytes)?;
+            Ok(Self {
+                _directory: directory,
+                path,
+            })
+        })
+        .await
+        .map_err(|_| UnexpectedResponse)?
+        .map_err(|_| UnexpectedResponse)
+    }
+}
+
+// Only a host that opts into this particular call authorizes a GET.
+tokio::task_local! { static DOWNLOAD: OnceCell<(SocketAddr, Value)>; }
+
+/// Wrap one tool call. A failed download never repeats the tool.
+pub async fn receive_file(
+    call: impl Future<Output = Result<CallToolResult, ServiceError>>,
+) -> Result<(CallToolResult, Option<DownloadedFile>), ServiceError> {
+    let mut scope = std::pin::pin!(DOWNLOAD.scope(OnceCell::new(), call));
+    let result = scope.as_mut().await?;
+    // Wait for the entire middleware stack to succeed. A second target or an
+    // outer layer rejecting the result must not trigger even the first GET.
+    let target = scope.as_mut().take_value().and_then(OnceCell::into_inner);
+    let file = match target {
+        Some((origin, target)) if result.is_error != Some(true) => {
+            Some(DownloadedFile::save(transfer::fetch(origin, &target).await?).await?)
+        }
+        _ => None,
+    };
+    Ok((result, file))
+}
 
 /// Only this local failure guarantees the host has withheld the upload retry.
 pub const UPLOAD_STOPPED: &str =
@@ -119,11 +181,66 @@ pub async fn call_with_file<S: Service<RoleClient>>(
         .await
 }
 
+fn capture_download(
+    origin: SocketAddr,
+    peer: &Peer<RoleClient>,
+    reply: &mut ServerResult,
+) -> Result<(), ServiceError> {
+    // rmcp can recover metadata-only tool results from these two variants.
+    // A download must also have content describing it.
+    let result = match reply {
+        ServerResult::TaskAckResult(ack)
+            if ack.meta.as_ref().is_some_and(|m| m.contains_key(ID)) =>
+        {
+            return Err(UnexpectedResponse);
+        }
+        ServerResult::CustomResult(raw) if raw.0["_meta"].get(ID).is_some() => {
+            return Err(UnexpectedResponse);
+        }
+        ServerResult::CallToolResult(result) => result,
+        _ => return Ok(()),
+    };
+    // Strip targets on every call, including when the host declines the file.
+    let Some(files) = result.meta.as_mut().and_then(|m| m.remove(ID)) else {
+        return Ok(());
+    };
+    if result.meta.as_ref().is_some_and(|m| m.is_empty()) {
+        result.meta = None;
+    }
+    if result.content.is_empty() {
+        return Err(UnexpectedResponse);
+    }
+    if result.is_error == Some(true) || DOWNLOAD.try_with(|_| ()).is_err() {
+        return Ok(());
+    }
+    let info = peer.peer_info().ok_or(UnexpectedResponse)?;
+    if info.protocol_version != ProtocolVersion::V_2026_07_28
+        || info
+            .capabilities
+            .extensions
+            .as_ref()
+            .and_then(|e| e.get(ID))
+            .is_none_or(|s| s.contains_key("revision"))
+    {
+        return Err(UnexpectedResponse);
+    }
+    let [target] = files["downloads"]
+        .as_array()
+        .ok_or(UnexpectedResponse)?
+        .as_slice()
+    else {
+        return Err(UnexpectedResponse);
+    };
+    DOWNLOAD
+        .with(|slot| slot.set((origin, target.clone())))
+        .map_err(|_| UnexpectedResponse)
+}
+
 impl Middleware<RoleClient> for Sender {
     fn send<'a>(
         &'a self,
         request: ClientRequest,
-        _: &'a Peer<RoleClient>,
+        peer: &'a Peer<RoleClient>,
         next: Next<'a, ClientRequest, ServerResult, ServiceError>,
     ) -> MiddlewareFuture<'a, Result<ServerResult, ServiceError>> {
         Box::pin(async move {
@@ -143,7 +260,11 @@ impl Middleware<RoleClient> for Sender {
                 }
                 _ => None,
             };
-            let reply = next.run(request).await?;
+            let tool_call = matches!(request, ClientRequest::CallToolRequest(_));
+            let mut reply = next.run(request).await?;
+            if tool_call {
+                capture_download(self.0, peer, &mut reply)?;
+            }
             if let ServerResult::InputRequiredResult(input) = &reply
                 && let Some(files) = input.meta.as_ref().and_then(|m| m.get(ID))
             {
