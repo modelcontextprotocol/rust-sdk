@@ -5,26 +5,26 @@ for [SEP-3635](https://github.com/modelcontextprotocol/modelcontextprotocol/pull
 It follows the [SEP-3371 alignment](https://github.com/modelcontextprotocol/experimental-ext-file-uploads/pull/21)
 using MCP 2026-07-28. The draft may change.
 
-The [Files extension](src/) is a library. Two applications use it independently.
-
-- [Fingerprint](examples/fingerprint/handler.rs) reads a local file and reports
-  its size and SHA-256. Its [client](examples/fingerprint/main.rs) uploads
-  2 MiB of the byte `42`. Change the size to 1024 to use inline data.
-- [Export](examples/export/main.rs) returns a CSV from a server-owned path.
-  Its client receives a temporary file and checks the exact bytes.
-
-Run either example from the SDK root. Each starts its own loopback HTTP server.
+Run the example from the SDK root.
 
 ```sh
-cargo run --manifest-path extensions/files/Cargo.toml --example fingerprint
-cargo run --manifest-path extensions/files/Cargo.toml --example export
+cargo run --manifest-path extensions/files/Cargo.toml --example files
 cargo test --manifest-path extensions/files/Cargo.toml --all-targets
 ```
 
-## Accept a file
+The [host](examples/files/main.rs) registers the [Files extension](src/) once
+on each side of one MCP connection, then calls two tools on the same server.
 
-Declare an `UploadedFile` field and pass its path to the code that processes
-the file.
+1. `fingerprint` accepts a 2 MiB upload and reports its size and SHA-256.
+   Change the sample size to 1024 to try the inline path.
+2. `export_report` returns a CSV. The host opts into a download for this call
+   and checks the bytes of the temporary file.
+
+## Define both tools
+
+The [application](examples/files/handler.rs) uses a single rmcp tool router.
+An `UploadedFile` argument supplies a local path. A `DownloadableFile` return
+value supplies a name, MIME type and bytes.
 
 ```rust
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -41,6 +41,11 @@ impl Tools {
     ) -> Result<CallToolResult, ErrorData> {
         fingerprint_file(input.file.as_path()).await
     }
+
+    #[tool(meta = download_only())]
+    async fn export_report(&self) -> Result<DownloadableFile, ErrorData> {
+        DownloadableFile::new("report.csv", "text/csv", Bytes::from_static(REPORT))
+    }
 }
 ```
 
@@ -51,26 +56,12 @@ name. It never opens a path supplied by a caller. Keep the path within the
 handler's lifetime. The extension removes the file on return, error or
 cancellation. Copy its contents during the call if they need to persist.
 
-A [second tool](tests/other_tool.rs) takes `document: UploadedFile` and
+A [different upload tool](tests/other_tool.rs) takes `document: UploadedFile` and
 `needle: u8`. Both the tool name and the file argument name come from the
 router. Ordinary tools on the same server pass through unchanged.
 
-## Return a file
-
-The application chooses the source path. The extension reads up to the size
-limit and handles HTTP, target expiry and the digest.
-
-```rust
-#[tool_router(server_handler)]
-impl Reports {
-    #[tool(meta = download_only())]
-    async fn export_report(&self) -> Result<DownloadableFile, ErrorData> {
-        DownloadableFile::from_path(&self.report).await
-    }
-}
-```
-
-For generated data, use `DownloadableFile::new("report.csv", "text/csv", bytes)`.
+For a file already on disk, use `DownloadableFile::from_path(&path).await`
+with a path chosen by the application.
 The [download_only()](src/download.rs) hint is local to this example. It lets
 the server hide the tool from clients that lack `download` and reject a direct
 call with `-32021` before running the handler. The extension strips the hint
@@ -78,12 +69,9 @@ from `tools/list`. The working group is still discussing the download format.
 
 ## Register both sides
 
-Both applications use the [same setup](examples/common/mod.rs). Pass the
-application's handler to the server and register the extension once.
-
 ```rust
 let store = Storage::bind().await?;
-let mut server = Server::new(handler);
+let mut server = Server::new(Tools);
 server.register(store.extension())?;
 
 let mut client = Client::new(());

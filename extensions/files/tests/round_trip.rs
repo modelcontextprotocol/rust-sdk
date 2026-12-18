@@ -19,9 +19,9 @@ use rmcp::{
     service::{RequestContext, RunningService},
 };
 use serde_json::{Value, json};
-#[path = "../examples/fingerprint/handler.rs"]
-mod fingerprint_tool;
-use fingerprint_tool::Tools;
+#[path = "../examples/files/handler.rs"]
+mod handler;
+use handler::Tools;
 
 const TOOL: &str = "fingerprint";
 
@@ -174,7 +174,9 @@ async fn rejected_challenges_and_failed_http_never_retry() -> Result {
         let bytes = Bytes::from(vec![1; MAX_INLINE as usize + 1]);
         assert!(fingerprint(&client, "test", bytes).await.is_err());
         // A bad upload challenge must not tear down unrelated calls.
-        assert_eq!(client.list_tools(None).await?.tools[0].name, TOOL);
+        let tools = client.list_tools(None).await?.tools;
+        assert!(tools.iter().any(|tool| tool.name == TOOL));
+        assert!(tools.iter().any(|tool| tool.name == "export_report"));
         assert_eq!(
             trace
                 .lock()

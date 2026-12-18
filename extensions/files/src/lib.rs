@@ -1,5 +1,5 @@
 //! SEP-3635 upload and download flows using SEP-3371 builders and middleware.
-//! Runnable applications live under examples/.
+//! The two example tools live in examples/files/handler.rs.
 
 mod client;
 mod download;

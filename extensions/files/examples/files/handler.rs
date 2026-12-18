@@ -2,7 +2,8 @@
 use std::path::Path;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use mcp_example_files::UploadedFile;
+use bytes::Bytes;
+use mcp_example_files::{DownloadableFile, UploadedFile, download_only};
 use rmcp::{
     ErrorData, handler::server::wrapper::Parameters, model::CallToolResult, schemars, tool,
     tool_router,
@@ -12,6 +13,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 pub struct Tools;
+
+pub const REPORT: &[u8] = b"item,count\napple,3\npear,6\n";
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +31,12 @@ impl Tools {
         Parameters(input): Parameters<Fingerprint>,
     ) -> Result<CallToolResult, ErrorData> {
         fingerprint_file(input.file.as_path()).await
+    }
+
+    /// Download the latest report.
+    #[tool(meta = download_only())]
+    async fn export_report(&self) -> Result<DownloadableFile, ErrorData> {
+        DownloadableFile::new("report.csv", "text/csv", Bytes::from_static(REPORT))
     }
 }
 
