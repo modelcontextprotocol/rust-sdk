@@ -1,66 +1,84 @@
-//! A bounded in-memory upload example. Each request replaces a named buffer.
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+//! The upload flow of SEP-3635, using the SEP-3371 builders and middleware.
+//! A single-file tool keeps the example focused on the two tools/call rounds.
 
-use rmcp::{
-    ErrorData, RoleServer,
-    extension::{Extension, Method, RegistrationError},
-    model::{JsonObject, ResultType},
-};
+mod client;
+mod server;
+mod transfer;
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+pub use client::{UPLOAD_STOPPED, client_extension, client_transport, fingerprint};
+use rmcp::model::{JsonObject, Tool};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+pub use server::{FingerprintTool, Storage};
+use sha2::{Digest, Sha256};
 
-pub const ID: &str = "example.org/upload";
+pub const ID: &str = "io.modelcontextprotocol/files";
+pub const TOOL: &str = "fingerprint";
+pub const MAX_SIZE: u64 = 8 * 1024 * 1024;
+pub const MAX_INLINE: u64 = 1024;
 
-const MAX_BYTES: usize = 1024 * 1024;
-const MAX_FILES: usize = 16;
-
-#[derive(Serialize, Deserialize)]
-pub struct Upload {
-    pub name: String,
-    pub bytes: Vec<u8>,
+fn settings() -> JsonObject {
+    JsonObject::from_iter([("upload".into(), json!({}))])
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Receipt {
-    pub result_type: ResultType,
-    pub size: usize,
+fn supports_upload(settings: &JsonObject) -> bool {
+    !settings.contains_key("revision") && settings.get("upload").is_some_and(Value::is_object)
 }
 
-pub fn method() -> Result<Method<Upload, Receipt>, RegistrationError> {
-    Method::new("example.org/upload/put")
+fn sha256(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(bytes))
 }
 
-pub fn extension() -> Result<Extension<RoleServer>, RegistrationError> {
-    let files = Arc::new(Mutex::new(HashMap::<String, Vec<u8>>::new()));
-    Ok(
-        Extension::new(ID, JsonObject::new()).request(method()?, move |upload, _| {
-            let files = files.clone();
-            async move {
-                if upload.name.is_empty()
-                    || upload.name.len() > 128
-                    || upload.bytes.len() > MAX_BYTES
-                {
-                    return Err(ErrorData::invalid_params(
-                        "invalid upload name or size",
-                        None,
-                    ));
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FileInput {
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    mime_type: String,
+    size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    digest: Option<FileDigest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct FileDigest {
+    algorithm: String,
+    value: String,
+}
+
+fn tool() -> Tool {
+    let schema = json!({
+        "type": "object", "required": ["file"], "additionalProperties": false,
+        "properties": {
+            "file": {
+                "type": "object", "x-mcp-file": {"maxSize": MAX_SIZE},
+                "required": ["id", "mimeType", "size"], "additionalProperties": false,
+                "properties": {
+                    "id": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "name": {"type": "string", "maxLength": 255},
+                    "mimeType": {"type": "string", "maxLength": 255},
+                    "size": {"type": "integer", "minimum": 0},
+                    "data": {"type": "string"},
+                    "digest": {
+                        "type": "object", "required": ["algorithm", "value"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "algorithm": {"const": "sha-256"},
+                            "value": {"type": "string", "pattern": "^[A-Za-z0-9_-]{43}$"}
+                        }
+                    }
                 }
-                let mut files = files
-                    .lock()
-                    .map_err(|_| ErrorData::internal_error("storage unavailable", None))?;
-                if !files.contains_key(&upload.name) && files.len() >= MAX_FILES {
-                    return Err(ErrorData::invalid_params("upload capacity reached", None));
-                }
-                let size = upload.bytes.len();
-                files.insert(upload.name, upload.bytes);
-                Ok(Receipt {
-                    result_type: ResultType::COMPLETE,
-                    size,
-                })
             }
-        }),
+        }
+    });
+    Tool::new(
+        TOOL,
+        "Return the size and SHA-256 of the selected file",
+        schema.as_object().unwrap().clone(),
     )
 }
