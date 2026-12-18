@@ -1,6 +1,6 @@
 # File uploads and downloads with rmcp
 
-This example implements upload and download flows from the [Files working group draft](https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/0608027f22c8e579823c89d942a158b57cf4916f/specification/draft/file-uploads.md)
+This example implements upload and download flows from the [Files working group draft](https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/de5d3fb0e82cbc6ed3c5f2644704f6d81897106b/specification/draft/file-uploads.md)
 for [SEP-3635](https://github.com/modelcontextprotocol/modelcontextprotocol/pull/3635).
 It follows the [SEP-3371 alignment](https://github.com/modelcontextprotocol/experimental-ext-file-uploads/pull/21)
 using MCP 2026-07-28. The draft may change.
@@ -193,10 +193,6 @@ call returns the download target directly.
   The server issues PUT and GET targets. The client also handles raw and multipart POST.
   It rejects redirects, unapproved headers, `path` and `credentials: "include"`.
   The GET client accepts no custom headers. Both directions use `credentials: "omit"`.
-- The server omits `inputRequests` on upload requests. The client follows
-  [Files PR #24](https://github.com/modelcontextprotocol/experimental-ext-file-uploads/pull/24)
-  and treats `inputRequests: null` as absent. It rejects non-null values,
-  including `{}`, and still requires a string `requestState`.
 - Keep payload tracing off. Treat target URLs and request state as secrets.
   A failed transfer may leave staged bytes. If the retry response is lost or
   returns `-32602`, the outcome is unknown. Obtain fresh approval before
