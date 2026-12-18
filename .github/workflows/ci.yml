@@ -433,7 +433,7 @@ jobs:
 
       - name: Build examples
         run: |
-          for dir in examples/*/ ; do
+          for dir in examples/*/ extensions/*/ ; do
             if [ -f "$dir/Cargo.toml" ]; then
               echo "Building $dir"
 
@@ -447,8 +447,7 @@ jobs:
 
       - name: Run tests in examples
         run: |
-          # Tests are run for each subdirectory in the example directory.
-          for dir in examples/*/ ; do
+          for dir in examples/*/ extensions/*/ ; do
             if [ -f "$dir/Cargo.toml" ]; then
               if [[ "$dir" != *"wasi"* ]]; then
                 echo "Testing $dir"

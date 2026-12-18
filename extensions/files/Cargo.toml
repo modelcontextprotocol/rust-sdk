@@ -1,0 +1,24 @@
+[package]
+name = "mcp-example-files"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.22"
+bytes = "1"
+http = "1"
+jiff = { version = "1", default-features = false, features = ["std"] }
+mime = "0.3"
+reqwest = { version = "0.13", default-features = false }
+rmcp = { path = "../../crates/rmcp", default-features = false, features = ["client", "server", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "time"] }
+uuid = { version = "1", features = ["v4", "serde"] }
