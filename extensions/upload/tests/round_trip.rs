@@ -2,19 +2,42 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use mcp_example_upload::{
-    FingerprintTool, ID, MAX_INLINE, MAX_SIZE, Storage, TOOL, client_extension, client_transport,
-    fingerprint,
+    ID, MAX_INLINE, MAX_SIZE, Storage, call_with_file, client_extension, client_transport,
 };
 use rmcp::{
     ClientLifecycleMode, ClientServiceExt, RoleClient, Service, ServiceError, ServiceExt,
     extension::{Client, Extension, Server},
-    model::{CallToolRequestParams, CallToolResponse, ErrorCode, JsonObject, ProtocolVersion},
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ErrorCode, JsonObject,
+        ProtocolVersion,
+    },
     service::RunningService,
 };
 use serde_json::{Value, json};
 use tokio::io::{
     AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf, duplex, split,
 };
+
+#[path = "../src/tools.rs"]
+mod tools;
+use tools::Tools;
+
+const TOOL: &str = "fingerprint";
+
+async fn fingerprint<S: Service<RoleClient>>(
+    client: &RunningService<RoleClient, S>,
+    name: &str,
+    bytes: Bytes,
+) -> std::result::Result<CallToolResult, ServiceError> {
+    call_with_file(
+        client,
+        CallToolRequestParams::new(TOOL),
+        "file",
+        name,
+        bytes,
+    )
+    .await
+}
 
 type Trace = Arc<Mutex<Vec<Value>>>;
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -47,8 +70,8 @@ async fn connect(
     extension: Option<Extension<RoleClient>>,
     edit: fn(&mut Value),
 ) -> Result<(RunningService<RoleClient, impl Service<RoleClient>>, Trace)> {
-    let mut server = Server::new(FingerprintTool);
-    server.register(store.extension())?;
+    let mut server = Server::new(Tools);
+    server.register(store.extension(Tools::tool_router().list_all())?)?;
     let mut client = Client::new(());
     if let Some(ext) = extension {
         client.register(ext)?;
@@ -180,8 +203,9 @@ async fn empty_inline_and_concurrent_uploads_are_isolated() -> Result {
 
 #[tokio::test]
 async fn rejected_challenges_and_failed_http_never_retry() -> Result {
-    let faults: [fn(&mut Value); 5] = [
+    let faults: [fn(&mut Value); 6] = [
         |r| r["inputRequests"] = Value::Null,
+        |r| r["inputRequests"] = json!({}),
         |r| r["requestState"] = Value::Null,
         |r| r["_meta"][ID]["uploads"][0]["fileId"] = json!("unknown"),
         |r| {
@@ -200,6 +224,8 @@ async fn rejected_challenges_and_failed_http_never_retry() -> Result {
         let (client, trace) = connect(&store, Some(client_extension(store.address)), fault).await?;
         let bytes = Bytes::from(vec![1; MAX_INLINE as usize + 1]);
         assert!(fingerprint(&client, "test", bytes).await.is_err());
+        // A bad upload challenge must not tear down unrelated calls.
+        assert_eq!(client.list_tools(None).await?.tools[0].name, TOOL);
         assert_eq!(
             trace
                 .lock()
@@ -344,6 +370,18 @@ async fn state_cannot_substitute_for_bytes_or_be_reused() -> Result {
     assert!(
         matches!(client.call_tool(retry(changed)).await, Err(ServiceError::McpError(e)) if e.code == ErrorCode::INVALID_PARAMS)
     );
+    let mut with_extra = retry(file.clone());
+    with_extra
+        .arguments
+        .as_mut()
+        .unwrap()
+        .insert("extra".into(), json!(true));
+    let switched_tool = CallToolRequestParams::new("other").with_request_state(&state);
+    for request in [with_extra, switched_tool] {
+        assert!(
+            matches!(client.call_tool(request).await, Err(ServiceError::McpError(e)) if e.code == ErrorCode::INVALID_PARAMS)
+        );
+    }
     file["size"] = json!(3.0);
     assert_eq!(
         client

@@ -1,20 +1,21 @@
 //! The upload flow of SEP-3635, using the SEP-3371 builders and middleware.
-//! A single-file tool keeps the example focused on the two tools/call rounds.
+//! The library handles one top-level file argument per tool. The binary supplies the tools.
 
 mod client;
 mod server;
 mod transfer;
+mod uploaded_file;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-pub use client::{UPLOAD_STOPPED, client_extension, client_transport, fingerprint};
-use rmcp::model::{JsonObject, Tool};
+pub use client::{UPLOAD_STOPPED, call_with_file, client_extension, client_transport};
+use rmcp::model::JsonObject;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-pub use server::{FingerprintTool, Storage};
+pub use server::Storage;
 use sha2::{Digest, Sha256};
+pub use uploaded_file::UploadedFile;
 
 pub const ID: &str = "io.modelcontextprotocol/files";
-pub const TOOL: &str = "fingerprint";
 pub const MAX_SIZE: u64 = 8 * 1024 * 1024;
 pub const MAX_INLINE: u64 = 1024;
 
@@ -49,36 +50,4 @@ struct FileInput {
 struct FileDigest {
     algorithm: String,
     value: String,
-}
-
-fn tool() -> Tool {
-    let schema = json!({
-        "type": "object", "required": ["file"], "additionalProperties": false,
-        "properties": {
-            "file": {
-                "type": "object", "x-mcp-file": {"maxSize": MAX_SIZE},
-                "required": ["id", "mimeType", "size"], "additionalProperties": false,
-                "properties": {
-                    "id": {"type": "string", "minLength": 1, "maxLength": 128},
-                    "name": {"type": "string", "maxLength": 255},
-                    "mimeType": {"type": "string", "maxLength": 255},
-                    "size": {"type": "integer", "minimum": 0},
-                    "data": {"type": "string"},
-                    "digest": {
-                        "type": "object", "required": ["algorithm", "value"],
-                        "additionalProperties": false,
-                        "properties": {
-                            "algorithm": {"const": "sha-256"},
-                            "value": {"type": "string", "pattern": "^[A-Za-z0-9_-]{43}$"}
-                        }
-                    }
-                }
-            }
-        }
-    });
-    Tool::new(
-        TOOL,
-        "Return the size and SHA-256 of the selected file",
-        schema.as_object().unwrap().clone(),
-    )
 }

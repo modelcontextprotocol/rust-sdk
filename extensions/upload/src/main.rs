@@ -1,19 +1,23 @@
 //! Run with `cargo run --manifest-path extensions/upload/Cargo.toml`.
+mod tools;
+
 use bytes::Bytes;
 use mcp_example_upload::{
-    FingerprintTool, Storage, UPLOAD_STOPPED, client_extension, client_transport, fingerprint,
+    Storage, UPLOAD_STOPPED, call_with_file, client_extension, client_transport,
 };
 use rmcp::{
     ClientLifecycleMode, ClientServiceExt, ServiceError, ServiceExt,
     extension::{Client, Server},
-    model::ProtocolVersion,
+    model::{CallToolRequestParams, ProtocolVersion},
 };
+use tools::Tools;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let store = Storage::bind().await?;
-    let mut server = Server::new(FingerprintTool);
-    server.register(store.extension())?;
+    let uploads = store.extension(Tools::tool_router().list_all())?;
+    let mut server = Server::new(Tools);
+    server.register(uploads)?;
     let mut client = Client::new(());
     client.register(client_extension(store.address))?;
 
@@ -31,7 +35,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The host selects these bytes. No model-controlled file path or URL.
     let bytes = Bytes::from(vec![42; 2 * 1024 * 1024]);
-    let result = match fingerprint(&client, "sample.bin", bytes).await {
+    let request = CallToolRequestParams::new("fingerprint");
+    let result = match call_with_file(&client, request, "file", "sample.bin", bytes).await {
         Ok(result) if result.is_error != Some(true) => result,
         Ok(_) => return Err("The server rejected the file.".into()),
         Err(ServiceError::Cancelled {

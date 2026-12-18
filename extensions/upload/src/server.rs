@@ -18,25 +18,30 @@ use base64::{
 use bytes::Bytes;
 use http::StatusCode;
 use rmcp::{
-    ErrorData, RoleServer, ServerHandler,
+    ErrorData, RoleServer,
     extension::{Extension, Middleware, MiddlewareFuture, Next},
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities, ClientRequest,
-        InputRequiredResult, ListToolsResult, MetaObject, PaginatedRequestParams, ProtocolVersion,
-        ServerCapabilities, ServerConfig, ServerResult,
+        CallToolRequestParams, CallToolResult, ClientCapabilities, ClientRequest,
+        InputRequiredResult, MetaObject, ProtocolVersion, ServerResult, Tool,
     },
     service::RequestContext,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::{net::TcpListener, task::JoinHandle};
 use uuid::Uuid;
 
-use crate::{FileInput, ID, MAX_INLINE, MAX_SIZE, TOOL, settings, sha256, supports_upload, tool};
+use crate::{
+    FileInput, ID, MAX_INLINE, MAX_SIZE, settings, sha256, supports_upload,
+    uploaded_file::with_file,
+};
 
+const STATE_PREFIX: &str = "io.modelcontextprotocol/files:";
 const TTL: Duration = Duration::from_secs(120);
 const MAX_PENDING: usize = 8;
 
 struct Pending {
+    tool: String,
+    arguments: Value,
     file: FileInput,
     token: Uuid,
     expires: Instant,
@@ -75,13 +80,37 @@ impl Storage {
         })
     }
 
-    pub fn extension(&self) -> Extension<RoleServer> {
+    /// Read the same schemas as the router, including before the first tools/list.
+    pub fn extension(
+        &self,
+        tools: impl IntoIterator<Item = Tool>,
+    ) -> Result<Extension<RoleServer>, &'static str> {
+        let mut fields = HashMap::new();
+        for tool in tools {
+            let Some(properties) = tool
+                .input_schema
+                .get("properties")
+                .and_then(Value::as_object)
+            else {
+                continue;
+            };
+            for (field, schema) in properties {
+                if schema.get("x-mcp-file").is_some()
+                    && fields
+                        .insert(tool.name.to_string(), field.clone())
+                        .is_some()
+                {
+                    return Err("This example accepts one file per tool");
+                }
+            }
+        }
         let mut caps = settings();
         caps.insert("maxInlineBytes".into(), MAX_INLINE.into());
-        Extension::new(ID, caps).layer(Uploads {
+        Ok(Extension::new(ID, caps).layer(Uploads {
+            fields,
             address: self.address,
             slots: self.slots.clone(),
-        })
+        }))
     }
 }
 
@@ -104,12 +133,10 @@ async fn stage(State(slots): State<Slots>, Path(token): Path<Uuid>, body: Bytes)
 }
 
 struct Uploads {
+    fields: HashMap<String, String>,
     address: SocketAddr,
     slots: Slots,
 }
-
-// Local to this invocation of the handler, including across awaits.
-tokio::task_local! { static VERIFIED: Bytes; }
 
 enum Step {
     RequestUpload(InputRequiredResult),
@@ -121,20 +148,37 @@ fn invalid_state() -> ErrorData {
     ErrorData::invalid_params("Invalid or expired upload state", None)
 }
 
-fn metadata(params: &CallToolRequestParams) -> Option<FileInput> {
-    let args = params.arguments.as_ref()?;
-    let mut file = args.get("file")?.as_object()?.clone();
-    if args.len() != 1 || file.values().any(|v| v.is_null()) {
+// Match JSON Schema instance equality for numbers such as 3 and 3.0,
+// including inside the tool's other arguments. Never round a large integer.
+fn arguments(params: &CallToolRequestParams) -> Value {
+    fn normalize(value: &mut Value) {
+        match value {
+            Value::Array(items) => items.iter_mut().for_each(normalize),
+            Value::Object(map) => map.values_mut().for_each(normalize),
+            Value::Number(n) if n.is_f64() => {
+                let f = n.as_f64().unwrap();
+                if f.fract() == 0.0
+                    && let Some(i) = serde_json::Number::from_i128(f as i128)
+                {
+                    *n = i;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut args = Value::Object(params.arguments.clone().unwrap_or_default());
+    normalize(&mut args);
+    args
+}
+
+fn metadata(value: &Value) -> Option<FileInput> {
+    let file = value.as_object()?;
+    if file.values().any(|v| v.is_null()) {
         return None;
     }
-    // A JSON integer can also be spelled 1.0.
-    let size = file.get("size")?.as_f64()?;
-    if size.fract() != 0.0 || !(0.0..=MAX_SIZE as f64).contains(&size) {
-        return None;
-    }
-    file.insert("size".into(), (size as u64).into());
-    let file: FileInput = serde_json::from_value(file.into()).ok()?;
-    if !(1..=128).contains(&file.id.chars().count())
+    let file: FileInput = serde_json::from_value(value.clone()).ok()?;
+    if file.size > MAX_SIZE
+        || !(1..=128).contains(&file.id.chars().count())
         || file.name.as_ref().is_some_and(|n| n.chars().count() > 255)
         || file.mime_type.chars().count() > 255
         || file.digest.as_ref().is_some_and(|d| {
@@ -160,22 +204,23 @@ impl Uploads {
     fn prepare(
         &self,
         params: &CallToolRequestParams,
+        field: &str,
         ctx: &RequestContext<RoleServer>,
     ) -> Result<Step, ErrorData> {
-        if params.name != TOOL
-            || params.input_responses.is_some()
+        if params.input_responses.is_some()
             || ctx.protocol_version() != Some(ProtocolVersion::V_2026_07_28)
         {
             return Err(invalid_state());
         }
 
+        let args = arguments(params);
         if let Some(state) = &params.request_state {
             let mut slots = self.slots.lock().unwrap();
             let slot = slots
                 .get(state)
                 .filter(|s| s.expires > Instant::now())
                 .ok_or_else(invalid_state)?;
-            if metadata(params).as_ref() != Some(&slot.file) {
+            if params.name != slot.tool || args != slot.arguments {
                 return Err(invalid_state());
             }
             let Some(bytes) = slot.bytes.clone() else {
@@ -191,7 +236,7 @@ impl Uploads {
             });
         }
 
-        let Some(file) = metadata(params) else {
+        let Some(file) = metadata(&args[field]) else {
             return Ok(Step::Reject("Invalid metadata or file too large"));
         };
         if file.size == 0 || file.data.is_some() {
@@ -222,7 +267,7 @@ impl Uploads {
         if slots.len() >= MAX_PENDING {
             return Ok(Step::Reject("Staging area full"));
         }
-        let state = Uuid::new_v4().to_string();
+        let state = format!("{STATE_PREFIX}{}", Uuid::new_v4());
         let token = Uuid::new_v4();
         let mut meta = MetaObject::new();
         meta.insert(
@@ -236,6 +281,8 @@ impl Uploads {
         slots.insert(
             state.clone(),
             Pending {
+                tool: params.name.to_string(),
+                arguments: args,
                 file,
                 token,
                 bytes: None,
@@ -255,54 +302,49 @@ impl Middleware<RoleServer> for Uploads {
         next: Next<'a, ClientRequest, ServerResult, ErrorData>,
     ) -> MiddlewareFuture<'a, Result<ServerResult, ErrorData>> {
         Box::pin(async move {
+            if matches!(&request, ClientRequest::ListToolsRequest(_)) {
+                let mut reply = next.run(request).await?;
+                let visible = ctx
+                    .client_capabilities()
+                    .and_then(|c| c.extensions)
+                    .is_some_and(|ext| ext.get(ID).is_some_and(|v| !v.contains_key("revision")));
+                if !visible && let ServerResult::ListToolsResult(list) = &mut reply {
+                    list.tools
+                        .retain(|t| !self.fields.contains_key(t.name.as_ref()));
+                }
+                return Ok(reply);
+            }
             let ClientRequest::CallToolRequest(call) = &request else {
                 return next.run(request).await;
             };
-            match self.prepare(&call.params, ctx)? {
+            let Some(field) = self.fields.get(call.params.name.as_ref()) else {
+                // A retry must never switch from an upload tool to an ordinary tool.
+                if call
+                    .params
+                    .request_state
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with(STATE_PREFIX))
+                {
+                    return Err(invalid_state());
+                }
+                return next.run(request).await;
+            };
+            match self.prepare(&call.params, field, ctx)? {
                 Step::RequestUpload(input) => Ok(ServerResult::InputRequiredResult(input)),
                 Step::Reject(reason) => Ok(ServerResult::CallToolResult(
                     CallToolResult::structured_error(json!({"error": reason})),
                 )),
-                Step::Run(bytes) => VERIFIED.scope(bytes, next.run(request)).await,
+                Step::Run(bytes) => {
+                    let value = call
+                        .params
+                        .arguments
+                        .as_ref()
+                        .and_then(|a| a.get(field))
+                        .ok_or_else(invalid_state)?
+                        .clone();
+                    with_file(value, bytes, async move { next.run(request).await }).await
+                }
             }
         })
-    }
-}
-
-/// A normal MCP tool. It only sees a file after the upload layer has verified it.
-pub struct FingerprintTool;
-
-impl ServerHandler for FingerprintTool {
-    fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-    }
-
-    async fn list_tools(
-        &self,
-        _: Option<PaginatedRequestParams>,
-        ctx: RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, ErrorData> {
-        let visible = ctx
-            .client_capabilities()
-            .and_then(|c| c.extensions)
-            .is_some_and(|ext| ext.get(ID).is_some_and(|v| !v.contains_key("revision")));
-        Ok(ListToolsResult::with_all_items(
-            visible.then(tool).into_iter().collect(),
-        ))
-    }
-
-    async fn call_tool(
-        &self,
-        _: CallToolRequestParams,
-        _: RequestContext<RoleServer>,
-    ) -> Result<CallToolResponse, ErrorData> {
-        VERIFIED
-            .try_with(|bytes| {
-                CallToolResult::structured(json!({
-                    "size": bytes.len(), "sha256": sha256(bytes)
-                }))
-                .into()
-            })
-            .map_err(|_| ErrorData::internal_error("Missing verified file", None))
     }
 }
