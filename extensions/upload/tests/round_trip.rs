@@ -1,17 +1,21 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use bytes::Bytes;
 use mcp_example_upload::{
     ID, MAX_INLINE, MAX_SIZE, Storage, call_with_file, client_extension, client_transport,
 };
 use rmcp::{
-    ClientLifecycleMode, ClientServiceExt, RoleClient, Service, ServiceError, ServiceExt,
+    ClientLifecycleMode, ClientServiceExt, ErrorData, RoleClient, RoleServer, ServerHandler,
+    Service, ServiceError, ServiceExt,
     extension::{Client, Extension, Server},
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ErrorCode, JsonObject,
-        ProtocolVersion,
+        ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerConfig, Tool,
     },
-    service::RunningService,
+    service::{RequestContext, RunningService},
 };
 use serde_json::{Value, json};
 use tokio::io::{
@@ -70,8 +74,17 @@ async fn connect(
     extension: Option<Extension<RoleClient>>,
     edit: fn(&mut Value),
 ) -> Result<(RunningService<RoleClient, impl Service<RoleClient>>, Trace)> {
-    let mut server = Server::new(Tools);
-    server.register(store.extension(Tools::tool_router().list_all())?)?;
+    connect_to(Tools, store, extension, edit).await
+}
+
+async fn connect_to(
+    tools: impl ServerHandler,
+    store: &Storage,
+    extension: Option<Extension<RoleClient>>,
+    edit: fn(&mut Value),
+) -> Result<(RunningService<RoleClient, impl Service<RoleClient>>, Trace)> {
+    let mut server = Server::new(tools);
+    server.register(store.extension())?;
     let mut client = Client::new(());
     if let Some(ext) = extension {
         client.register(ext)?;
@@ -307,15 +320,13 @@ async fn undeclared_client_can_inline_but_cannot_obtain_targets() -> Result {
     Ok(())
 }
 
-#[tokio::test]
-async fn same_length_corruption_is_a_tool_error() -> Result {
-    let store = Storage::bind().await?;
-    let caps = JsonObject::from_iter([("upload".into(), json!({}))]);
-    let (client, _) = connect(&store, Some(Extension::new(ID, caps)), |_| {}).await?;
-    // The declared digest is for "abc". The target receives "abd".
-    let params = call(json!({"id":"f","mimeType":"text/plain","size":3,
-        "digest":{"algorithm":"sha-256","value":"ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0"}
-    }));
+// Pause after a real PUT so the test controls when to send the retry.
+async fn upload(
+    client: &RunningService<RoleClient, impl Service<RoleClient>>,
+    store: &Storage,
+    params: CallToolRequestParams,
+    body: &'static str,
+) -> Result<CallToolRequestParams> {
     let CallToolResponse::InputRequired(input) = client.call_tool_once(params.clone()).await?
     else {
         panic!("expected target")
@@ -327,10 +338,128 @@ async fn same_length_corruption_is_a_tool_error() -> Result {
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    assert_eq!(http.put(url).body("abd").send().await?.status(), 204);
-    let reply = client
-        .call_tool(params.with_request_state(input.request_state.unwrap()))
-        .await?;
+    assert_eq!(http.put(url).body(body).send().await?.status(), 204);
+    Ok(params.with_request_state(input.request_state.unwrap()))
+}
+
+#[derive(Default)]
+struct DynamicTools {
+    tool: Mutex<Option<Tool>>,
+    calls: AtomicUsize,
+}
+
+impl ServerHandler for DynamicTools {
+    fn get_info(&self) -> ServerConfig {
+        ServerHandler::get_info(&Tools)
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        self.tool
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|t| t.name == name)
+            .cloned()
+    }
+
+    async fn list_tools(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult::with_all_items(
+            self.get_tool(TOOL).into_iter().collect(),
+        ))
+    }
+
+    async fn call_tool(
+        &self,
+        params: CallToolRequestParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> std::result::Result<CallToolResponse, ErrorData> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Tools.call_tool(params, ctx).await
+    }
+}
+
+#[tokio::test]
+async fn listing_filters_the_current_definition_for_an_undeclared_client() -> Result {
+    let store = Storage::bind().await?;
+    let tools = Arc::new(DynamicTools::default());
+    let (client, _) = connect_to(tools.clone(), &store, None, |_| {}).await?;
+    let ordinary = Tool::new(TOOL, "Ordinary tool", JsonObject::new());
+    *tools.tool.lock().unwrap() = Some(ordinary.clone());
+    assert_eq!(client.list_tools(None).await?.tools, vec![ordinary]);
+    *tools.tool.lock().unwrap() = Tools.get_tool(TOOL);
+    assert!(client.list_tools(None).await?.tools.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_changed_or_removed_tool_invalidates_the_pending_upload() -> Result {
+    let store = Storage::bind().await?;
+    let tools = Arc::new(DynamicTools::default());
+    let caps = JsonObject::from_iter([("upload".into(), json!({}))]);
+    let (client, trace) = connect_to(
+        tools.clone(),
+        &store,
+        Some(Extension::new(ID, caps)),
+        |_| {},
+    )
+    .await?;
+
+    // Add the tool after registration and call it without listing first.
+    let original = Tools.get_tool(TOOL).unwrap();
+    *tools.tool.lock().unwrap() = Some(original.clone());
+    let params = call(json!({"id":"f","mimeType":"text/plain","size":3}));
+    let mut changed = original.clone();
+    // The file field stays identical. Only another parameter changes.
+    Arc::make_mut(&mut changed.input_schema)["properties"]["label"] = json!({"type":"string"});
+    let mut ordinary = original.clone();
+    Arc::make_mut(&mut ordinary.input_schema)["properties"]["file"]
+        .as_object_mut()
+        .unwrap()
+        .remove("x-mcp-file")
+        .unwrap();
+
+    let mut renamed = original.clone();
+    renamed.title = Some("A new title".into());
+
+    for replacement in [Some(changed), Some(ordinary), Some(renamed), None] {
+        let retry = upload(&client, &store, params.clone(), "abc").await?;
+        // Restoring the original definition must not revive rejected state.
+        for definition in [replacement, Some(original.clone())] {
+            *tools.tool.lock().unwrap() = definition;
+            assert!(matches!(client.call_tool_once(retry.clone()).await,
+                Err(ServiceError::McpError(e)) if e.code == ErrorCode::INVALID_PARAMS));
+            assert_eq!(tools.calls.load(Ordering::Relaxed), 0);
+        }
+    }
+    let retry = upload(&client, &store, params, "abc").await?;
+    let reply = client.call_tool(retry).await?;
+    assert_eq!(reply.structured_content.unwrap()["size"], 3);
+    assert_eq!(tools.calls.load(Ordering::Relaxed), 1);
+    assert!(
+        trace
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|m| m["method"] != "tools/list")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_length_corruption_is_a_tool_error() -> Result {
+    let store = Storage::bind().await?;
+    let caps = JsonObject::from_iter([("upload".into(), json!({}))]);
+    let (client, _) = connect(&store, Some(Extension::new(ID, caps)), |_| {}).await?;
+    // The declared digest is for "abc". The target receives "abd".
+    let params = call(json!({"id":"f","mimeType":"text/plain","size":3,
+        "digest":{"algorithm":"sha-256","value":"ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0"}
+    }));
+    let retry = upload(&client, &store, params, "abd").await?;
+    let reply = client.call_tool(retry).await?;
     assert_eq!(reply.is_error, Some(true));
     assert!(reply.structured_content.unwrap().get("sha256").is_none());
     Ok(())

@@ -28,7 +28,7 @@ struct Fingerprint {
     file: UploadedFile,
 }
 
-#[tool_router(server_handler, vis = "pub")]
+#[tool_router(server_handler)]
 impl Tools {
     #[tool]
     async fn fingerprint(
@@ -55,13 +55,18 @@ router. Ordinary tools on the same server pass through unchanged.
 
 ```rust
 let store = Storage::bind().await?;
-let uploads = store.extension(Tools::tool_router().list_all())?;
 let mut server = Server::new(Tools);
-server.register(uploads)?;
+server.register(store.extension())?;
 
 let mut client = Client::new(());
 client.register(client_extension(store.address))?;
 ```
+
+The server uses `ctx.get_tool(&call.params.name).await?` on each `tools/call`.
+The generated handler supplies the current schema, including for direct calls
+before any listing. The extension filters each `tools/list` page independently.
+If tools vary by caller, implement `ServerHandler::get_tool_for_request` with
+the same visibility rules as `list_tools` and authorize the call at dispatch.
 
 The host starts a loopback HTTP target and approves its address out of band.
 The MCP connection uses newline-delimited JSON over an in-memory stream.
@@ -104,8 +109,10 @@ let result = call_with_file(&client, request, "file", "sample.bin", bytes).await
    request loop. The SDK retries `tools/call` with a fresh request ID, the same
    arguments and the exact `requestState`. There are no `inputRequests` or
    `inputResponses` in this exchange.
-4. The server checks the state, tool name and all arguments, confirms the upload,
-   consumes the state once and verifies the size and supplied digest. It writes
+4. The server looks up the tool again. If the tool disappeared or its definition
+   changed, the server discards the pending upload and returns `-32602` before
+   dispatch. Otherwise it checks the arguments, consumes the state once and
+   verifies the size and supplied digest. It writes
    the bytes to disk and scopes the temporary file to `next.run(request)`.
    Only the file metadata travels in JSON. The path stays local to the server.
 
@@ -115,7 +122,10 @@ failures, including an HTTP 404, duplicate targets, replay and digest mismatch.
 
 ## Scope and safety
 
-- This example uses a static router and one principal. Each upload tool has
+- This example compares the entire `Tool` at the two lookups. Even a title
+  change invalidates a pending upload. A replacement with identical metadata
+  is indistinguishable. The server still controls final dispatch.
+- The loopback store serves one principal. Each upload tool has
   one required, top-level file field. Nested and multi-file arguments are
   outside this example. The store buffers up to eight pending uploads of up
   to 8 MiB each in memory. State and write tokens expire after two minutes.

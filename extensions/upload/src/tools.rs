@@ -19,7 +19,7 @@ struct Fingerprint {
     file: UploadedFile,
 }
 
-#[tool_router(server_handler, vis = "pub")]
+#[tool_router(server_handler)]
 impl Tools {
     /// Return the size and SHA-256 of the selected file.
     #[tool]

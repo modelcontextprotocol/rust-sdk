@@ -15,9 +15,8 @@ use tools::Tools;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let store = Storage::bind().await?;
-    let uploads = store.extension(Tools::tool_router().list_all())?;
     let mut server = Server::new(Tools);
-    server.register(uploads)?;
+    server.register(store.extension())?;
     let mut client = Client::new(());
     client.register(client_extension(store.address))?;
 

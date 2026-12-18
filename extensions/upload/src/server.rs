@@ -19,7 +19,7 @@ use bytes::Bytes;
 use http::StatusCode;
 use rmcp::{
     ErrorData, RoleServer,
-    extension::{Extension, Middleware, MiddlewareFuture, Next},
+    extension::{Extension, Middleware, MiddlewareFuture, Next, ReceiveContext},
     model::{
         CallToolRequestParams, CallToolResult, ClientCapabilities, ClientRequest,
         InputRequiredResult, MetaObject, ProtocolVersion, ServerResult, Tool,
@@ -40,7 +40,7 @@ const TTL: Duration = Duration::from_secs(120);
 const MAX_PENDING: usize = 8;
 
 struct Pending {
-    tool: String,
+    tool: Tool,
     arguments: Value,
     file: FileInput,
     token: Uuid,
@@ -80,38 +80,25 @@ impl Storage {
         })
     }
 
-    /// Read the same schemas as the router, including before the first tools/list.
-    pub fn extension(
-        &self,
-        tools: impl IntoIterator<Item = Tool>,
-    ) -> Result<Extension<RoleServer>, &'static str> {
-        let mut fields = HashMap::new();
-        for tool in tools {
-            let Some(properties) = tool
-                .input_schema
-                .get("properties")
-                .and_then(Value::as_object)
-            else {
-                continue;
-            };
-            for (field, schema) in properties {
-                if schema.get("x-mcp-file").is_some()
-                    && fields
-                        .insert(tool.name.to_string(), field.clone())
-                        .is_some()
-                {
-                    return Err("This example accepts one file per tool");
-                }
-            }
-        }
+    /// Discover file arguments from the active handler on each call.
+    pub fn extension(&self) -> Extension<RoleServer> {
         let mut caps = settings();
         caps.insert("maxInlineBytes".into(), MAX_INLINE.into());
-        Ok(Extension::new(ID, caps).layer(Uploads {
-            fields,
+        Extension::new(ID, caps).layer(Uploads {
             address: self.address,
             slots: self.slots.clone(),
-        }))
+        })
     }
+}
+
+fn file_fields(tool: &Tool) -> impl Iterator<Item = &str> {
+    tool.input_schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(_, schema)| schema.get("x-mcp-file").is_some())
+        .map(|(name, _)| name.as_str())
 }
 
 async fn stage(State(slots): State<Slots>, Path(token): Path<Uuid>, body: Bytes) -> StatusCode {
@@ -133,15 +120,15 @@ async fn stage(State(slots): State<Slots>, Path(token): Path<Uuid>, body: Bytes)
 }
 
 struct Uploads {
-    fields: HashMap<String, String>,
     address: SocketAddr,
     slots: Slots,
 }
 
 enum Step {
+    Pass,
     RequestUpload(InputRequiredResult),
     Reject(&'static str),
-    Run(Bytes),
+    Run(Bytes, Value),
 }
 
 fn invalid_state() -> ErrorData {
@@ -204,9 +191,16 @@ impl Uploads {
     fn prepare(
         &self,
         params: &CallToolRequestParams,
-        field: &str,
+        tool: Option<&Tool>,
         ctx: &RequestContext<RoleServer>,
     ) -> Result<Step, ErrorData> {
+        let mut fields = tool.into_iter().flat_map(file_fields);
+        let field = fields.next();
+        let state = params.request_state.as_deref();
+        // A Files retry must never fall through to a replacement ordinary tool.
+        if field.is_none() && !state.is_some_and(|s| s.starts_with(STATE_PREFIX)) {
+            return Ok(Step::Pass);
+        }
         if params.input_responses.is_some()
             || ctx.protocol_version() != Some(ProtocolVersion::V_2026_07_28)
         {
@@ -214,28 +208,47 @@ impl Uploads {
         }
 
         let args = arguments(params);
-        if let Some(state) = &params.request_state {
+        let run = |bytes| {
+            let value = params
+                .arguments
+                .as_ref()
+                .and_then(|a| a.get(field?))
+                .ok_or_else(invalid_state)?;
+            Ok(Step::Run(bytes, value.clone()))
+        };
+        if let Some(state) = state {
             let mut slots = self.slots.lock().unwrap();
             let slot = slots
                 .get(state)
-                .filter(|s| s.expires > Instant::now())
+                .filter(|s| s.expires > Instant::now() && params.name == s.tool.name)
                 .ok_or_else(invalid_state)?;
-            if params.name != slot.tool || args != slot.arguments {
+            // Check the whole definition, even if the file field has not changed.
+            // Discard the target and bytes so restoring a tool cannot revive this state.
+            if tool != Some(&slot.tool) {
+                slots.remove(state);
+                return Err(invalid_state());
+            }
+            if args != slot.arguments {
                 return Err(invalid_state());
             }
             let Some(bytes) = slot.bytes.clone() else {
                 return Ok(Step::Reject("File has not arrived"));
             };
-            // Take an immutable snapshot exactly once. Hash outside the lock.
             let slot = slots.remove(state).unwrap();
             drop(slots);
-            return Ok(if verified(&slot.file, &bytes) {
-                Step::Run(bytes)
-            } else {
-                Step::Reject("File verification failed")
-            });
+            if !verified(&slot.file, &bytes) {
+                return Ok(Step::Reject("File verification failed"));
+            }
+            return run(bytes);
         }
 
+        let tool = tool
+            .filter(|t| t.name == params.name)
+            .ok_or_else(invalid_state)?;
+        let field = field.ok_or_else(invalid_state)?;
+        if fields.next().is_some() {
+            return Ok(Step::Reject("This example accepts one file per tool"));
+        }
         let Some(file) = metadata(&args[field]) else {
             return Ok(Step::Reject("Invalid metadata or file too large"));
         };
@@ -246,7 +259,7 @@ impl Uploads {
                 && let Ok(bytes) = STANDARD.decode(encoded).map(Bytes::from)
                 && verified(&file, &bytes)
             {
-                return Ok(Step::Run(bytes));
+                return run(bytes);
             }
             return Ok(Step::Reject("Invalid inline file"));
         }
@@ -281,7 +294,7 @@ impl Uploads {
         slots.insert(
             state.clone(),
             Pending {
-                tool: params.name.to_string(),
+                tool: tool.clone(),
                 arguments: args,
                 file,
                 token,
@@ -298,7 +311,7 @@ impl Middleware<RoleServer> for Uploads {
     fn receive<'a>(
         &'a self,
         request: ClientRequest,
-        ctx: &'a RequestContext<RoleServer>,
+        ctx: ReceiveContext<'a, RoleServer>,
         next: Next<'a, ClientRequest, ServerResult, ErrorData>,
     ) -> MiddlewareFuture<'a, Result<ServerResult, ErrorData>> {
         Box::pin(async move {
@@ -309,39 +322,21 @@ impl Middleware<RoleServer> for Uploads {
                     .and_then(|c| c.extensions)
                     .is_some_and(|ext| ext.get(ID).is_some_and(|v| !v.contains_key("revision")));
                 if !visible && let ServerResult::ListToolsResult(list) = &mut reply {
-                    list.tools
-                        .retain(|t| !self.fields.contains_key(t.name.as_ref()));
+                    list.tools.retain(|tool| file_fields(tool).next().is_none());
                 }
                 return Ok(reply);
             }
             let ClientRequest::CallToolRequest(call) = &request else {
                 return next.run(request).await;
             };
-            let Some(field) = self.fields.get(call.params.name.as_ref()) else {
-                // A retry must never switch from an upload tool to an ordinary tool.
-                if call
-                    .params
-                    .request_state
-                    .as_deref()
-                    .is_some_and(|s| s.starts_with(STATE_PREFIX))
-                {
-                    return Err(invalid_state());
-                }
-                return next.run(request).await;
-            };
-            match self.prepare(&call.params, field, ctx)? {
+            let tool = ctx.get_tool(&call.params.name).await?;
+            match self.prepare(&call.params, tool.as_ref(), &ctx)? {
+                Step::Pass => next.run(request).await,
                 Step::RequestUpload(input) => Ok(ServerResult::InputRequiredResult(input)),
                 Step::Reject(reason) => Ok(ServerResult::CallToolResult(
                     CallToolResult::structured_error(json!({"error": reason})),
                 )),
-                Step::Run(bytes) => {
-                    let value = call
-                        .params
-                        .arguments
-                        .as_ref()
-                        .and_then(|a| a.get(field))
-                        .ok_or_else(invalid_state)?
-                        .clone();
+                Step::Run(bytes, value) => {
                     with_file(value, bytes, async move { next.run(request).await }).await
                 }
             }

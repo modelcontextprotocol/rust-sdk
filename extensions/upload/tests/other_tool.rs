@@ -55,7 +55,7 @@ async fn only_file_tools_get_a_temporary_path() -> Result<(), Box<dyn std::error
     let store = Storage::bind().await?;
     let tools = Tools::default();
     let mut server = Server::new(tools.clone());
-    server.register(store.extension(Tools::tool_router().list_all())?)?;
+    server.register(store.extension())?;
     let mut client = Client::new(());
     client.register(client_extension(store.address))?;
     let (a, b) = tokio::io::duplex(8192);
