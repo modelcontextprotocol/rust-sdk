@@ -50,8 +50,25 @@ async fn connect(
 
 #[tokio::test]
 async fn two_mib_travels_by_http_then_rmcp_retries_once() -> Result {
+    check_upload_retry(|_| {}, None).await
+}
+
+#[tokio::test]
+async fn null_input_requests_allows_the_same_upload_retry() -> Result {
+    check_upload_retry(
+        |result| {
+            if result["resultType"] == "input_required" {
+                result["inputRequests"] = Value::Null;
+            }
+        },
+        Some(Value::Null),
+    )
+    .await
+}
+
+async fn check_upload_retry(edit: fn(&mut Value), expected_inputs: Option<Value>) -> Result {
     let store = Storage::bind().await?;
-    let (client, trace) = connect(&store, Some(client_extension(store.address)), |_| {}).await?;
+    let (client, trace) = connect(&store, Some(client_extension(store.address)), edit).await?;
     let bytes = Bytes::from(vec![42; 2 * 1024 * 1024]);
     let result = fingerprint(&client, "sample.bin", bytes).await?;
     assert_eq!(
@@ -86,7 +103,7 @@ async fn two_mib_travels_by_http_then_rmcp_retries_once() -> Result {
         .unwrap();
     let challenge = &response["result"];
     assert_eq!(challenge["resultType"], "input_required");
-    assert!(challenge.get("inputRequests").is_none());
+    assert_eq!(challenge.get("inputRequests"), expected_inputs.as_ref());
     let target = &challenge["_meta"][ID]["uploads"][0];
     assert_eq!(target["fileId"], args["file"]["id"]);
     assert_eq!(target["credentials"], "omit");
@@ -152,23 +169,34 @@ async fn empty_inline_and_concurrent_uploads_are_isolated() -> Result {
 
 #[tokio::test]
 async fn rejected_challenges_and_failed_http_never_retry() -> Result {
-    let faults: [fn(&mut Value); 6] = [
-        |r| r["inputRequests"] = Value::Null,
+    // A valid target at the approved origin with an unknown token returns HTTP 404.
+    fn unknown_target(result: &mut Value) {
+        let url = &mut result["_meta"][ID]["uploads"][0]["url"];
+        let prefix = url.as_str().unwrap().rsplit_once('/').unwrap().0;
+        *url = json!(format!("{prefix}/{}", uuid::Uuid::new_v4()));
+    }
+
+    let faults: &[fn(&mut Value)] = &[
         |r| r["inputRequests"] = json!({}),
+        |r| r["inputRequests"] = json!({"roots": {"method": "roots/list"}}),
+        |r| r["inputRequests"] = json!(false),
         |r| r["requestState"] = Value::Null,
+        |r| r["requestState"] = json!(42),
+        |r| {
+            r.as_object_mut().unwrap().remove("requestState");
+        },
         |r| r["_meta"][ID]["uploads"][0]["fileId"] = json!("unknown"),
         |r| {
             let targets = r["_meta"][ID]["uploads"].as_array_mut().unwrap();
             targets.push(targets[0].clone());
         },
-        // A valid target at the approved origin, but the token is unknown (HTTP 404).
+        unknown_target,
         |r| {
-            let url = &mut r["_meta"][ID]["uploads"][0]["url"];
-            let prefix = url.as_str().unwrap().rsplit_once('/').unwrap().0;
-            *url = json!(format!("{prefix}/{}", uuid::Uuid::new_v4()));
+            r["inputRequests"] = Value::Null;
+            unknown_target(r);
         },
     ];
-    for fault in faults {
+    for &fault in faults {
         let store = Storage::bind().await?;
         let (client, trace) = connect(&store, Some(client_extension(store.address)), fault).await?;
         let bytes = Bytes::from(vec![1; MAX_INLINE as usize + 1]);

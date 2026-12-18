@@ -7,21 +7,17 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use futures::{StreamExt, future};
 use rmcp::{
     Peer, RoleClient, Service,
     ServiceError::{self, UnexpectedResponse},
     extension::{Extension, Middleware, MiddlewareFuture, Next},
     model::{
-        CallToolRequestParams, CallToolResult, ClientRequest, CustomResult, JsonObject,
-        JsonRpcResponse, ProtocolVersion, ServerResult,
+        CallToolRequestParams, CallToolResult, ClientRequest, JsonObject, ProtocolVersion,
+        ServerResult,
     },
-    service::{RunningService, RxJsonRpcMessage, TxJsonRpcMessage},
-    transport::{Transport, async_rw::JsonRpcMessageCodec, sink_stream::SinkStreamTransport},
+    service::RunningService,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncWrite, split};
-use tokio_util::codec::{FramedRead, FramedWrite};
 use uuid::Uuid;
 
 use crate::{
@@ -276,6 +272,7 @@ impl Middleware<RoleClient> for Sender {
                 let [target] = files["uploads"].as_array().ok_or_else(stopped)?.as_slice() else {
                     return Err(stopped());
                 };
+                // rmcp maps omission and null to None. Reject even an empty request map.
                 if input.input_requests.is_some() || input.request_state.is_none() {
                     return Err(stopped());
                 }
@@ -287,38 +284,4 @@ impl Middleware<RoleClient> for Sender {
             Ok(reply)
         })
     }
-}
-
-/// This example's newline transport checks member presence before typed decoding.
-/// Typed decoding maps both absence and explicit null to `None`. Preserve an
-/// invalid challenge as a custom result so only that call fails, without a retry.
-pub fn client_transport(
-    io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
-) -> impl Transport<RoleClient> {
-    let (rx, tx) = split(io);
-    let sink = FramedWrite::new(
-        tx,
-        JsonRpcMessageCodec::<TxJsonRpcMessage<RoleClient>>::new(),
-    );
-    let stream = FramedRead::new(
-        rx,
-        JsonRpcMessageCodec::<Value>::new_with_max_length(64 * 1024),
-    )
-    .scan((), |_, frame| future::ready(frame.ok().and_then(decode)));
-    SinkStreamTransport::new(sink, stream)
-}
-
-fn decode(wire: Value) -> Option<RxJsonRpcMessage<RoleClient>> {
-    let result = &wire["result"];
-    if result["resultType"] == "input_required"
-        && result["_meta"].get(ID).is_some()
-        && result.get("inputRequests").is_some()
-    {
-        let response: JsonRpcResponse<Value> = serde_json::from_value(wire).ok()?;
-        return Some(RxJsonRpcMessage::<RoleClient>::response(
-            ServerResult::CustomResult(CustomResult(response.result)),
-            response.id,
-        ));
-    }
-    serde_json::from_value(wire).ok()
 }

@@ -3,9 +3,7 @@ mod handler;
 
 use bytes::Bytes;
 use handler::{REPORT, Tools};
-use mcp_example_files::{
-    Storage, UPLOAD_STOPPED, call_with_file, client_extension, client_transport, receive_file,
-};
+use mcp_example_files::{Storage, UPLOAD_STOPPED, call_with_file, client_extension, receive_file};
 use rmcp::{
     ClientLifecycleMode, ClientServiceExt, ServiceError, ServiceExt,
     extension::{Client, Server},
@@ -25,7 +23,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = client
         .build()?
         .serve_with_lifecycle(
-            client_transport(b),
+            b,
             ClientLifecycleMode::Discover {
                 preferred_versions: vec![ProtocolVersion::V_2026_07_28],
             },

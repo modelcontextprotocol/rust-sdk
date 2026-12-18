@@ -4,9 +4,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use mcp_example_files::{
-    Storage, UploadedFile, call_with_file, client_extension, client_transport,
-};
+use mcp_example_files::{Storage, UploadedFile, call_with_file, client_extension};
 use rmcp::{
     ClientLifecycleMode, ClientServiceExt, ServiceExt,
     extension::{Client, Server},
@@ -63,7 +61,7 @@ async fn only_file_tools_get_a_temporary_path() -> Result<(), Box<dyn std::error
     let client = client
         .build()?
         .serve_with_lifecycle(
-            client_transport(b),
+            b,
             ClientLifecycleMode::Discover {
                 preferred_versions: vec![ProtocolVersion::V_2026_07_28],
             },

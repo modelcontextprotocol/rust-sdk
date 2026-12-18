@@ -8,10 +8,7 @@ mod transfer;
 mod uploaded_file;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-pub use client::{
-    DownloadedFile, UPLOAD_STOPPED, call_with_file, client_extension, client_transport,
-    receive_file,
-};
+pub use client::{DownloadedFile, UPLOAD_STOPPED, call_with_file, client_extension, receive_file};
 pub use download::{DownloadableFile, download_only};
 use rmcp::model::JsonObject;
 use serde::{Deserialize, Serialize};

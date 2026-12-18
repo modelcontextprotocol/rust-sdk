@@ -1,7 +1,7 @@
 //! In-memory MCP transport with real loopback HTTP transfers.
 use std::sync::{Arc, Mutex};
 
-use mcp_example_files::{ID, Storage, client_transport};
+use mcp_example_files::{ID, Storage};
 use rmcp::{
     ClientLifecycleMode, ClientServiceExt, RoleClient, ServerHandler, Service, ServiceExt,
     extension::{Client, Extension, Server},
@@ -66,7 +66,7 @@ pub async fn connect_to(
     let client = client
         .build()?
         .serve_with_lifecycle(
-            client_transport(b),
+            b,
             ClientLifecycleMode::Discover {
                 preferred_versions: vec![ProtocolVersion::V_2026_07_28],
             },

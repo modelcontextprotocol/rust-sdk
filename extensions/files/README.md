@@ -85,7 +85,7 @@ If tools vary by caller, implement `ServerHandler::get_tool_for_request` with
 the same visibility rules as `list_tools` and authorize the call at dispatch.
 
 The host starts a loopback HTTP target and approves its address out of band.
-The MCP connection uses newline-delimited JSON over an in-memory stream.
+The MCP connection uses rmcp's standard transport over an in-memory stream.
 After discovery, the host approves the file and names the argument to fill.
 Supply any other arguments on the ordinary tool request.
 
@@ -180,14 +180,10 @@ failures, including an HTTP 404, duplicate targets, replay and digest mismatch.
   The server issues PUT and GET targets. The client also handles raw and multipart POST.
   It rejects redirects, unapproved headers, `path` and `credentials: "include"`.
   The GET client accepts no custom headers. Both directions use `credentials: "omit"`.
-- In [multi-round requests](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr),
-  `inputRequests` carries additional work a client must fulfill before retrying.
-  The Files draft requires the member to be absent on an upload challenge.
-  Even `null` is a present member, and the core schema expects an object.
-  The SDK decodes both omission and null as `None`. The example's newline
-  transport checks presence before that distinction is lost and preserves
-  the malformed response as a custom result. Only that call fails. The
-  connection stays open and the shared SDK decoder is unchanged.
+- The server omits `inputRequests` on upload requests. The client follows
+  [Files PR #24](https://github.com/modelcontextprotocol/experimental-ext-file-uploads/pull/24)
+  and treats `inputRequests: null` as absent. It rejects non-null values,
+  including `{}`, and still requires a string `requestState`.
 - Keep payload tracing off. Treat target URLs and request state as secrets.
   A failed transfer may leave staged bytes. If the retry response is lost or
   returns `-32602`, the outcome is unknown. Obtain fresh approval before
