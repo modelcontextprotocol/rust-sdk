@@ -761,7 +761,11 @@ impl LocalSessionWorker {
             let Some(cached_tx) = self.cached_tx_mut(key) else {
                 return;
             };
-            if !cached_tx.has_room() {
+            let Some(front) = cached_tx.pending.front() else {
+                return;
+            };
+            // Ending a stream sends nothing, so it needs no room.
+            if !matches!(front.outgoing, Outgoing::Nothing) && !cached_tx.has_room() {
                 return;
             }
             let Some(Queued {
@@ -1409,10 +1413,12 @@ impl Worker for LocalSessionWorker {
                                         "failed to send message to http service handler"
                                     );
                                 });
+                            // Nothing was queued: a response that found no stream still ends
+                            // its request. A queued final response ends it once it is sent.
+                            if let Some(to_unregister) = to_unregister {
+                                self.unregister_resource(&to_unregister);
+                            }
                         }
-                    }
-                    if let Some(to_unregister) = to_unregister {
-                        self.unregister_resource(&to_unregister);
                     }
                 }
                 InnerEvent::FromHttpService(SessionEvent::ClientMessage {
@@ -2046,6 +2052,70 @@ mod completed_channel_resume_tests {
         )
         .await
         .expect("a request on another stream must still reach the service");
+    }
+
+    /// The final response of a request that waits for room on a full stream still goes out on
+    /// that stream, ahead of the stream ending.
+    #[tokio::test(start_paused = true)]
+    async fn final_response_queued_behind_a_full_stream_is_delivered_on_it() {
+        use crate::{
+            model::{EmptyResult, ServerResult},
+            transport::Transport,
+        };
+
+        let config = SessionConfig {
+            channel_capacity: 1,
+            keep_alive: None,
+            sse_retry: Some(Duration::from_millis(50)),
+            ..SessionConfig::default()
+        };
+        let (handle, mut transport) = spawn_initialized_session(config).await;
+        // The priming event fills the one slot of the stream, and the client does not read it.
+        let mut receiver = start_ping_request(&handle, &mut transport, RequestId::Number(2)).await;
+        let response = tokio::spawn(transport.send(ServerJsonRpcMessage::response(
+            ServerResult::EmptyResult(EmptyResult {}),
+            RequestId::Number(2),
+        )));
+        advance(Duration::from_millis(100)).await;
+
+        assert_eq!(
+            receiver.inner.recv().await.unwrap().event_id.unwrap(),
+            "0/0"
+        );
+        let delivered = receiver.inner.recv().await;
+        assert_eq!(
+            delivered
+                .expect("the response goes out on the stream")
+                .event_id
+                .unwrap(),
+            "1/0"
+        );
+        assert!(receiver.inner.recv().await.is_none());
+        response.await.unwrap().unwrap();
+    }
+
+    /// Ending a stream without a priming event does not wait for the client to read it.
+    #[tokio::test(start_paused = true)]
+    async fn close_sse_stream_without_priming_does_not_wait_for_room() {
+        let config = SessionConfig {
+            channel_capacity: 1,
+            keep_alive: None,
+            sse_retry: Some(Duration::from_millis(50)),
+            ..SessionConfig::default()
+        };
+        let (handle, mut transport) = spawn_initialized_session(config).await;
+        let mut receiver = start_ping_request(&handle, &mut transport, RequestId::Number(2)).await;
+        let http_request_id = receiver.http_request_id.unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            handle.close_sse_stream(http_request_id, None),
+        )
+        .await
+        .expect("the stream ends at once")
+        .unwrap();
+        assert!(receiver.inner.recv().await.is_some());
+        assert!(receiver.inner.recv().await.is_none());
     }
 
     const KEEP_ALIVE: Duration = Duration::from_secs(10);
