@@ -533,6 +533,27 @@ let credentials = StoredCredentials::new(client_id, Some(token_response), grante
     .with_issuer(Some("https://auth.example.com".to_string()));
 ```
 
+## Stored authorization state
+
+`get_authorization_url` saves a `StoredAuthorizationState` in the `StateStore`. It records the authorization server the authorization URL was created for: the client's token endpoint in `StoredAuthorizationState::token_endpoint` and its issuer in `StoredAuthorizationState::expected_issuer`.
+
+`exchange_code_for_token` and the `handle_callback` methods complete a callback only when the client is configured for the recorded token endpoint and issuer. Otherwise they return `AuthError::AuthorizationFailed`, send nothing, and leave the state in the store, so a manager configured for the recorded authorization server can still complete the callback.
+
+**Behaviour change:** earlier releases completed a callback whatever authorization server the client was configured for. A state saved by an earlier release records no token endpoint, so the application needs to start a new authorization for a callback still in progress across the upgrade.
+
+- A custom `StateStore` needs to persist `token_endpoint` and `expected_issuer`. Serializing the whole `StoredAuthorizationState` does this.
+- A state you build yourself needs `with_token_endpoint`, and the issuer when the authorization server has one:
+
+```rust ignore
+let state = StoredAuthorizationState::new_with_expected_issuer(
+    &pkce_verifier,
+    &csrf_token,
+    Some("https://auth.example.com".to_string()),
+    false,
+)
+.with_token_endpoint(Some("https://auth.example.com/token".to_string()));
+```
+
 ## Security Considerations
 
 - **PKCE S256 always enforced**: never falls back to `plain` or no challenge. OAuth 2.1 mandates S256 as Mandatory To Implement for servers.
