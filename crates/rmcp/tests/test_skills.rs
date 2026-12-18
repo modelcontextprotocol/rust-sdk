@@ -59,6 +59,7 @@ struct SkillServer {
     omit_resources: bool,
     invoice_uri: Option<&'static str>,
     answer_get_with_other_uri: bool,
+    answer_get_with_not_found: bool,
     set_cache_hints: bool,
     directory_calls: Arc<AtomicUsize>,
 }
@@ -131,6 +132,9 @@ impl ServerHandler for SkillServer {
     ) -> Result<GetSkillResult, ErrorData> {
         if self.answer_get_with_other_uri {
             return Ok(GetSkillResult::new(dynamic_skill()));
+        }
+        if self.answer_get_with_not_found {
+            return Err(ErrorData::resource_not_found("skill not found", None));
         }
         match request.uri.as_str() {
             PDF_SKILL_URI => Ok(GetSkillResult::new(self.pdf_skill())),
@@ -374,6 +378,23 @@ async fn get_skill_should_fail_with_internal_error_when_the_handler_answers_anot
     disconnect(client, server_task).await;
 
     assert_eq!(error_code(error), ErrorCode::INTERNAL_ERROR);
+}
+
+#[tokio::test]
+async fn get_skill_should_remap_resource_not_found_to_invalid_params_for_2026_07_28() {
+    let server = SkillServer {
+        answer_get_with_not_found: true,
+        ..SkillServer::with_directory_read()
+    };
+    let (client, server_task) = connect(server, ProtocolVersion::V_2026_07_28);
+
+    let error = client
+        .get_skill(GetSkillRequestParams::new(PDF_SKILL_URI))
+        .await
+        .expect_err("handler returns resource not found");
+    disconnect(client, server_task).await;
+
+    assert_eq!(error_code(error), ErrorCode::INVALID_PARAMS);
 }
 
 #[tokio::test]
