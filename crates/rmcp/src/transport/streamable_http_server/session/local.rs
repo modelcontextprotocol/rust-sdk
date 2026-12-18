@@ -1839,6 +1839,42 @@ mod completed_channel_resume_tests {
         );
     }
 
+    /// A stream that the client does not read must not stop the session from taking the
+    /// client's next request.
+    #[tokio::test(start_paused = true)]
+    async fn unread_stream_does_not_block_other_requests() {
+        use crate::{
+            model::{ServerNotification, ToolListChangedNotification},
+            transport::Transport,
+        };
+
+        let config = SessionConfig {
+            channel_capacity: 1,
+            keep_alive: None,
+            sse_retry: None,
+            ..SessionConfig::default()
+        };
+        let (handle, mut transport) = spawn_initialized_session(config).await;
+        let _unread = handle.establish_common_channel().await.unwrap();
+        // The first notification fills the stream's one slot. The second has nowhere to go.
+        for _ in 0..2 {
+            let send = transport.send(ServerJsonRpcMessage::notification(
+                ServerNotification::ToolListChangedNotification(
+                    ToolListChangedNotification::default(),
+                ),
+            ));
+            tokio::spawn(send);
+        }
+        advance(Duration::from_millis(100)).await;
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            start_ping_request(&handle, &mut transport, RequestId::Number(2)),
+        )
+        .await
+        .expect("a request on another stream must still reach the service");
+    }
+
     const KEEP_ALIVE: Duration = Duration::from_secs(10);
 
     fn keep_alive_config() -> SessionConfig {
