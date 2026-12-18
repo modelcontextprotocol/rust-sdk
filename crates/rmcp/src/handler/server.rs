@@ -37,6 +37,10 @@ fn validate_tasks_capability<M: ConstString, H: ServerHandler>(
     if !handler.get_info().capabilities.supports_tasks() {
         return Err(McpError::method_not_found::<M>());
     }
+    validate_tasks_client(context)
+}
+
+fn validate_tasks_client(context: &RequestContext<RoleServer>) -> Result<(), McpError> {
     let client_declared = context
         .client_capabilities()
         .is_some_and(|caps| caps.supports_tasks());
@@ -248,7 +252,12 @@ impl<H: ServerHandler> Service<RoleServer> for H {
                     Err(McpError::method_not_found::<SubscriptionsListenRequestMethod>())
                 } else {
                     let requested = request.params.notifications;
-                    let Some(candidate) = self.accepted_subscription_filter(&requested) else {
+                    if requested.task_ids.is_some() {
+                        validate_tasks_client(&context)?;
+                    }
+                    let Some(candidate) =
+                        self.accepted_subscription_filter_with_context(&requested, &context)
+                    else {
                         return Err(
                             McpError::method_not_found::<SubscriptionsListenRequestMethod>(),
                         );
@@ -591,6 +600,16 @@ macro_rules! server_handler_methods {
         ) -> Option<SubscriptionFilter> {
             None
         }
+        /// Restrict subscriptions using request-specific authorization before acknowledgment.
+        /// Defaults to [`Self::accepted_subscription_filter`].
+        fn accepted_subscription_filter_with_context(
+            &self,
+            requested: &SubscriptionFilter,
+            context: &RequestContext<RoleServer>,
+        ) -> Option<SubscriptionFilter> {
+            self.accepted_subscription_filter(requested)
+        }
+
         /// Run one established subscription until it is cancelled or closed gracefully.
         ///
         /// The SDK sends the acknowledgment before invoking this method. Returning
@@ -918,6 +937,14 @@ macro_rules! impl_server_handler_for_wrapper {
                 requested: &SubscriptionFilter,
             ) -> Option<SubscriptionFilter> {
                 (**self).accepted_subscription_filter(requested)
+            }
+
+            fn accepted_subscription_filter_with_context(
+                &self,
+                requested: &SubscriptionFilter,
+                context: &RequestContext<RoleServer>,
+            ) -> Option<SubscriptionFilter> {
+                (**self).accepted_subscription_filter_with_context(requested, context)
             }
 
             fn listen(
