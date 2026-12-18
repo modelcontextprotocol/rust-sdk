@@ -16,7 +16,9 @@ use std::{
 use rmcp::{
     ClientLifecycleMode, ClientServiceExt, ErrorData, Peer, RoleClient, RoleServer, ServerHandler,
     ServiceError, ServiceExt,
-    extension::{Client, Middleware, MiddlewareFuture, Next, Server as ServerBuilder, Stack},
+    extension::{
+        Client, Middleware, MiddlewareFuture, Next, ReceiveContext, Server as ServerBuilder, Stack,
+    },
     model::{
         CallToolRequest, CallToolRequestParams, CallToolResponse, CallToolResult, ClientRequest,
         GetMeta, InputRequiredResult, MetaObject, ProtocolVersion, RequestMetaObject,
@@ -36,7 +38,7 @@ impl Middleware<RoleServer> for Gate {
     fn receive<'a>(
         &'a self,
         request: ClientRequest,
-        _: &'a RequestContext<RoleServer>,
+        _: ReceiveContext<'a, RoleServer>,
         next: Next<'a, ClientRequest, ServerResult, ErrorData>,
     ) -> MiddlewareFuture<'a, Result<ServerResult, ErrorData>> {
         if let ClientRequest::CallToolRequest(call) = &request {

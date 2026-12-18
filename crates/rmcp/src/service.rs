@@ -360,6 +360,22 @@ pub type RxJsonRpcMessage<R> = JsonRpcMessage<
     <R as ServiceRole>::PeerNot,
 >;
 
+// Shared by the local, Send and type-erased service traits. A service
+// without a catalog can still be wrapped by any middleware.
+#[cfg(feature = "server")]
+macro_rules! tool_lookup {
+    () => {
+        #[doc(hidden)]
+        fn lookup_tool<'a>(
+            &'a self,
+            _name: &'a str,
+            _ctx: &'a RequestContext<R>,
+        ) -> MaybeBoxFuture<'a, Result<Option<crate::model::Tool>, McpError>> {
+            Box::pin(std::future::ready(Ok(None)))
+        }
+    };
+}
+
 #[cfg(not(feature = "local"))]
 pub trait Service<R: ServiceRole>: Send + Sync + 'static {
     fn handle_request(
@@ -373,6 +389,8 @@ pub trait Service<R: ServiceRole>: Send + Sync + 'static {
         context: NotificationContext<R>,
     ) -> impl Future<Output = Result<(), McpError>> + MaybeSendFuture + '_;
     fn get_info(&self) -> R::Info;
+    #[cfg(feature = "server")]
+    tool_lookup!();
     #[doc(hidden)]
     fn peer_middleware(&self) -> Option<crate::extension::PeerMiddleware<R>> {
         None
@@ -405,6 +423,8 @@ pub trait Service<R: ServiceRole>: 'static {
         context: NotificationContext<R>,
     ) -> impl Future<Output = Result<(), McpError>> + MaybeSendFuture + '_;
     fn get_info(&self) -> R::Info;
+    #[cfg(feature = "server")]
+    tool_lookup!();
     #[doc(hidden)]
     fn peer_middleware(&self) -> Option<crate::extension::PeerMiddleware<R>> {
         None
@@ -493,6 +513,14 @@ impl<R: ServiceRole> Service<R> for Box<dyn DynService<R>> {
         DynService::get_info(self.as_ref())
     }
 
+    #[cfg(feature = "server")]
+    fn lookup_tool<'a>(
+        &'a self,
+        name: &'a str,
+        ctx: &'a RequestContext<R>,
+    ) -> MaybeBoxFuture<'a, Result<Option<crate::model::Tool>, McpError>> {
+        DynService::lookup_tool(self.as_ref(), name, ctx)
+    }
     fn peer_middleware(&self) -> Option<crate::extension::PeerMiddleware<R>> {
         DynService::peer_middleware(self.as_ref())
     }
@@ -515,6 +543,8 @@ pub trait DynService<R: ServiceRole>: Send + Sync {
         context: NotificationContext<R>,
     ) -> MaybeBoxFuture<'_, Result<(), McpError>>;
     fn get_info(&self) -> R::Info;
+    #[cfg(feature = "server")]
+    tool_lookup!();
     #[doc(hidden)]
     fn peer_middleware(&self) -> Option<crate::extension::PeerMiddleware<R>> {
         None
@@ -538,6 +568,8 @@ pub trait DynService<R: ServiceRole> {
         context: NotificationContext<R>,
     ) -> MaybeBoxFuture<'_, Result<(), McpError>>;
     fn get_info(&self) -> R::Info;
+    #[cfg(feature = "server")]
+    tool_lookup!();
     #[doc(hidden)]
     fn peer_middleware(&self) -> Option<crate::extension::PeerMiddleware<R>> {
         None
@@ -565,6 +597,14 @@ impl<R: ServiceRole, S: Service<R>> DynService<R> for S {
     }
     fn get_info(&self) -> R::Info {
         self.get_info()
+    }
+    #[cfg(feature = "server")]
+    fn lookup_tool<'a>(
+        &'a self,
+        name: &'a str,
+        ctx: &'a RequestContext<R>,
+    ) -> MaybeBoxFuture<'a, Result<Option<crate::model::Tool>, McpError>> {
+        Service::lookup_tool(self, name, ctx)
     }
     fn peer_middleware(&self) -> Option<crate::extension::PeerMiddleware<R>> {
         Service::peer_middleware(self)

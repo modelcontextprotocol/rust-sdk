@@ -25,7 +25,7 @@ mod middleware;
 mod role;
 pub use method::{Method, Notice};
 pub(crate) use middleware::Outbound;
-pub use middleware::{Middleware, Next, Wrapped};
+pub use middleware::{Middleware, Next, ReceiveContext, Wrapped};
 pub use role::Role;
 
 /// Internal bridge for service adapters. A configured service may have

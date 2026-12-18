@@ -14,12 +14,12 @@ use rmcp::{
     ClientLifecycleMode, ClientServiceExt, ErrorData, RoleClient, RoleServer, ServerHandler,
     ServiceExt,
     extension::{
-        Client, Extension, Method, Middleware, MiddlewareFuture, Next, RegistrationError, Server,
+        Client, Extension, Method, Middleware, MiddlewareFuture, Next, ReceiveContext,
+        RegistrationError, Server,
     },
     model::{
         ClientRequest, JsonObject, ProtocolVersion, ServerCapabilities, ServerConfig, ServerResult,
     },
-    service::RequestContext,
 };
 use serde_json::{Value, json};
 
@@ -112,7 +112,7 @@ impl Middleware<RoleServer> for Trace {
     fn receive<'a>(
         &'a self,
         request: ClientRequest,
-        _: &'a RequestContext<RoleServer>,
+        _: ReceiveContext<'a, RoleServer>,
         next: Next<'a, ClientRequest, ServerResult, ErrorData>,
     ) -> MiddlewareFuture<'a, Result<ServerResult, ErrorData>> {
         if request.method() != PROBE {
@@ -222,7 +222,7 @@ impl Middleware<RoleServer> for ObserveStartup {
     fn receive<'a>(
         &'a self,
         request: ClientRequest,
-        ctx: &'a RequestContext<RoleServer>,
+        ctx: ReceiveContext<'a, RoleServer>,
         next: Next<'a, ClientRequest, ServerResult, ErrorData>,
     ) -> MiddlewareFuture<'a, Result<ServerResult, ErrorData>> {
         if let Some(marker) = ctx.meta.get("example.org/startup") {

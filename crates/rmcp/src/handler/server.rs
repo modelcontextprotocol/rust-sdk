@@ -179,6 +179,14 @@ pub(crate) fn reject_undeclared_task(
 }
 
 impl<H: ServerHandler> Service<RoleServer> for H {
+    fn lookup_tool<'a>(
+        &'a self,
+        name: &'a str,
+        ctx: &'a RequestContext<RoleServer>,
+    ) -> crate::service::MaybeBoxFuture<'a, Result<Option<Tool>, McpError>> {
+        Box::pin(self.get_tool_for_request(name, ctx))
+    }
+
     async fn handle_request(
         &self,
         request: <RoleServer as ServiceRole>::PeerReq,
@@ -681,6 +689,19 @@ macro_rules! server_handler_methods {
         fn get_tool(&self, _name: &str) -> Option<Tool> {
             None
         }
+        /// Resolve a tool for server middleware using this request's context.
+        ///
+        /// The default asks `get_tool` on each lookup. If visibility depends on
+        /// the caller, apply the same policy here as in `list_tools`. Return
+        /// `Ok(None)` for an unavailable tool. Always authorize dispatch in
+        /// `call_tool` even when a layer has looked up the tool.
+        fn get_tool_for_request<'a>(
+            &'a self,
+            name: &'a str,
+            _context: &'a RequestContext<RoleServer>,
+        ) -> impl Future<Output = Result<Option<Tool>, McpError>> + MaybeSendFuture + 'a {
+            std::future::ready(Ok(self.get_tool(name)))
+        }
         fn on_custom_request(
             &self,
             request: CustomRequest,
@@ -961,6 +982,14 @@ macro_rules! impl_server_handler_for_wrapper {
 
             fn get_tool(&self, name: &str) -> Option<Tool> {
                 (**self).get_tool(name)
+            }
+
+            fn get_tool_for_request<'a>(
+                &'a self,
+                name: &'a str,
+                context: &'a RequestContext<RoleServer>,
+            ) -> impl Future<Output = Result<Option<Tool>, McpError>> + MaybeSendFuture + 'a {
+                (**self).get_tool_for_request(name, context)
             }
 
             fn on_custom_request(

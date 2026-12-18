@@ -11,9 +11,9 @@ use crate::{
     RoleServer, Service,
     model::{
         ClientNotification, ClientRequest, ListPromptsResult, ListToolsResult, ProtocolVersion,
-        ServerCapabilities, ServerResult,
+        ServerCapabilities, ServerResult, Tool,
     },
-    service::NotificationContext,
+    service::{MaybeBoxFuture, NotificationContext, RequestContext},
 };
 
 pub mod prompt;
@@ -41,6 +41,11 @@ where
             service: Arc::new(service),
             peer_slot,
         }
+    }
+
+    // A disabled route still shadows a same-named tool on the inner service.
+    fn handles_tool(&self, name: &str) -> bool {
+        !self.tool_router.transparent_when_not_found || self.tool_router.map.contains_key(name)
     }
 
     pub fn with_tool<R, A>(mut self, route: R) -> Self
@@ -103,6 +108,17 @@ impl<S> Service<RoleServer> for Router<S>
 where
     S: ServerHandler,
 {
+    fn lookup_tool<'a>(
+        &'a self,
+        name: &'a str,
+        ctx: &'a RequestContext<RoleServer>,
+    ) -> MaybeBoxFuture<'a, Result<Option<Tool>, crate::ErrorData>> {
+        if !self.handles_tool(name) {
+            return Box::pin(self.service.get_tool_for_request(name, ctx));
+        }
+        Box::pin(std::future::ready(Ok(self.tool_router.get(name).cloned())))
+    }
+
     async fn handle_notification(
         &self,
         notification: <RoleServer as crate::service::ServiceRole>::PeerNot,
@@ -146,12 +162,7 @@ where
                     result
                 }),
             ClientRequest::CallToolRequest(request) => {
-                if self
-                    .tool_router
-                    .map
-                    .contains_key(request.params.name.as_ref())
-                    || !self.tool_router.transparent_when_not_found
-                {
+                if self.handles_tool(&request.params.name) {
                     validate_request_meta(self, &context, false)?;
                     let client_declared_tasks = context
                         .client_capabilities()

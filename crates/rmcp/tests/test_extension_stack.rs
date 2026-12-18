@@ -14,18 +14,15 @@ use rmcp::{
     ClientLifecycleMode, ClientServiceExt, ErrorData, Peer, RoleClient, RoleServer, ServerHandler,
     ServiceError, ServiceExt,
     extension::{
-        Client, Extension, Method, Middleware, MiddlewareFuture, Next, Notice, RegistrationError,
-        Server,
+        Client, Extension, Method, Middleware, MiddlewareFuture, Next, Notice, ReceiveContext,
+        RegistrationError, Server,
     },
     model::{
         ClientRequest, CustomRequest, CustomResult, GetMeta, JsonObject, ListToolsRequest,
         ProtocolVersion, RequestId, ServerCapabilities, ServerConfig, ServerNotification,
         ServerResult, SubscriptionFilter,
     },
-    service::{
-        NotificationContext, RequestContext, SubscriptionContext, SubscriptionEnd,
-        SubscriptionSendError,
-    },
+    service::{NotificationContext, SubscriptionContext, SubscriptionEnd, SubscriptionSendError},
 };
 use serde_json::{Value, json};
 
@@ -124,7 +121,7 @@ impl Middleware<RoleServer> for Check {
     fn receive<'a>(
         &'a self,
         mut request: ClientRequest,
-        _: &'a RequestContext<RoleServer>,
+        _: ReceiveContext<'a, RoleServer>,
         next: Next<'a, ClientRequest, ServerResult, ErrorData>,
     ) -> MiddlewareFuture<'a, Result<ServerResult, ErrorData>> {
         request

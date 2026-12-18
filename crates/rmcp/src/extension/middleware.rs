@@ -35,6 +35,33 @@ impl<'a, M, T, E> Next<'a, M, T, E> {
     }
 }
 
+/// Read-only view of the original request context during middleware dispatch.
+/// The borrowed service stays local to this round and never travels with the request.
+#[derive(Clone, Copy)]
+pub struct ReceiveContext<'a, R: Role> {
+    request: &'a RequestContext<R>,
+    #[cfg(feature = "server")]
+    service: &'a dyn crate::service::DynService<R>,
+}
+
+impl<R: Role> std::ops::Deref for ReceiveContext<'_, R> {
+    type Target = RequestContext<R>;
+
+    fn deref(&self) -> &Self::Target {
+        self.request
+    }
+}
+
+#[cfg(feature = "server")]
+impl ReceiveContext<'_, crate::RoleServer> {
+    /// Ask the local server for the current tool definition. This never
+    /// sends a request, invokes middleware or consumes the continuation.
+    /// `None` also covers services that do not implement lookup.
+    pub async fn get_tool(&self, name: &str) -> Result<Option<crate::model::Tool>, ErrorData> {
+        self.service.lookup_tool(name, self.request).await
+    }
+}
+
 /// Wrap typed payloads after parsing and before final dispatch or sending.
 /// On receive, use `GetMeta` on the message for edits. The context is read-only
 /// and retains the initial metadata and non-serialized authorization state.
@@ -48,7 +75,7 @@ pub trait Middleware<R: Role>: Send + Sync + 'static {
     fn receive<'a>(
         &'a self,
         request: R::PeerReq,
-        _ctx: &'a RequestContext<R>,
+        _ctx: ReceiveContext<'a, R>,
         next: Next<'a, R::PeerReq, R::Resp, ErrorData>,
     ) -> MiddlewareFuture<'a, Result<R::Resp, ErrorData>> {
         next.run(request)
@@ -347,7 +374,11 @@ impl<R: Role, S: Service<R>> Service<R> for Wrapped<R, S> {
                 })
             }),
         };
-        let context = &ctx;
+        let context = ReceiveContext {
+            request: &ctx,
+            #[cfg(feature = "server")]
+            service: &self.service,
+        };
         for layer in registry.layers.iter().rev() {
             let inner = checked(&request, next, std::convert::identity);
             let outer = Next {

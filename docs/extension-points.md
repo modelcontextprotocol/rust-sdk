@@ -85,6 +85,34 @@ Layers run in registration order. For example, registering audit, then a package
 
 Receive layers run after parsing and initial metadata validation, before custom parameter decoding and dispatch. Edit the message with `GetMeta` and nested values through their payload fields. The borrowed context retains the original metadata and local state. The final handler receives the edited metadata. Sending layers run before the SDK adds lifecycle fields, assigns IDs and serializes.
 
+## Look up a tool during a call
+
+Server middleware receives a `ReceiveContext<'_, RoleServer>`. It borrows the original `RequestContext` and can ask the local handler for a tool. This works on a direct call before any `tools/list`, even if the catalog is paginated or changes between rounds.
+
+```rust
+impl Middleware<RoleServer> for RequireVisibleTool {
+    fn receive<'a>(
+        &'a self,
+        request: ClientRequest,
+        ctx: ReceiveContext<'a, RoleServer>,
+        next: Next<'a, ClientRequest, ServerResult, ErrorData>,
+    ) -> MiddlewareFuture<'a, Result<ServerResult, ErrorData>> {
+        Box::pin(async move {
+            if let ClientRequest::CallToolRequest(call) = &request
+                && ctx.get_tool(&call.params.name).await?.is_none()
+            {
+                return Err(ErrorData::invalid_params("unknown tool", None));
+            }
+            next.run(request).await
+        })
+    }
+}
+```
+
+This example requires lookup support. A layer that only annotates known tools can forward unknown calls. Lookup does no network I/O of its own and leaves `next` available. The SDK does not cache the answer.
+
+The default `ServerHandler::get_tool_for_request` calls `get_tool`, which `#[tool_handler]` generates. A custom handler can [override the async hook](../crates/rmcp/tests/test_extension_lookup.rs) to resolve the tool for this caller. Apply the same visibility rules as `list_tools` and authorize the actual call at dispatch. A lookup does not lock the catalog. Extensions that depend on a definition across rounds should check it again on each retry.
+
 ## Where middleware runs
 
 | SEP-3371 support | Client | Server |
