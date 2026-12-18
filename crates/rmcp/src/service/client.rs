@@ -665,13 +665,37 @@ impl Subscription {
     /// Receive the next notification, or `None` after the subscription ends.
     ///
     /// A graceful final result and an abrupt transport close are distinguished
-    /// through [`Self::end`].
+    /// through [`Self::end`]. Registered receive middleware runs on each
+    /// notification. Suppressing an item leaves the subscription open.
     ///
     /// # Errors
     ///
     /// Returns a service or protocol error when the stream carries an invalid
     /// message, an unexpected final result, or another request failure.
     pub async fn next(&mut self) -> Result<Option<ServerNotification>, ServiceError> {
+        while let Some(item) = self.next_raw().await? {
+            let Some(request) = self.request.as_ref() else {
+                return Ok(Some(item));
+            };
+            let Some(stack) = &request.peer.outbound else {
+                return Ok(Some(item));
+            };
+            let Some(item) = stack.subscription_item(&request.peer, item).await? else {
+                continue;
+            };
+            // Middleware may edit a resource URI or its routing metadata.
+            if item.get_meta().subscription_id().as_ref() != Some(&self.id) || !self.accepts(&item)
+            {
+                self.cancel_as_abrupt("middleware produced an invalid subscription item")
+                    .await;
+                return Err(ServiceError::UnexpectedResponse);
+            }
+            return Ok(Some(item));
+        }
+        Ok(None)
+    }
+
+    async fn next_raw(&mut self) -> Result<Option<ServerNotification>, ServiceError> {
         if self.end.is_some() {
             return Ok(None);
         }
@@ -970,7 +994,8 @@ where
     T: Transport<RoleClient> + 'static,
 {
     let mut transport = transport.into_transport();
-    let (peer, peer_rx) = Peer::new(Arc::<AtomicU32RequestIdProvider>::default(), None);
+    let (peer, peer_rx) =
+        Peer::for_service(&service, Arc::<AtomicU32RequestIdProvider>::default(), None);
     let mut last_discover_id = None;
     let client_info = service.get_info();
 
@@ -1103,6 +1128,14 @@ where
 {
     let id = peer.request_id_provider.next_request_id();
     let client_info_for_meta = client_info.clone();
+    let mut client_info = client_info;
+    if let Some(stack) = &peer.outbound {
+        let mut meta = client_info.meta.take().unwrap_or_default();
+        stack.prepare_startup(InitializeResultMethod::VALUE, &mut meta);
+        if !meta.is_empty() || client_info_for_meta.meta.is_some() {
+            client_info.meta = Some(meta);
+        }
+    }
     let init_request = InitializeRequest {
         method: Default::default(),
         params: client_info,
@@ -1199,11 +1232,13 @@ where
     loop {
         attempted.push(candidate.clone());
 
-        let meta = RequestMetaObject::with_client_context(
-            candidate.clone(),
-            client_info.client_info.clone(),
-            client_info.capabilities.clone(),
-        );
+        let mut meta = RequestMetaObject::new();
+        if let Some(stack) = &peer.outbound {
+            stack.prepare_startup(DiscoverRequestMethod::VALUE, &mut meta);
+        }
+        meta.set_protocol_version(candidate.clone());
+        meta.set_client_info(client_info.client_info.clone());
+        meta.set_client_capabilities(client_info.capabilities.clone());
         let mut discover = DiscoverRequest::new(DiscoverRequestParams {});
         discover.extensions.insert(meta);
         let id = id_provider.next_request_id();
@@ -1684,13 +1719,16 @@ impl Peer<RoleClient> {
         &self,
         request: ClientRequest,
     ) -> Result<ServerResult, ServiceError> {
-        let handle = self
-            .send_request_with_option(request, PeerRequestOptions::no_options())
-            .await?;
-        let mut guard = AbandonedRequestGuard::new(self, handle.id.clone());
-        let result = handle.await_response().await;
-        guard.disarm();
-        result
+        self.dispatch(request, |request| async move {
+            let handle = self
+                .send_request_with_option(request, PeerRequestOptions::no_options())
+                .await?;
+            let mut guard = AbandonedRequestGuard::new(self, handle.id.clone());
+            let result = handle.await_response().await;
+            guard.disarm();
+            result
+        })
+        .await
     }
 
     /// Send one `tools/call` request and return either a final result or an MRTR

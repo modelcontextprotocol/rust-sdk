@@ -217,12 +217,29 @@ impl SubscriptionSink {
     /// ends, a filter error for disallowed notifications, or a transport error.
     pub async fn send(
         &self,
-        mut notification: ServerNotification,
+        notification: ServerNotification,
     ) -> Result<(), SubscriptionSendError> {
+        self.validate(&notification)?;
+        self.peer
+            .dispatch_notification(notification, |mut item| async move {
+                // A layer can edit the URI or await past the end of the subscription.
+                if self.peer.outbound.is_some() {
+                    self.validate(&item).map_err(|error| {
+                        ServiceError::McpError(ErrorData::invalid_request(error.to_string(), None))
+                    })?;
+                }
+                item.get_meta_mut().set_subscription_id(self.id.clone());
+                self.peer.send_notification_raw(item).await
+            })
+            .await?;
+        Ok(())
+    }
+
+    fn validate(&self, notification: &ServerNotification) -> Result<(), SubscriptionSendError> {
         if self.active.is_cancelled() {
             return Err(SubscriptionSendError::SubscriptionClosed);
         }
-        match &notification {
+        match notification {
             ServerNotification::ToolListChangedNotification(_) => {
                 if self.accepted.tools_list_changed != Some(true) {
                     return Err(SubscriptionSendError::NotificationNotAccepted(
@@ -293,10 +310,6 @@ impl SubscriptionSink {
             }
         }
 
-        notification
-            .get_meta_mut()
-            .set_subscription_id(self.id.clone());
-        self.peer.send_notification(notification).await?;
         Ok(())
     }
 
@@ -396,7 +409,7 @@ impl SubscriptionContext {
         acknowledgment.extensions.insert(meta);
         request
             .peer
-            .send_notification(ServerNotification::SubscriptionsAcknowledgedNotification(
+            .send_notification_raw(ServerNotification::SubscriptionsAcknowledgedNotification(
                 acknowledgment,
             ))
             .await
@@ -612,7 +625,7 @@ where
     let mut transport = transport.into_transport();
     let id_provider = <Arc<AtomicU32RequestIdProvider>>::default();
 
-    let (peer, mut peer_rx) = Peer::new(id_provider.clone(), None);
+    let (peer, mut peer_rx) = Peer::for_service(&service, id_provider.clone(), None);
 
     // Select the lifecycle only after an initialize request or the first valid
     // non-discover request with complete inline metadata. A discover request is
@@ -763,6 +776,10 @@ where
                     PeerSinkMessage::Notification { notification, responder, cancellation_permit, .. } => {
                         let _ = responder.send(Ok(()));
                         early_notifications.push((notification, cancellation_permit));
+                    }
+                    #[cfg(feature = "local")]
+                    PeerSinkMessage::DispatchNotification(notification) => {
+                        peer.dispatch_local_notification(notification);
                     }
                     PeerSinkMessage::Request { responder, .. } => {
                         let _ = responder.send(Err(ServiceError::McpError(ErrorData::invalid_request(
@@ -942,11 +959,7 @@ macro_rules! method {
                 reset_timeout_on_progress: false,
                 max_total_timeout: None,
             };
-            let result = self
-                .send_request_with_option(request, options)
-                .await?
-                .await_response()
-                .await?;
+            let result = self.send_request_await(request, options).await?;
             match result {
                 ClientResult::$Resp(result) => Ok(result),
                 _ => Err(ServiceError::UnexpectedResponse),
@@ -972,11 +985,7 @@ macro_rules! method {
                 reset_timeout_on_progress: false,
                 max_total_timeout: None,
             };
-            let result = self
-                .send_request_with_option(request, options)
-                .await?
-                .await_response()
-                .await?;
+            let result = self.send_request_await(request, options).await?;
             match result {
                 ClientResult::$Resp(result) => Ok(result),
                 _ => Err(ServiceError::UnexpectedResponse),
