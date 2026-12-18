@@ -2335,7 +2335,10 @@ mod completed_channel_resume_tests {
 #[cfg(test)]
 mod resume_replay_tests {
     use super::*;
-    use crate::model::{NumberOrString, ProgressNotification, ToolListChangedNotification};
+    use crate::model::{
+        EmptyResult, NumberOrString, ProgressNotification, ServerResult,
+        ToolListChangedNotification,
+    };
 
     /// Takes what a resume has replayed. `sync` sends before `resume` returns,
     /// so nothing is still on its way when this runs.
@@ -2454,5 +2457,139 @@ mod resume_replay_tests {
 
         let mut receiver = worker.establish_common_channel().await.unwrap();
         assert_eq!(replayed_ids(&mut receiver).len(), 2);
+    }
+
+    /// Counts the sends that have gone out, and forgets them.
+    fn take_delivered(deliveries: &mut Vec<Delivery>) -> usize {
+        let before = deliveries.len();
+        deliveries.retain_mut(|delivery| match delivery.try_recv() {
+            Ok(result) => {
+                result.unwrap();
+                false
+            }
+            Err(oneshot::error::TryRecvError::Empty) => true,
+            Err(oneshot::error::TryRecvError::Closed) => panic!("a send was dropped"),
+        });
+        before - deliveries.len()
+    }
+
+    fn small_stream_config() -> SessionConfig {
+        SessionConfig {
+            channel_capacity: 2,
+            keep_alive: None,
+            sse_retry: None,
+            ..SessionConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_for_a_full_stream_wait_and_go_out_in_order() {
+        let (_handle, mut worker) = create_local_session("test-session", small_stream_config());
+        let mut receiver = worker.establish_common_channel().await.unwrap();
+        let mut deliveries = Vec::new();
+        for _ in 0..5 {
+            deliveries.push(
+                worker
+                    .handle_server_message(tool_list_changed())
+                    .await
+                    .unwrap(),
+            );
+        }
+        // Two fit in the stream. The other three wait, and their senders with them.
+        assert_eq!(take_delivered(&mut deliveries), 2);
+
+        let mut read = Vec::new();
+        for expected_delivered in [1, 1, 1] {
+            read.push(receiver.inner.recv().await.unwrap().event_id.unwrap());
+            worker.flush(StreamKey::Common).await;
+            assert_eq!(take_delivered(&mut deliveries), expected_delivered);
+        }
+        while let Ok(event) = receiver.inner.try_recv() {
+            read.push(event.event_id.unwrap());
+        }
+        assert_eq!(read, ["1", "2", "3", "4", "5"]);
+        assert!(deliveries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn resume_with_messages_waiting_sends_each_message_once() {
+        let (_handle, mut worker) = create_local_session("test-session", small_stream_config());
+        let stalled = worker.establish_request_wise_channel().await.unwrap();
+        let http_request_id = stalled.http_request_id.unwrap();
+        let token = ProgressToken(NumberOrString::Number(9));
+        worker.register_resource(ResourceKey::ProgressToken(token.clone()), http_request_id);
+        let mut deliveries = Vec::new();
+        for n in 0..4 {
+            deliveries.push(
+                worker
+                    .handle_server_message(progress(&token, n as f64))
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(take_delivered(&mut deliveries), 2);
+
+        // The client read the first event, then its connection went quiet and it came back.
+        // The replay takes one of the two places of the new stream, so one waiting message
+        // goes out behind it.
+        let mut resumed = worker.resume("0/0".parse().unwrap()).await.unwrap();
+        worker.flush(StreamKey::Request(http_request_id)).await;
+        assert_eq!(take_delivered(&mut deliveries), 1);
+        let mut read = replayed_ids(&mut resumed);
+        assert_eq!(read, ["1/0", "2/0"]);
+        worker.flush(StreamKey::Request(http_request_id)).await;
+        assert_eq!(take_delivered(&mut deliveries), 1);
+        read.extend(replayed_ids(&mut resumed));
+        assert_eq!(read, ["1/0", "2/0", "3/0"]);
+    }
+
+    #[tokio::test]
+    async fn final_response_waits_for_a_full_stream_and_then_completes() {
+        let config = SessionConfig {
+            channel_capacity: 1,
+            ..small_stream_config()
+        };
+        let (_handle, mut worker) = create_local_session("test-session", config);
+        let mut receiver = worker.establish_request_wise_channel().await.unwrap();
+        let http_request_id = receiver.http_request_id.unwrap();
+        let token = ProgressToken(NumberOrString::Number(9));
+        worker.register_resource(ResourceKey::ProgressToken(token.clone()), http_request_id);
+        let request_id = RequestId::Number(2);
+        worker.register_resource(
+            ResourceKey::McpRequestId(request_id.clone()),
+            http_request_id,
+        );
+
+        let mut deliveries = vec![
+            worker
+                .handle_server_message(progress(&token, 1.0))
+                .await
+                .unwrap(),
+            worker
+                .handle_server_message(ServerJsonRpcMessage::response(
+                    ServerResult::EmptyResult(EmptyResult {}),
+                    request_id,
+                ))
+                .await
+                .unwrap(),
+        ];
+        assert_eq!(take_delivered(&mut deliveries), 1);
+        assert!(worker.tx_router[&http_request_id].completed_at.is_none());
+
+        assert_eq!(
+            receiver.inner.recv().await.unwrap().event_id.unwrap(),
+            "0/0"
+        );
+        worker.flush(StreamKey::Request(http_request_id)).await;
+        assert_eq!(take_delivered(&mut deliveries), 1);
+        assert!(worker.tx_router[&http_request_id].completed_at.is_some());
+        assert_eq!(
+            receiver.inner.recv().await.unwrap().event_id.unwrap(),
+            "1/0"
+        );
+        assert!(
+            receiver.inner.recv().await.is_none(),
+            "the stream ends after the response"
+        );
     }
 }
