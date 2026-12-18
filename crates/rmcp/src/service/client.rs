@@ -764,6 +764,11 @@ impl Subscription {
             ServerNotification::ResourceListChangedNotification(_) => {
                 self.acknowledged.resources_list_changed == Some(true)
             }
+            ServerNotification::TaskStatusNotification(update) => self
+                .acknowledged
+                .task_ids
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&update.params.task.task.task_id)),
             ServerNotification::ResourceUpdatedNotification(update) => self
                 .acknowledged
                 .resource_subscriptions
@@ -773,7 +778,6 @@ impl Subscription {
             | ServerNotification::CancelledNotification(_)
             | ServerNotification::ProgressNotification(_)
             | ServerNotification::LoggingMessageNotification(_)
-            | ServerNotification::TaskStatusNotification(_)
             | ServerNotification::CustomNotification(_) => false,
         }
     }
