@@ -178,7 +178,16 @@ async fn rejected_challenges_and_failed_http_never_retry() -> Result {
 
     let faults: &[fn(&mut Value)] = &[
         |r| r["inputRequests"] = json!({}),
-        |r| r["inputRequests"] = json!({"roots": {"method": "roots/list"}}),
+        |r| {
+            // An elicitation is valid in a separate round, never alongside upload targets.
+            r["inputRequests"] = json!({"ask": {
+                "method": "elicitation/create",
+                "params": {
+                    "mode": "form", "message": "Continue?",
+                    "requestedSchema": {"type": "object", "properties": {}}
+                }
+            }});
+        },
         |r| r["inputRequests"] = json!(false),
         |r| r["requestState"] = Value::Null,
         |r| r["requestState"] = json!(42),

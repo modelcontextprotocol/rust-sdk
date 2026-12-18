@@ -166,6 +166,19 @@ Small files carry base64 `data` in one call. Empty files omit `data` and need no
 transfer. The [wire tests](tests/round_trip.rs) exercise both paths and inject
 failures, including an HTTP 404, duplicate targets, replay and digest mismatch.
 
+## Elicitation before a file transfer
+
+An upload request is the specific `input_required` result that carries upload
+targets. Only that result must omit `inputRequests`. A server can ask a
+question in a separate round of the same logical call.
+
+The [elicitation test](tests/elicitation.rs) registers an application layer
+before Files. It asks a question and consumes the answer before forwarding
+the call. For `fingerprint`, Files then requests the upload. After the PUT
+succeeds, rmcp sends a third `tools/call` with the upload state and the same
+arguments. It does not repeat the answer. For `export_report`, the second
+call returns the download target directly.
+
 ## Scope and safety
 
 - This example compares the entire `Tool` at the two lookups. Even a title

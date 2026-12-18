@@ -1,8 +1,9 @@
 //! The host selects the bytes and the allowed origin. A server can choose neither.
 use std::{
-    cell::{Cell, OnceCell},
+    cell::{OnceCell, RefCell},
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -13,7 +14,7 @@ use rmcp::{
     extension::{Extension, Middleware, MiddlewareFuture, Next},
     model::{
         CallToolRequestParams, CallToolResult, ClientRequest, JsonObject, ProtocolVersion,
-        ServerResult,
+        ServerPeerInfo, ServerResult,
     },
     service::RunningService,
 };
@@ -93,14 +94,27 @@ pub const UPLOAD_STOPPED: &str =
     "Upload stopped. The tool did not run. Storage may have received bytes.";
 
 struct Selection {
+    peer: Arc<ServerPeerInfo>,
     tool: String,
     arguments: JsonObject,
     file: FileInput,
     bytes: Bytes,
 }
 
+impl Selection {
+    // A preceding elicitation can change the state and responses. The peer, tool
+    // and arguments (including the random file ID) must still match.
+    fn matches(&self, peer: &Peer<RoleClient>, params: &CallToolRequestParams) -> bool {
+        params.name == self.tool
+            && params.arguments.as_ref() == Some(&self.arguments)
+            && peer
+                .peer_info()
+                .is_some_and(|info| Arc::ptr_eq(&info, &self.peer))
+    }
+}
+
 // Never look up a path supplied by the model. Scope a single approval to a single call.
-tokio::task_local! { static SELECTED: Cell<Option<Selection>>; }
+tokio::task_local! { static SELECTED: RefCell<Option<Selection>>; }
 
 /// Fill one top-level file argument with content approved by the host.
 /// Supply the tool name and any other arguments in `params`.
@@ -164,16 +178,15 @@ pub async fn call_with_file<S: Service<RoleClient>>(
     };
     args.insert(field.to_owned(), json!(file));
     let selected = (size > inline_limit).then(|| Selection {
+        peer,
         tool: params.name.to_string(),
         arguments: args.clone(),
         file,
         bytes,
     });
+    // Leave ordinary input rounds to rmcp. Only the upload is single-use.
     SELECTED
-        .scope(
-            Cell::new(selected),
-            client.call_tool_with_mrtr_max_rounds(params, 2),
-        )
+        .scope(RefCell::new(selected), client.call_tool(params))
         .await
 }
 
@@ -240,25 +253,19 @@ impl Middleware<RoleClient> for Sender {
         next: Next<'a, ClientRequest, ServerResult, ServiceError>,
     ) -> MiddlewareFuture<'a, Result<ServerResult, ServiceError>> {
         Box::pin(async move {
-            let selected = match &request {
-                ClientRequest::CallToolRequest(call)
-                    if call.params.request_state.is_none()
-                        && call.params.input_responses.is_none() =>
-                {
-                    SELECTED
-                        .try_with(Cell::take)
-                        .ok()
-                        .flatten()
-                        .filter(|selection| {
-                            call.params.name == selection.tool
-                                && call.params.arguments.as_ref() == Some(&selection.arguments)
-                        })
-                }
-                _ => None,
+            let approved = match &request {
+                ClientRequest::CallToolRequest(call) => SELECTED
+                    .try_with(|slot| {
+                        slot.borrow()
+                            .as_ref()
+                            .is_some_and(|s| s.matches(peer, &call.params))
+                    })
+                    .unwrap_or(false),
+                _ => false,
             };
-            let tool_call = matches!(request, ClientRequest::CallToolRequest(_));
+            let is_tool_call = matches!(request, ClientRequest::CallToolRequest(_));
             let mut reply = next.run(request).await?;
-            if tool_call {
+            if is_tool_call {
                 capture_download(self.0, peer, &mut reply)?;
             }
             if let ServerResult::InputRequiredResult(input) = &reply
@@ -268,7 +275,11 @@ impl Middleware<RoleClient> for Sender {
                     reason: Some(UPLOAD_STOPPED.into()),
                 };
                 // Includes a second challenge, or one for an inline or empty file.
-                let Selection { file, bytes, .. } = selected.ok_or(UnexpectedResponse)?;
+                if !approved {
+                    return Err(UnexpectedResponse);
+                }
+                let Selection { file, bytes, .. } =
+                    SELECTED.with(RefCell::take).ok_or(UnexpectedResponse)?;
                 let [target] = files["uploads"].as_array().ok_or_else(stopped)?.as_slice() else {
                     return Err(stopped());
                 };
