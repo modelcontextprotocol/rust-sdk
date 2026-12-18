@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use thiserror::Error;
 use tokio::{
     sync::{
@@ -245,8 +245,45 @@ use super::{
     EventStore, EventStoreError, RestoreOutcome, ServerSseMessage, SessionManager, StreamId,
 };
 
+/// Resolves once a queued message has left its stream's queue, with the outcome.
+type Delivery = oneshot::Receiver<Result<(), SessionError>>;
+
+/// What a stream is asked to send.
+enum Outgoing {
+    Message(ServerJsonRpcMessage),
+    Priming(Duration),
+    /// Nothing to send; only the [`AfterSend`] step, in order with the messages before it.
+    Nothing,
+}
+
+/// A step to take once an [`Outgoing`] has been sent.
+enum AfterSend {
+    Nothing,
+    /// The message was the final response of its request.
+    CompleteRequest(HttpRequestId),
+    /// Drop the sender so the stream ends.
+    CloseStream(StreamKey),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamKey {
+    Request(HttpRequestId),
+    Common,
+}
+
+/// A send that is waiting for room on a stream whose client is not reading it.
+struct Queued {
+    outgoing: Outgoing,
+    after: AfterSend,
+    done: oneshot::Sender<Result<(), SessionError>>,
+}
+
 struct CachedTx {
     tx: Sender<ServerSseMessage>,
+    /// Sends the stream's channel had no room for. The worker must never wait on a stream, so a
+    /// client that stops reading one stream cannot hold up the rest of the session. The sender
+    /// of a queued message waits for its [`Delivery`] instead.
+    pending: VecDeque<Queued>,
     cache: VecDeque<ServerSseMessage>,
     http_request_id: Option<HttpRequestId>,
     capacity: usize,
@@ -264,6 +301,7 @@ impl CachedTx {
         event_store: Option<Arc<dyn EventStore>>,
     ) -> Self {
         Self {
+            pending: VecDeque::new(),
             cache: VecDeque::with_capacity(tx.capacity()),
             capacity: tx.capacity(),
             tx,
@@ -282,6 +320,11 @@ impl CachedTx {
         // is not cached. Events start at 1, so `Last-Event-ID: 0` always
         // means that no event has been read yet.
         Self::new(tx, None, 1, format!("{session_id}:common"), event_store)
+    }
+
+    /// Whether a send gets through now: the channel has room, or has no receiver left.
+    fn has_room(&self) -> bool {
+        self.tx.is_closed() || self.tx.capacity() > 0
     }
 
     fn next_event_id(&self) -> EventId {
@@ -685,25 +728,131 @@ impl LocalSessionWorker {
             }
         }
     }
+    fn cached_tx_mut(&mut self, key: StreamKey) -> Option<&mut CachedTx> {
+        match key {
+            StreamKey::Request(id) => self.tx_router.get_mut(&id).map(|rw| &mut rw.tx),
+            StreamKey::Common => Some(&mut self.common),
+        }
+    }
+    /// Queues a send for a stream, behind everything already waiting for it.
+    fn queue(
+        &mut self,
+        key: StreamKey,
+        outgoing: Outgoing,
+        after: AfterSend,
+    ) -> Result<Delivery, SessionError> {
+        let cached_tx = self
+            .cached_tx_mut(key)
+            .ok_or(SessionError::ChannelClosed(match key {
+                StreamKey::Request(id) => Some(id),
+                StreamKey::Common => None,
+            }))?;
+        let (done, delivery) = oneshot::channel();
+        cached_tx.pending.push_back(Queued {
+            outgoing,
+            after,
+            done,
+        });
+        Ok(delivery)
+    }
+    /// Sends the queued messages of a stream for as long as it has room.
+    async fn flush(&mut self, key: StreamKey) {
+        loop {
+            let Some(cached_tx) = self.cached_tx_mut(key) else {
+                return;
+            };
+            if !cached_tx.has_room() {
+                return;
+            }
+            let Some(Queued {
+                outgoing,
+                after,
+                done,
+            }) = cached_tx.pending.pop_front()
+            else {
+                return;
+            };
+            let result = match outgoing {
+                Outgoing::Message(message) => cached_tx.send(message).await,
+                Outgoing::Priming(retry) => cached_tx.send_priming(retry).await,
+                Outgoing::Nothing => Ok(()),
+            };
+            if result.is_ok() {
+                match after {
+                    AfterSend::Nothing => {}
+                    AfterSend::CompleteRequest(id) => self.complete_request_wise_channel(id),
+                    AfterSend::CloseStream(key) => self.close_stream(key),
+                }
+            }
+            let _ = done.send(result);
+        }
+    }
+    /// Ends a stream by dropping its sender.
+    fn close_stream(&mut self, key: StreamKey) {
+        tracing::debug!(?key, "closed SSE stream for server-initiated disconnection");
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        match key {
+            StreamKey::Request(id) => {
+                if let Some(request_wise) = self.tx_router.get_mut(&id) {
+                    request_wise.tx.tx = tx;
+                }
+            }
+            StreamKey::Common => {
+                self.common.tx = tx;
+                // Also close all shadow streams
+                self.shadow_txs.clear();
+            }
+        }
+    }
+    /// Resolves with the first stream that has queued sends and room for them.
+    async fn wait_for_room(
+        tx_router: &HashMap<HttpRequestId, HttpRequestWise>,
+        common: &CachedTx,
+    ) -> StreamKey {
+        async fn room(cached_tx: &CachedTx, key: StreamKey) -> StreamKey {
+            // A closed channel resolves at once as well. Only the worker sends on the
+            // channel, so the room is still there when the permit is dropped.
+            let _ = cached_tx.tx.reserve().await;
+            key
+        }
+        let mut waiting = FuturesUnordered::new();
+        for (id, request_wise) in tx_router {
+            if !request_wise.tx.pending.is_empty() {
+                waiting.push(room(&request_wise.tx, StreamKey::Request(*id)));
+            }
+        }
+        if !common.pending.is_empty() {
+            waiting.push(room(common, StreamKey::Common));
+        }
+        match waiting.next().await {
+            Some(key) => key,
+            None => std::future::pending().await,
+        }
+    }
+    /// Routes a message of the service to its stream. The message is sent as soon as the stream
+    /// has room for it. The returned [`Delivery`] resolves then, so the sender can wait for it
+    /// without the session worker waiting too.
     async fn handle_server_message(
         &mut self,
         message: ServerJsonRpcMessage,
-    ) -> Result<(), SessionError> {
-        let outbound_channel = self.resolve_outbound_channel(&message);
-        match outbound_channel {
+    ) -> Result<Delivery, SessionError> {
+        let (key, after) = match self.resolve_outbound_channel(&message) {
             OutboundChannel::RequestWise { id, close } => {
-                if let Some(request_wise) = self.tx_router.get_mut(&id) {
-                    request_wise.tx.send(message).await?;
-                    if close {
-                        self.complete_request_wise_channel(id);
-                    }
-                } else {
+                if !self.tx_router.contains_key(&id) {
                     return Err(SessionError::ChannelClosed(Some(id)));
                 }
+                let after = if close {
+                    AfterSend::CompleteRequest(id)
+                } else {
+                    AfterSend::Nothing
+                };
+                (StreamKey::Request(id), after)
             }
-            OutboundChannel::Common => self.common.send(message).await?,
-        }
-        Ok(())
+            OutboundChannel::Common => (StreamKey::Common, AfterSend::Nothing),
+        };
+        let delivery = self.queue(key, Outgoing::Message(message), after)?;
+        self.flush(key).await;
+        Ok(delivery)
     }
     async fn resume(
         &mut self,
@@ -805,53 +954,32 @@ impl LocalSessionWorker {
         })
     }
 
+    /// Ends a stream after the messages queued for it, with a priming event first if
+    /// `retry_interval` is set. The returned [`Delivery`] resolves once the stream is closed.
     async fn close_sse_stream(
         &mut self,
         http_request_id: Option<HttpRequestId>,
         retry_interval: Option<Duration>,
-    ) -> Result<(), SessionError> {
-        match http_request_id {
+    ) -> Result<Delivery, SessionError> {
+        let key = match http_request_id {
             // Close a request-wise stream
             Some(id) => {
-                let request_wise = self
-                    .tx_router
-                    .get_mut(&id)
+                self.tx_router
+                    .get(&id)
                     .filter(|rw| rw.completed_at.is_none())
                     .ok_or(SessionError::ChannelClosed(Some(id)))?;
-
-                // Send priming event if retry interval is specified
-                if let Some(interval) = retry_interval {
-                    request_wise.tx.send_priming(interval).await?;
-                }
-
-                // Close the stream by dropping the sender
-                let (tx, _rx) = tokio::sync::mpsc::channel(1);
-                request_wise.tx.tx = tx;
-
-                tracing::debug!(
-                    http_request_id = id,
-                    "closed SSE stream for server-initiated disconnection"
-                );
-                Ok(())
+                StreamKey::Request(id)
             }
             // Close the standalone (common) stream
-            None => {
-                // Send priming event if retry interval is specified
-                if let Some(interval) = retry_interval {
-                    self.common.send_priming(interval).await?;
-                }
-
-                // Close the stream by dropping the sender
-                let (tx, _rx) = tokio::sync::mpsc::channel(1);
-                self.common.tx = tx;
-
-                // Also close all shadow streams
-                self.shadow_txs.clear();
-
-                tracing::debug!("closed standalone SSE stream for server-initiated disconnection");
-                Ok(())
-            }
-        }
+            None => StreamKey::Common,
+        };
+        let outgoing = match retry_interval {
+            Some(interval) => Outgoing::Priming(interval),
+            None => Outgoing::Nothing,
+        };
+        let delivery = self.queue(key, outgoing, AfterSend::CloseStream(key))?;
+        self.flush(key).await;
+        Ok(delivery)
     }
 }
 
@@ -1130,6 +1258,7 @@ impl Worker for LocalSessionWorker {
         enum InnerEvent {
             FromHttpService(SessionEvent),
             FromHandler(WorkerSendRequest<LocalSessionWorker>),
+            StreamReady(StreamKey),
         }
         let init_timeout = self.session_config.init_timeout.unwrap_or(Duration::MAX);
         let evt = tokio::select! {
@@ -1177,6 +1306,8 @@ impl Worker for LocalSessionWorker {
         // cancelled `closing`, so the check ends the worker before it takes any event.
         self.ready.cancel();
         let mut idle_deadline = self.next_idle_deadline();
+        // Answers to the sends of the service that wait for room on a stream.
+        let mut deliveries: FuturesUnordered<BoxFuture<'static, ()>> = FuturesUnordered::new();
         loop {
             if closing.is_cancelled() {
                 return Err(WorkerQuitReason::TransportClosed);
@@ -1193,6 +1324,12 @@ impl Worker for LocalSessionWorker {
                 },
                 from_handler = context.recv_from_handler() => {
                     InnerEvent::FromHandler(from_handler?)
+                }
+                key = Self::wait_for_room(&self.tx_router, &self.common) => {
+                    InnerEvent::StreamReady(key)
+                }
+                Some(()) = deliveries.next() => {
+                    continue;
                 }
                 _ = ct.cancelled() => {
                     return Err(WorkerQuitReason::Cancelled)
@@ -1242,18 +1379,38 @@ impl Worker for LocalSessionWorker {
                             // no need to unregister resource
                         }
                     };
-                    // A send blocked on a full response stream must not hold up a close.
+                    // The message waits for room on its stream without the worker waiting for
+                    // it: only the sender is answered later.
                     let Some(handle_result) = closing
                         .run_until_cancelled(self.handle_server_message(message))
                         .await
                     else {
                         return Err(WorkerQuitReason::TransportClosed);
                     };
-                    let handle_result =
-                        handle_result.map_err(LocalSessionWorkerError::FailToHandleMessage);
-                    let _ = responder.send(handle_result).inspect_err(|error| {
-                        tracing::warn!(?error, "failed to send message to http service handler");
-                    });
+                    match handle_result {
+                        Ok(delivery) => deliveries.push(Box::pin(async move {
+                            let result = delivery
+                                .await
+                                .unwrap_or(Err(SessionError::ChannelClosed(None)))
+                                .map_err(LocalSessionWorkerError::FailToHandleMessage);
+                            let _ = responder.send(result).inspect_err(|error| {
+                                tracing::warn!(
+                                    ?error,
+                                    "failed to send message to http service handler"
+                                );
+                            });
+                        })),
+                        Err(error) => {
+                            let _ = responder
+                                .send(Err(LocalSessionWorkerError::FailToHandleMessage(error)))
+                                .inspect_err(|error| {
+                                    tracing::warn!(
+                                        ?error,
+                                        "failed to send message to http service handler"
+                                    );
+                                });
+                        }
+                    }
                     if let Some(to_unregister) = to_unregister {
                         self.unregister_resource(&to_unregister);
                     }
@@ -1329,15 +1486,30 @@ impl Worker for LocalSessionWorker {
                     retry_interval,
                     responder,
                 }) => {
-                    // The priming event of a disconnect can block on a full stream that the
-                    // client does not read.
+                    // The priming event of a disconnect can wait on a full stream that the
+                    // client does not read. Only the caller waits for it.
                     let Some(handle_result) = closing
                         .run_until_cancelled(self.close_sse_stream(http_request_id, retry_interval))
                         .await
                     else {
                         return Err(WorkerQuitReason::TransportClosed);
                     };
-                    let _ = responder.send(handle_result);
+                    match handle_result {
+                        Ok(delivery) => deliveries.push(Box::pin(async move {
+                            let result = delivery
+                                .await
+                                .unwrap_or(Err(SessionError::ChannelClosed(None)));
+                            let _ = responder.send(result);
+                        })),
+                        Err(error) => {
+                            let _ = responder.send(Err(error));
+                        }
+                    }
+                }
+                InnerEvent::StreamReady(key) => {
+                    if closing.run_until_cancelled(self.flush(key)).await.is_none() {
+                        return Err(WorkerQuitReason::TransportClosed);
+                    }
                 }
                 _ => {
                     // ignore
