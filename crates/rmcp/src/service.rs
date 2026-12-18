@@ -241,17 +241,26 @@ pub trait ServiceRole: std::fmt::Debug + Send + Sync + 'static + Copy + Clone {
         Ok(())
     }
 
-    /// SEP-2260 says clients receiving a server-to-client request with no
-    /// associated outbound request should reject it with invalid params. An
-    /// error return is sent back to the peer instead of dispatching to the
-    /// handler.
+    /// Rejects inbound peer requests that the negotiated protocol does not
+    /// define. An error return is sent back to the peer instead of
+    /// dispatching to the handler.
     #[doc(hidden)]
-    fn enforce_peer_request_association(
+    fn enforce_peer_request(
         _peer_request: &Self::PeerReq,
         _peer_info: Option<&Self::PeerInfo>,
-        _association: PeerRequestAssociation,
     ) -> Result<(), McpError> {
         Ok(())
+    }
+
+    #[doc(hidden)]
+    #[deprecated(note = "use `enforce_peer_request`")]
+    #[expect(deprecated, reason = "kept for existing callers")]
+    fn enforce_peer_request_association(
+        peer_request: &Self::PeerReq,
+        peer_info: Option<&Self::PeerInfo>,
+        _association: PeerRequestAssociation,
+    ) -> Result<(), McpError> {
+        Self::enforce_peer_request(peer_request, peer_info)
     }
 
     /// Rejects malformed inbound peer requests (for example, `tools/call` with
@@ -270,6 +279,7 @@ pub trait ServiceRole: std::fmt::Debug + Send + Sync + 'static + Copy + Clone {
 /// [`Self::Unknown`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "intentionally exhaustive")]
+#[deprecated(note = "rmcp no longer uses this: 2026-07-28 has no server-to-client requests")]
 pub enum PeerRequestAssociation {
     /// Arrived on the response stream of an in-flight outbound request.
     Associated,
@@ -286,25 +296,6 @@ pub(crate) fn uses_legacy_lifecycle(
     uses_discover_lifecycle: bool,
 ) -> bool {
     !uses_discover_lifecycle && protocol_version.is_none_or(ProtocolVersion::has_initialize)
-}
-
-pub(crate) fn peer_request_association<Req: crate::model::GetExtensions, V>(
-    request: &Req,
-    local_responder_pool: &std::collections::HashMap<RequestId, V>,
-) -> PeerRequestAssociation {
-    match request.extensions().get::<InboundStreamOrigin>() {
-        None => PeerRequestAssociation::Unknown {
-            has_pending_outbound_request: !local_responder_pool.is_empty(),
-        },
-        Some(InboundStreamOrigin::Unassociated) => PeerRequestAssociation::Unassociated,
-        Some(InboundStreamOrigin::OutboundRequest(id)) => {
-            if local_responder_pool.contains_key(id) {
-                PeerRequestAssociation::Associated
-            } else {
-                PeerRequestAssociation::Unassociated
-            }
-        }
-    }
 }
 
 tokio::task_local! {
@@ -341,7 +332,7 @@ pub struct OriginatingRequestId(pub RequestId);
 /// Marker in an inbound request's non-serialized [`Extensions`] recording
 /// which HTTP response stream it arrived on: the receive-side mirror of
 /// [`OriginatingRequestId`]. Never on the wire (SEP-2260 defines no wire
-/// field); when absent, the coarse in-flight check applies.
+/// field).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "intentionally exhaustive")]
 pub enum InboundStreamOrigin {
@@ -422,6 +413,12 @@ pub trait ServiceExt<R: ServiceRole>: Service<R> + Sized {
     /// lifecycle, such as a legacy `initialize` request. A stdio server normally
     /// runs as a child process of an MCP client; starting it in a terminal with
     /// no protocol input leaves this future pending.
+    ///
+    /// That wait has no limit of its own: a client that only sends requests
+    /// which establish no lifecycle, such as `ping`, keeps the future pending.
+    /// When the peer is untrusted, wrap the call in a deadline such as
+    /// [`tokio::time::timeout`] or cancel the token given to
+    /// [`Self::serve_with_ct`]. Either one drops the transport.
     ///
     /// Once this returns, the service handles messages in the background and
     /// other asynchronous work can run. Use [`RunningService::waiting`] to wait
@@ -1744,6 +1741,7 @@ where
         peer,
         peer_rx,
         VecDeque::new(),
+        false,
         ct,
     )
 }
@@ -1783,6 +1781,7 @@ fn serve_inner<R, S, T>(
     peer: Peer<R>,
     mut peer_rx: tokio::sync::mpsc::Receiver<PeerSinkMessage<R>>,
     initial_messages: VecDeque<RxJsonRpcMessage<R>>,
+    input_ended: bool,
     ct: CancellationToken,
 ) -> RunningService<R, S>
 where
@@ -1871,6 +1870,9 @@ where
             }
             let evt = if let Some(m) = batch_messages.pop_front() {
                 Event::PeerMessage(m)
+            } else if input_ended && draining.is_none() {
+                tracing::info!("input stream terminated");
+                Event::Quit(QuitReason::Closed, Duration::from_secs(5))
             } else {
                 tokio::select! {
                     m = sink_proxy_rx.recv(), if !sink_proxy_rx.is_closed() || !sink_proxy_rx.is_empty() => {
@@ -2117,13 +2119,9 @@ where
                 })) => {
                     tracing::debug!(%id, method = R::peer_request_method(&request), "received request");
                     tracing::trace!(%id, ?request, "received request payload");
-                    let association = peer_request_association(&request, &local_responder_pool.lock());
-                    if let Err(error) = R::enforce_peer_request_association(
-                        &request,
-                        peer.peer_info().as_deref(),
-                        association,
-                    )
-                    .and_then(|()| R::validate_peer_request(&request))
+                    if let Err(error) =
+                        R::enforce_peer_request(&request, peer.peer_info().as_deref())
+                            .and_then(|()| R::validate_peer_request(&request))
                     {
                         tracing::warn!(%id, message = %error.message, "rejected peer request");
                         // send directly: the sink proxy path would drop the
@@ -2509,75 +2507,6 @@ mod sep2260_marker_tests {
         let request = send_and_capture(None).await;
         assert!(request.extensions().get::<OriginatingRequestId>().is_none());
     }
-
-    #[test]
-    #[expect(
-        deprecated,
-        reason = "Sampling is deprecated by SEP-2577 but remains the canonical restricted request"
-    )]
-    fn peer_request_association_maps_stream_origin() {
-        use std::collections::HashMap;
-
-        use crate::model::{
-            CreateMessageRequest, CreateMessageRequestParams, SamplingMessage, ServerRequest,
-        };
-
-        fn sampling(origin: Option<InboundStreamOrigin>) -> ServerRequest {
-            let mut request = CreateMessageRequest::new(CreateMessageRequestParams::new(
-                vec![SamplingMessage::user_text("hi")],
-                16,
-            ));
-            if let Some(origin) = origin {
-                request.extensions.insert(origin);
-            }
-            ServerRequest::CreateMessageRequest(request)
-        }
-
-        let empty: HashMap<RequestId, ()> = HashMap::new();
-        let in_flight: HashMap<RequestId, ()> = HashMap::from([(RequestId::Number(7), ())]);
-
-        // No marker (stdio): coarse signal.
-        assert_eq!(
-            peer_request_association(&sampling(None), &in_flight),
-            PeerRequestAssociation::Unknown {
-                has_pending_outbound_request: true
-            }
-        );
-        assert_eq!(
-            peer_request_association(&sampling(None), &empty),
-            PeerRequestAssociation::Unknown {
-                has_pending_outbound_request: false
-            }
-        );
-        // Standalone GET stream: unassociated even with requests in flight.
-        assert_eq!(
-            peer_request_association(
-                &sampling(Some(InboundStreamOrigin::Unassociated)),
-                &in_flight
-            ),
-            PeerRequestAssociation::Unassociated
-        );
-        // Originating POST stream of an in-flight request: associated.
-        assert_eq!(
-            peer_request_association(
-                &sampling(Some(InboundStreamOrigin::OutboundRequest(
-                    RequestId::Number(7)
-                ))),
-                &in_flight
-            ),
-            PeerRequestAssociation::Associated
-        );
-        // Stream of a request that is no longer in flight: unassociated.
-        assert_eq!(
-            peer_request_association(
-                &sampling(Some(InboundStreamOrigin::OutboundRequest(
-                    RequestId::Number(8)
-                ))),
-                &in_flight
-            ),
-            PeerRequestAssociation::Unassociated
-        );
-    }
 }
 
 #[cfg(all(test, feature = "server"))]
@@ -2588,6 +2517,20 @@ mod request_timeout_tests {
 
     struct TestServer;
     impl crate::ServerHandler for TestServer {}
+
+    fn timeout_options() -> [fn() -> PeerRequestOptions; 4] {
+        const TIMEOUT: Duration = Duration::from_millis(5);
+        [
+            || PeerRequestOptions::with_timeout(TIMEOUT),
+            || PeerRequestOptions::with_timeout(TIMEOUT).reset_timeout_on_progress(),
+            || PeerRequestOptions::no_options().with_max_total_timeout(TIMEOUT),
+            || {
+                PeerRequestOptions::with_timeout(Duration::from_secs(60))
+                    .reset_timeout_on_progress()
+                    .with_max_total_timeout(TIMEOUT)
+            },
+        ]
+    }
 
     #[tokio::test(start_paused = true)]
     async fn timeout_does_not_wait_for_outbound_capacity() {
@@ -2831,7 +2774,10 @@ mod request_timeout_tests {
     async fn timeout_cleanup_does_not_depend_on_cancellation_delivery() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                for initially_untimed in [false, true] {
+                let cases = timeout_options()
+                    .into_iter()
+                    .flat_map(|options| [(options, false), (options, true)]);
+                for (options, initially_untimed) in cases {
                     for queued in [false, true] {
                         for blocked in ["none", "limit", "full", "closed"] {
                             // Closing a running service already clears all responders; the
@@ -2856,9 +2802,7 @@ mod request_timeout_tests {
                                 )
                                 .await
                                 .unwrap();
-                            handle.options =
-                                PeerRequestOptions::with_timeout(Duration::from_millis(5))
-                                    .reset_timeout_on_progress();
+                            handle.options = options();
                             let token = handle.progress_token.clone();
                             let id = handle.id.clone();
                             // Public handle fields may be changed; cleanup belongs to the
@@ -2875,6 +2819,7 @@ mod request_timeout_tests {
                                     peer.clone(),
                                     outbound.take().unwrap(),
                                     Default::default(),
+                                    false,
                                     CancellationToken::new(),
                                 ));
                                 let mut line = String::new();
@@ -2930,6 +2875,7 @@ mod request_timeout_tests {
                                     peer.clone(),
                                     outbound.take().unwrap(),
                                     Default::default(),
+                                    false,
                                     CancellationToken::new(),
                                 ));
                                 let mut line = String::new();
@@ -2943,6 +2889,79 @@ mod request_timeout_tests {
                                 running.cancel().await.unwrap();
                             }
                         }
+                    }
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retargeted_timeout_cleans_up_only_its_registration() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let cases = timeout_options()
+                    .into_iter()
+                    .flat_map(|options| [(options, false), (options, true)]);
+                for (options, swap_receivers) in cases {
+                    let mut peers = Vec::new();
+                    let mut remotes = Vec::new();
+                    let mut services = Vec::new();
+                    for _ in 0..2 {
+                        let (peer, outbound) = Peer::<RoleServer>::new(
+                            Arc::new(AtomicU32RequestIdProvider::default()),
+                            None,
+                        );
+                        let (io, remote) = tokio::io::duplex(65536);
+                        services.push(serve_inner(
+                            TestServer,
+                            io.into_transport(),
+                            peer.clone(),
+                            outbound,
+                            Default::default(),
+                            false,
+                            CancellationToken::new(),
+                        ));
+                        peers.push(peer);
+                        remotes.push(BufReader::new(remote));
+                    }
+                    let mut first = peers[0]
+                        .send_request_with_option(
+                            crate::model::ServerRequest::PingRequest(Default::default()),
+                            options(),
+                        )
+                        .await
+                        .unwrap();
+                    let mut second = peers[1]
+                        .send_request_with_option(
+                            crate::model::ServerRequest::PingRequest(Default::default()),
+                            PeerRequestOptions::no_options(),
+                        )
+                        .await
+                        .unwrap();
+                    for remote in &mut remotes {
+                        remote.read_line(&mut String::new()).await.unwrap();
+                    }
+                    let id = first.id.clone();
+                    assert_eq!(id, second.id);
+                    first.peer = peers[1].clone();
+                    first.id = RequestId::Number(9000);
+                    if swap_receivers {
+                        std::mem::swap(&mut first.rx, &mut second.rx);
+                    }
+                    assert!(matches!(
+                        first.await_response().await,
+                        Err(ServiceError::Timeout { .. })
+                    ));
+                    // A transferred receiver keeps the original responder alive.
+                    assert_eq!(
+                        peers[0].state.lock().contains_key(&id),
+                        swap_receivers,
+                        "swapped: {swap_receivers}"
+                    );
+                    assert!(peers[1].state.lock().contains_key(&id));
+                    drop(second);
+                    for service in services {
+                        service.cancel().await.unwrap();
                     }
                 }
             })
@@ -3007,6 +3026,7 @@ mod request_timeout_tests {
                     peer,
                     outbound,
                     Default::default(),
+                    false,
                     CancellationToken::new(),
                 );
                 let mut remote = BufReader::new(remote);

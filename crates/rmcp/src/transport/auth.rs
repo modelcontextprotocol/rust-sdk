@@ -278,6 +278,14 @@ pub struct StoredCredentials {
     pub granted_scopes: Vec<String>,
     #[serde(default)]
     pub token_received_at: Option<u64>,
+    /// The authorization server these credentials came from: its `issuer`, or
+    /// its token endpoint when its metadata has no `issuer`.
+    ///
+    /// The SDK records this on every save.
+    /// [`AuthorizationManager::initialize_from_store`] restores tokens, and
+    /// [`AuthorizationManager::refresh_token`] refreshes them, only when it
+    /// names the expected authorization server, so keep it when persisting
+    /// credentials.
     #[serde(default)]
     pub issuer: Option<String>,
 }
@@ -299,6 +307,12 @@ impl std::fmt::Debug for StoredCredentials {
 
 impl StoredCredentials {
     /// Create a new `StoredCredentials` instance.
+    ///
+    /// No authorization server is recorded, so
+    /// [`AuthorizationManager::initialize_from_store`] discards these
+    /// credentials and [`AuthorizationManager::refresh_token`] refuses them.
+    /// Call [`Self::with_issuer`] before saving credentials the SDK will load
+    /// or refresh.
     pub fn new(
         client_id: String,
         token_response: Option<OAuthTokenResponse>,
@@ -314,9 +328,20 @@ impl StoredCredentials {
         }
     }
 
+    /// Record the authorization server the credentials came from: its
+    /// `issuer`, or its token endpoint when its metadata has no `issuer`.
     pub fn with_issuer(mut self, issuer: Option<String>) -> Self {
         self.issuer = issuer;
         self
+    }
+
+    /// Whether these credentials are recorded for the authorization server
+    /// with this `issuer` or `token_endpoint`. `None` when no server is
+    /// recorded.
+    fn recorded_for(&self, issuer: Option<&str>, token_endpoint: &str) -> Option<bool> {
+        self.issuer
+            .as_deref()
+            .map(|recorded| issuer == Some(recorded) || recorded == token_endpoint)
     }
 }
 
@@ -815,6 +840,19 @@ enum ResourceMetadataUrlOrigin {
     WellKnownGuess,
 }
 
+/// When discovery asks the resource endpoint itself for a `WWW-Authenticate`
+/// challenge.
+#[derive(Debug, Clone, Copy)]
+enum ResourceProbe {
+    /// Before the well-known locations: an authorization is about to start, and
+    /// the challenge also carries the scope to request.
+    First,
+    /// Only when the well-known locations publish nothing: tokens are already
+    /// held, so the challenge has no scope to add, and a Streamable HTTP
+    /// endpoint rejects a GET that does not accept `text/event-stream`.
+    LastResort,
+}
+
 /// Parameters extracted from WWW-Authenticate header
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
@@ -1126,6 +1164,10 @@ pub enum ClientCredentialsConfig {
         signing_key: Vec<u8>,
         signing_algorithm: JwtSigningAlgorithm,
         /// Overrides the authorization server issuer used for the JWT `aud` claim.
+        ///
+        /// This changes the `aud` claim only. To require a particular
+        /// authorization server, see
+        /// [`AuthorizationManager::set_expected_issuer`].
         token_endpoint_audience: Option<String>,
         scopes: Vec<String>,
         resource: Option<String>,
@@ -1258,6 +1300,9 @@ pub struct AuthorizationManager {
     refresh_redirect_policy: OAuthHttpRedirectPolicy,
     metadata: Option<AuthorizationMetadata>,
     oauth_client: Option<OAuthClient>,
+    /// `issuer` of the metadata `oauth_client` was configured from, kept so
+    /// later metadata changes don't alter which server the client stands for.
+    client_issuer: Option<String>,
     credential_store: Arc<dyn CredentialStore>,
     state_store: Arc<dyn StateStore>,
     base_url: Url,
@@ -1274,6 +1319,9 @@ pub struct AuthorizationManager {
     /// OIDC Dynamic Client Registration `application_type` (SEP-837)
     application_type: Option<String>,
     allow_missing_issuer: bool,
+    /// Issuer the caller expects the authorization server metadata to name.
+    /// `None` accepts whichever authorization server discovery finds.
+    expected_issuer: Option<String>,
     allow_private_metadata_addresses: bool,
     /// Scopes the caller asked to send on refresh. `None` omits the parameter.
     refresh_scopes: Option<Vec<String>>,
@@ -1612,6 +1660,7 @@ impl AuthorizationManager {
             refresh_redirect_policy,
             metadata: None,
             oauth_client: None,
+            client_issuer: None,
             credential_store: Arc::new(InMemoryCredentialStore::new()),
             state_store: Arc::new(InMemoryStateStore::new()),
             base_url,
@@ -1624,6 +1673,7 @@ impl AuthorizationManager {
             discovered_resource: RwLock::new(None),
             application_type: Some(DEFAULT_APPLICATION_TYPE.to_string()),
             allow_missing_issuer: false,
+            expected_issuer: None,
             allow_private_metadata_addresses: false,
             refresh_scopes: None,
         };
@@ -1666,8 +1716,69 @@ impl AuthorizationManager {
     /// discovered metadata include `issuer` whenever the expected issuer can be
     /// derived from the discovery URL. Set this to `true` only for compatibility
     /// with authorization servers that return incomplete metadata.
+    ///
+    /// Metadata without an `issuer` is still refused once
+    /// [`Self::set_expected_issuer`] is set, because there is no issuer to
+    /// compare with the expected one.
     pub fn set_allow_missing_issuer(&mut self, allow: bool) {
         self.allow_missing_issuer = allow;
+    }
+
+    /// Set the issuer of the authorization server this client expects to use.
+    ///
+    /// By default the manager uses whichever authorization server discovery
+    /// finds for the resource. Call this when the application already knows
+    /// which authorization server protects the resource, for example because
+    /// its client ID or client secret was registered there. Authorization
+    /// server metadata is then used only when its `issuer` is this value:
+    ///
+    /// - [`Self::resolve_metadata`], [`Self::resolve_metadata_from_challenge`]
+    ///   and [`Self::initialize_from_store`] return
+    ///   [`AuthError::AuthorizationServerMismatch`] when discovery finds another
+    ///   issuer, and [`AuthError::AuthorizationServerMissingIssuer`] when the
+    ///   metadata names none. Metadata names no issuer when it is the legacy
+    ///   endpoint fallback, or when the server omits `issuer` and
+    ///   [`Self::set_allow_missing_issuer`] tolerates that.
+    /// - [`Self::configure_client`], [`Self::configure_client_id`],
+    ///   [`Self::configure_client_credentials`], [`Self::register_client`] and
+    ///   the private key JWT exchange of [`Self::exchange_client_credentials`]
+    ///   return the same errors for metadata passed to [`Self::set_metadata`].
+    ///   So does [`Self::initialize_from_store`], before it changes any
+    ///   stored credentials.
+    ///
+    /// The value is compared with the metadata's `issuer` as a string, so pass
+    /// the issuer exactly as the authorization server publishes it. Only a
+    /// trailing slash on an issuer without a path is ignored. When a resource
+    /// names several authorization servers, discovery uses the one whose
+    /// metadata names this issuer.
+    ///
+    /// Call this before metadata is resolved or set. It returns an error once
+    /// the manager holds metadata, so that every OAuth client the manager
+    /// configures has been compared with the expected issuer.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use rmcp::transport::auth::AuthorizationManager;
+    ///
+    /// # async fn resolve() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut manager = AuthorizationManager::new("https://mcp.example.com").await?;
+    /// manager.set_expected_issuer("https://auth.example.com")?;
+    ///
+    /// // an error unless discovery leads to https://auth.example.com
+    /// let resolution = manager.resolve_metadata().await?;
+    /// manager.set_metadata(resolution.metadata);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_expected_issuer(&mut self, issuer: impl Into<String>) -> Result<(), AuthError> {
+        if self.metadata.is_some() {
+            return Err(AuthError::InternalError(
+                "Expected issuer must be set before authorization server metadata".to_string(),
+            ));
+        }
+        self.expected_issuer = Some(issuer.into());
+        Ok(())
     }
 
     /// Set a custom credential store
@@ -1699,55 +1810,62 @@ impl AuthorizationManager {
     /// Initialize from stored credentials if available
     ///
     /// This will load credentials from the credential store and configure
-    /// the client if credentials are found. Returns `false` when credentials
-    /// are absent or discarded after an authorization-server change.
+    /// the client if credentials are found. Stored tokens are kept only when
+    /// [`StoredCredentials::issuer`] is the current authorization server's
+    /// `issuer` or its token endpoint. Otherwise, including when no issuer is
+    /// stored, the credentials are cleared; a client ID that is a metadata URL
+    /// is kept without its tokens. Returns `false` when credentials are absent
+    /// or discarded.
+    ///
+    /// Metadata is read from the well-known locations first. The resource
+    /// endpoint is asked for a challenge only when they publish nothing.
     pub async fn initialize_from_store(&mut self) -> Result<bool, AuthError> {
         if let Some(stored) = self.credential_store.load().await?
             && stored.token_response.is_some()
         {
             if self.metadata.is_none() {
-                let resolution = self.resolve_metadata().await?;
+                let resolution = self
+                    .resolve_metadata_with(None, ResourceProbe::LastResort)
+                    .await?;
                 self.metadata = Some(resolution.metadata);
+            } else if let Some(metadata) = self.metadata.as_ref() {
+                // Metadata passed to set_metadata skipped the check that
+                // discovery makes, so make it before the store changes.
+                self.check_expected_issuer(metadata)?;
             }
 
-            if let (Some(stored_issuer), Some(current_issuer)) =
-                (stored.issuer.as_deref(), self.metadata_issuer().as_deref())
-            {
-                // A CIMD client ID is the client's metadata URL, so it is
-                // portable across authorization servers and exempt here.
-                if stored_issuer != current_issuer {
-                    if is_https_url(&stored.client_id) {
-                        // A CIMD client ID is the client's metadata URL, so it is
-                        // portable across authorization servers — but the tokens
-                        // were minted by the previous AS and must not be reused.
-                        tracing::warn!(
-                            stored_issuer,
-                            current_issuer,
-                            "authorization server issuer changed; discarding tokens but keeping portable CIMD client ID"
-                        );
-                        self.credential_store
-                            .save(
-                                StoredCredentials::new(
-                                    stored.client_id.clone(),
-                                    None,
-                                    vec![],
-                                    None,
-                                )
-                                .with_issuer(self.metadata_issuer()),
-                            )
-                            .await?;
-                        self.configure_client_id(&stored.client_id)?;
-                        return Ok(false);
-                    }
-
+            let same_server = self.metadata.as_ref().is_some_and(|metadata| {
+                stored.recorded_for(metadata.issuer.as_deref(), &metadata.token_endpoint)
+                    == Some(true)
+            });
+            if !same_server {
+                let current_issuer = self.metadata_issuer();
+                if is_https_url(&stored.client_id) {
+                    // A CIMD client ID is the client's metadata URL, so it is
+                    // portable across authorization servers — but the tokens
+                    // were minted by another AS and must not be reused.
                     tracing::warn!(
-                        stored_issuer,
-                        current_issuer,
-                        "authorization server issuer changed; clearing stored credentials bound to the previous issuer"
+                        stored_issuer = ?stored.issuer,
+                        ?current_issuer,
+                        "stored credentials are not recorded for the current authorization server; discarding tokens but keeping portable CIMD client ID"
                     );
-                    self.credential_store.clear().await?;
+                    self.credential_store
+                        .save(
+                            StoredCredentials::new(stored.client_id.clone(), None, vec![], None)
+                                .with_issuer(self.metadata_server()),
+                        )
+                        .await?;
+                    self.configure_client_id(&stored.client_id)?;
                     return Ok(false);
                 }
+
+                tracing::warn!(
+                    stored_issuer = ?stored.issuer,
+                    ?current_issuer,
+                    "stored credentials are not recorded for the current authorization server; clearing them"
+                );
+                self.credential_store.clear().await?;
+                return Ok(false);
             }
 
             self.configure_client_id(&stored.client_id)?;
@@ -1818,6 +1936,25 @@ impl AuthorizationManager {
         &self,
         www_authenticate: Option<&str>,
     ) -> Result<AuthorizationMetadataResolution, AuthError> {
+        self.resolve_metadata_with(www_authenticate, ResourceProbe::First)
+            .await
+    }
+
+    async fn resolve_metadata_with(
+        &self,
+        www_authenticate: Option<&str>,
+        probe: ResourceProbe,
+    ) -> Result<AuthorizationMetadataResolution, AuthError> {
+        let resolution = self.resolve_metadata_inner(www_authenticate, probe).await?;
+        self.check_expected_issuer(&resolution.metadata)?;
+        Ok(resolution)
+    }
+
+    async fn resolve_metadata_inner(
+        &self,
+        www_authenticate: Option<&str>,
+        probe: ResourceProbe,
+    ) -> Result<AuthorizationMetadataResolution, AuthError> {
         *self.initial_scopes.write().await = InitialScopeState::default();
 
         if let Some(www_authenticate) = www_authenticate {
@@ -1841,7 +1978,10 @@ impl AuthorizationManager {
             }
         }
 
-        if let Some(metadata) = self.discover_oauth_server_via_resource_metadata().await? {
+        if let Some(metadata) = self
+            .discover_oauth_server_via_resource_metadata(probe)
+            .await?
+        {
             return Ok(AuthorizationMetadataResolution {
                 metadata,
                 source: AuthorizationMetadataSource::ProtectedResourceMetadata,
@@ -1920,16 +2060,16 @@ impl AuthorizationManager {
 
     /// configure oauth2 client with client credentials
     pub fn configure_client(&mut self, config: OAuthClientConfig) -> Result<(), AuthError> {
-        if self.metadata.is_none() {
-            return Err(AuthError::NoAuthorizationSupport);
-        }
+        let metadata = self
+            .metadata
+            .as_ref()
+            .ok_or(AuthError::NoAuthorizationSupport)?;
+        self.check_expected_issuer(metadata)?;
 
         // SEP-837: only override application_type when the config sets one
         if let Some(application_type) = &config.application_type {
             self.application_type = Some(application_type.clone());
         }
-
-        let metadata = self.metadata.as_ref().unwrap();
 
         let auth_url = AuthUrl::new(metadata.authorization_endpoint.clone())
             .map_err(|e| AuthError::OAuthError(format!("Invalid authorization URL: {}", e)))?;
@@ -1967,6 +2107,7 @@ impl AuthorizationManager {
             client_builder = client_builder.set_auth_type(AuthType::RequestBody);
         }
 
+        self.client_issuer = metadata.issuer.clone();
         self.oauth_client = Some(client_builder);
         Ok(())
     }
@@ -2015,6 +2156,7 @@ impl AuthorizationManager {
         }
 
         let metadata = self.metadata.as_ref().unwrap();
+        self.check_expected_issuer(metadata)?;
         let Some(registration_url) = metadata.registration_endpoint.as_ref() else {
             return Err(AuthError::RegistrationFailed(
                 "Dynamic client registration not supported".to_string(),
@@ -2551,7 +2693,7 @@ impl AuthorizationManager {
             token_response: Some(token_result.clone()),
             granted_scopes,
             token_received_at: Some(Self::now_epoch_secs()),
-            issuer: self.metadata_issuer(),
+            issuer: self.client_server(oauth_client),
         };
         self.credential_store.save(stored).await?;
 
@@ -2567,6 +2709,29 @@ impl AuthorizationManager {
 
     fn metadata_issuer(&self) -> Option<String> {
         self.metadata.as_ref().and_then(|m| m.issuer.clone())
+    }
+
+    /// The authorization server the current metadata describes, as recorded
+    /// in [`StoredCredentials::issuer`]: its `issuer`, or its token endpoint
+    /// when it has none.
+    fn metadata_server(&self) -> Option<String> {
+        self.metadata.as_ref().map(|metadata| {
+            metadata
+                .issuer
+                .clone()
+                .unwrap_or_else(|| metadata.token_endpoint.clone())
+        })
+    }
+
+    /// The authorization server `client` was configured for, as recorded in
+    /// [`StoredCredentials::issuer`]. Tokens requested through `client` come
+    /// from this server even if the metadata has changed since.
+    fn client_server(&self, client: &OAuthClient) -> Option<String> {
+        Some(
+            self.client_issuer
+                .clone()
+                .unwrap_or_else(|| client.token_uri().to_string()),
+        )
     }
 
     /// Upper bound on the proactive refresh buffer. A token is refreshed once less
@@ -2666,6 +2831,21 @@ impl AuthorizationManager {
             );
             return Err(AuthError::AuthorizationRequired);
         }
+        // A refresh goes to the server this client was configured for, so
+        // credentials not recorded for that server, including credentials with
+        // no recorded server, need a new authorization.
+        if stored_credentials.recorded_for(
+            self.client_issuer.as_deref(),
+            oauth_client.token_uri().as_str(),
+        ) != Some(true)
+        {
+            tracing::warn!(
+                stored_issuer = ?stored_credentials.issuer,
+                configured_issuer = ?self.client_issuer,
+                "stored credentials belong to a different authorization server; reauthorization required"
+            );
+            return Err(AuthError::AuthorizationRequired);
+        }
         let current_credentials = stored_credentials
             .token_response
             .as_ref()
@@ -2760,7 +2940,7 @@ impl AuthorizationManager {
             token_response: Some(token_result.clone()),
             granted_scopes: stored_grant,
             token_received_at: Some(Self::now_epoch_secs()),
-            issuer: self.metadata_issuer(),
+            issuer: self.client_server(oauth_client),
         };
         self.credential_store.save(stored).await?;
 
@@ -2844,8 +3024,14 @@ impl AuthorizationManager {
         expected_issuer: Option<&str>,
     ) -> Result<Option<AuthorizationMetadata>, AuthError> {
         for discovery_url in Self::generate_discovery_urls(base_url) {
+            let Some(expected_issuer) = expected_issuer
+                .map(str::to_owned)
+                .or_else(|| Self::expected_issuer_for_authorization_metadata_url(&discovery_url))
+            else {
+                continue;
+            };
             if let Some(metadata) = self
-                .fetch_authorization_metadata(&discovery_url, expected_issuer)
+                .fetch_authorization_metadata(&discovery_url, &expected_issuer)
                 .await?
             {
                 return Ok(Some(metadata));
@@ -2857,7 +3043,7 @@ impl AuthorizationManager {
     async fn fetch_authorization_metadata(
         &self,
         discovery_url: &Url,
-        expected_issuer: Option<&str>,
+        expected_issuer: &str,
     ) -> Result<Option<AuthorizationMetadata>, AuthError> {
         debug!("discovery url: {:?}", discovery_url);
         let response = self
@@ -2872,11 +3058,7 @@ impl AuthorizationManager {
 
         match serde_json::from_slice::<AuthorizationMetadata>(response.body()) {
             Ok(metadata) => {
-                self.validate_authorization_metadata_issuer(
-                    discovery_url,
-                    expected_issuer,
-                    &metadata,
-                )?;
+                self.validate_authorization_metadata_issuer(expected_issuer, &metadata)?;
                 Ok(Some(metadata))
             }
             Err(err) => {
@@ -2891,6 +3073,8 @@ impl AuthorizationManager {
         let oauth_prefix = "/.well-known/oauth-authorization-server";
         let oidc_prefix = "/.well-known/openid-configuration";
 
+        let appended_path = path.strip_suffix('/').unwrap_or(path);
+
         let issuer_path = if path == oauth_prefix || path == oidc_prefix {
             ""
         } else if let Some(suffix) = path.strip_prefix(&format!("{oauth_prefix}/")) {
@@ -2899,8 +3083,11 @@ impl AuthorizationManager {
         } else if let Some(suffix) = path.strip_prefix(&format!("{oidc_prefix}/")) {
             // MCP-required OpenID Connect path-insertion compatibility form
             suffix
-        } else if let Some(prefix) = path.strip_suffix(oidc_prefix) {
-            // OpenID Connect path-appended form
+        } else if let Some(prefix) = appended_path
+            .strip_suffix(oidc_prefix)
+            .or_else(|| appended_path.strip_suffix(oauth_prefix))
+        {
+            // Path-appended form, as served by OpenID Connect providers, Okta and Keycloak
             prefix.trim_start_matches('/')
         } else {
             return None;
@@ -2917,11 +3104,11 @@ impl AuthorizationManager {
         Some(issuer.to_string())
     }
 
-    /// Derive the issuer from a metadata URL as it was advertised, keeping its scheme and
-    /// authority as written (e.g. an explicit default port) for the RFC 8414 string comparison.
+    /// Rewrite a derived issuer with the scheme and authority of the metadata URL as it was
+    /// advertised (e.g. an explicit default port), for the RFC 8414 string comparison.
     fn advertised_issuer_for_authorization_metadata_url(
         advertised: &str,
-        discovery_url: &Url,
+        derived_issuer: &str,
     ) -> Option<String> {
         fn authority_end(url: &str) -> Option<usize> {
             let start = url.find("://")? + 3;
@@ -2932,9 +3119,8 @@ impl AuthorizationManager {
             )
         }
 
-        let normalized = Self::expected_issuer_for_authorization_metadata_url(discovery_url)?;
         let advertised_origin = &advertised[..authority_end(advertised)?];
-        let issuer_path = &normalized[authority_end(&normalized)?..];
+        let issuer_path = &derived_issuer[authority_end(derived_issuer)?..];
         Some(format!("{advertised_origin}{issuer_path}"))
     }
 
@@ -2960,25 +3146,41 @@ impl AuthorizationManager {
 
     fn validate_authorization_metadata_issuer(
         &self,
-        discovery_url: &Url,
-        expected_issuer: Option<&str>,
+        expected_issuer: &str,
         metadata: &AuthorizationMetadata,
     ) -> Result<(), AuthError> {
-        let expected_issuer = expected_issuer
-            .map(str::to_owned)
-            .or_else(|| Self::expected_issuer_for_authorization_metadata_url(discovery_url));
-        let Some(expected_issuer) = expected_issuer else {
-            return Ok(());
-        };
         let Some(received_issuer) = metadata.issuer.as_deref() else {
             if self.allow_missing_issuer {
                 return Ok(());
             }
-            return Err(AuthError::AuthorizationServerMissingIssuer { expected_issuer });
+            return Err(AuthError::AuthorizationServerMissingIssuer {
+                expected_issuer: expected_issuer.to_string(),
+            });
         };
-        if !Self::issuer_identifiers_match(received_issuer, &expected_issuer) {
+        if !Self::issuer_identifiers_match(received_issuer, expected_issuer) {
             return Err(AuthError::AuthorizationServerMismatch {
-                expected_issuer,
+                expected_issuer: expected_issuer.to_string(),
+                received_issuer: received_issuer.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Check `metadata` against the issuer set through
+    /// [`Self::set_expected_issuer`]. Metadata without an issuer cannot be
+    /// compared, so it is refused whatever `allow_missing_issuer` says.
+    fn check_expected_issuer(&self, metadata: &AuthorizationMetadata) -> Result<(), AuthError> {
+        let Some(expected_issuer) = self.expected_issuer.as_deref() else {
+            return Ok(());
+        };
+        let Some(received_issuer) = metadata.issuer.as_deref() else {
+            return Err(AuthError::AuthorizationServerMissingIssuer {
+                expected_issuer: expected_issuer.to_string(),
+            });
+        };
+        if !Self::issuer_identifiers_match(received_issuer, expected_issuer) {
+            return Err(AuthError::AuthorizationServerMismatch {
+                expected_issuer: expected_issuer.to_string(),
                 received_issuer: received_issuer.to_string(),
             });
         }
@@ -2987,9 +3189,10 @@ impl AuthorizationManager {
 
     async fn discover_oauth_server_via_resource_metadata(
         &self,
+        probe: ResourceProbe,
     ) -> Result<Option<AuthorizationMetadata>, AuthError> {
         let Some((resource_metadata_url, resource_metadata)) =
-            self.discover_resource_metadata().await?
+            self.discover_resource_metadata(probe).await?
         else {
             return Ok(None);
         };
@@ -3098,14 +3301,24 @@ impl AuthorizationManager {
             }
 
             if candidate_url.path().contains("/.well-known/") {
-                let expected_issuer = advertised_issuer.and_then(|advertised| {
-                    Self::advertised_issuer_for_authorization_metadata_url(
-                        advertised,
-                        &candidate_url,
-                    )
-                });
+                let Some(derived_issuer) =
+                    Self::expected_issuer_for_authorization_metadata_url(&candidate_url)
+                else {
+                    warn!(
+                        "rejecting authorization server metadata URL `{candidate_url}`: no issuer can be derived from its path"
+                    );
+                    continue;
+                };
+                let expected_issuer = advertised_issuer
+                    .and_then(|advertised| {
+                        Self::advertised_issuer_for_authorization_metadata_url(
+                            advertised,
+                            &derived_issuer,
+                        )
+                    })
+                    .unwrap_or(derived_issuer);
                 if let Some(metadata) = self
-                    .fetch_authorization_metadata(&candidate_url, expected_issuer.as_deref())
+                    .fetch_authorization_metadata(&candidate_url, &expected_issuer)
                     .await?
                 {
                     return Ok(Some(metadata));
@@ -3202,27 +3415,75 @@ impl AuthorizationManager {
     /// candidate.
     async fn discover_resource_metadata(
         &self,
+        probe: ResourceProbe,
     ) -> Result<Option<(Url, ResourceServerMetadata)>, AuthError> {
-        // A url the resource points at can also be one of the candidates below.
+        // A url the resource points at can also be one of the well-known candidates.
         let mut requested = HashSet::new();
 
-        if let Some(advertised_url) = self.probe_resource_endpoint_for_challenge().await? {
-            requested.insert(advertised_url.clone());
-            if let Some(metadata) = self
-                .fetch_resource_metadata_from_url(
-                    &advertised_url,
-                    ResourceMetadataUrlOrigin::Advertised,
-                )
-                .await?
-            {
-                return Ok(Some((advertised_url, metadata)));
+        match probe {
+            ResourceProbe::First => {
+                if let Some(found) = self.advertised_resource_metadata(&mut requested).await? {
+                    return Ok(Some(found));
+                }
+                // Nothing was published there. The well-known candidates are reached from
+                // the base url rather than from that pointer, so they are still worth trying.
+                self.well_known_resource_metadata(&mut requested).await
             }
-            // Nothing was published there. The candidates below are reached from the
-            // base url rather than from that pointer, so they are still worth trying.
+            ResourceProbe::LastResort => {
+                let well_known = self.well_known_resource_metadata(&mut requested).await;
+                if let Ok(Some((_, metadata))) = &well_known
+                    && self.names_base_url(metadata)
+                {
+                    return well_known;
+                }
+                // A document for a parent path may be meant for another resource on the
+                // same host, and a failed guess says nothing about the url the resource
+                // advertises, so the resource is asked before either is settled on.
+                match self.advertised_resource_metadata(&mut requested).await {
+                    Ok(Some(found)) => Ok(Some(found)),
+                    Ok(None) => well_known,
+                    // A well-known failure came first, so it is the one reported.
+                    Err(error) => well_known.and(Err(error)),
+                }
+            }
         }
+    }
 
-        // The other place the document can be is the well-known location.
-        // https://www.rfc-editor.org/rfc/rfc9728.html#name-obtaining-protected-resourc
+    /// Whether validated metadata names the base url itself rather than a parent path.
+    fn names_base_url(&self, metadata: &ResourceServerMetadata) -> bool {
+        metadata
+            .resource
+            .as_deref()
+            .and_then(|resource| Url::parse(resource).ok())
+            .is_some_and(|resource| resource.path() == self.base_url.path())
+    }
+
+    /// Ask the resource endpoint for a challenge and read the document it points at.
+    async fn advertised_resource_metadata(
+        &self,
+        requested: &mut HashSet<Url>,
+    ) -> Result<Option<(Url, ResourceServerMetadata)>, AuthError> {
+        let Some(advertised_url) = self.probe_resource_endpoint_for_challenge().await? else {
+            return Ok(None);
+        };
+        // Read it even when it was already tried as a guess: only an advertised url
+        // makes a document that is not this resource's an error.
+        requested.insert(advertised_url.clone());
+        let metadata = self
+            .fetch_resource_metadata_from_url(
+                &advertised_url,
+                ResourceMetadataUrlOrigin::Advertised,
+            )
+            .await?;
+        Ok(metadata.map(|metadata| (advertised_url, metadata)))
+    }
+
+    /// Read the document from the well-known locations derived from the base url.
+    /// https://www.rfc-editor.org/rfc/rfc9728.html#name-obtaining-protected-resourc
+    async fn well_known_resource_metadata(
+        &self,
+        requested: &mut HashSet<Url>,
+    ) -> Result<Option<(Url, ResourceServerMetadata)>, AuthError> {
         for candidate_path in
             Self::well_known_paths(self.base_url.path(), "oauth-protected-resource")
         {
@@ -3686,6 +3947,7 @@ impl AuthorizationManager {
             .metadata
             .as_ref()
             .ok_or(AuthError::NoAuthorizationSupport)?;
+        self.check_expected_issuer(metadata)?;
 
         let token_url = TokenUrl::new(metadata.token_endpoint.clone())
             .map_err(|e| AuthError::OAuthError(format!("Invalid token URL: {}", e)))?;
@@ -3733,6 +3995,7 @@ impl AuthorizationManager {
             }
         }
 
+        self.client_issuer = metadata.issuer.clone();
         self.oauth_client = Some(client_builder);
         Ok(())
     }
@@ -3822,7 +4085,7 @@ impl AuthorizationManager {
             token_response: Some(token_result.clone()),
             granted_scopes,
             token_received_at: Some(Self::now_epoch_secs()),
-            issuer: self.metadata_issuer(),
+            issuer: self.client_server(oauth_client),
         };
         self.credential_store.save(stored).await?;
 
@@ -3856,6 +4119,7 @@ impl AuthorizationManager {
             .metadata
             .as_ref()
             .ok_or(AuthError::NoAuthorizationSupport)?;
+        self.check_expected_issuer(metadata)?;
 
         let token_endpoint_url = url::Url::parse(&metadata.token_endpoint).map_err(|e| {
             AuthError::ClientCredentialsError(format!(
@@ -3943,7 +4207,7 @@ impl AuthorizationManager {
             token_response: Some(token_result.clone()),
             granted_scopes,
             token_received_at: Some(Self::now_epoch_secs()),
-            issuer: self.metadata_issuer(),
+            issuer: self.metadata_server(),
         };
         self.credential_store.save(stored).await?;
 
@@ -4350,8 +4614,56 @@ impl OAuthState {
         }
     }
 
+    /// Set the issuer of the authorization server this client expects to use.
+    ///
+    /// [`Self::start_authorization`], [`Self::set_credentials`] and
+    /// [`Self::authenticate_client_credentials`] then fail with
+    /// [`AuthError::AuthorizationServerMismatch`] or
+    /// [`AuthError::AuthorizationServerMissingIssuer`] unless the discovered
+    /// authorization server metadata names this issuer, and the state stays
+    /// `Unauthorized`. See [`AuthorizationManager::set_expected_issuer`] for
+    /// how the issuer is compared.
+    ///
+    /// Call this once, right after creating the state machine. It returns an
+    /// error outside the `Unauthorized` state and once metadata has been
+    /// resolved. The value is kept when a later step fails, so a retry is
+    /// compared with the same issuer.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use rmcp::transport::auth::{ClientCredentialsConfig, OAuthState};
+    ///
+    /// # async fn authenticate() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut state = OAuthState::new("https://mcp.example.com/mcp", None).await?;
+    /// state.set_expected_issuer("https://auth.example.com")?;
+    ///
+    /// // an error unless discovery leads to https://auth.example.com
+    /// state
+    ///     .authenticate_client_credentials(ClientCredentialsConfig::ClientSecret {
+    ///         client_id: "my-client-id".to_string(),
+    ///         client_secret: "my-client-secret".to_string(),
+    ///         scopes: vec![],
+    ///         resource: Some("https://mcp.example.com/mcp".to_string()),
+    ///     })
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_expected_issuer(&mut self, issuer: impl Into<String>) -> Result<(), AuthError> {
+        let OAuthState::Unauthorized(manager) = self else {
+            return Err(AuthError::InternalError(
+                "Cannot set the expected issuer in this state".to_string(),
+            ));
+        };
+        manager.set_expected_issuer(issuer)
+    }
+
     /// Manually set credentials and move into authorized state
     /// Useful if you're caching credentials externally and wish to reuse them
+    ///
+    /// Metadata is read from the well-known locations first. The resource
+    /// endpoint is asked for a challenge only when they publish nothing.
     pub async fn set_credentials(
         &mut self,
         client_id: &str,
@@ -4368,7 +4680,9 @@ impl OAuthState {
             .map(|scopes| scopes.iter().map(|s| s.to_string()).collect())
             .unwrap_or_default();
 
-        let resolution = manager.resolve_metadata().await?;
+        let resolution = manager
+            .resolve_metadata_with(None, ResourceProbe::LastResort)
+            .await?;
         manager.metadata = Some(resolution.metadata);
 
         let stored = StoredCredentials {
@@ -4376,7 +4690,7 @@ impl OAuthState {
             token_response: Some(credentials),
             granted_scopes: granted_scopes.clone(),
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-            issuer: manager.metadata_issuer(),
+            issuer: manager.metadata_server(),
         };
         manager.credential_store.save(stored).await?;
 
@@ -5404,24 +5718,93 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn authorization_metadata_accepts_oidc_path_appended_issuer() {
-        let discovery_url =
-            Url::parse("https://auth.example.com/tenant1/.well-known/openid-configuration")
-                .unwrap();
-        let metadata = AuthorizationMetadata {
-            issuer: Some("https://auth.example.com/tenant1".to_string()),
-            authorization_endpoint: "https://auth.example.com/tenant1/authorize".to_string(),
-            token_endpoint: "https://auth.example.com/tenant1/token".to_string(),
-            ..Default::default()
-        };
-        let manager = AuthorizationManager::new("https://mcp.example.com/")
-            .await
-            .unwrap();
+    #[rstest]
+    #[case::oidc_path_appended(
+        "https://auth.example.com/tenant1/.well-known/openid-configuration",
+        "https://auth.example.com/tenant1"
+    )]
+    #[case::oidc_path_appended_trailing_slash(
+        "https://auth.example.com/tenant1/.well-known/openid-configuration/",
+        "https://auth.example.com/tenant1"
+    )]
+    #[case::oauth_path_appended(
+        "https://example.okta.com/oauth2/default/.well-known/oauth-authorization-server",
+        "https://example.okta.com/oauth2/default"
+    )]
+    #[case::oidc_path_inserted(
+        "https://auth.example.com/.well-known/openid-configuration/tenant1",
+        "https://auth.example.com/tenant1"
+    )]
+    fn expected_issuer_is_derived_from_metadata_url(
+        #[case] discovery_url: &str,
+        #[case] expected_issuer: &str,
+    ) {
+        let discovery_url = Url::parse(discovery_url).unwrap();
 
-        manager
-            .validate_authorization_metadata_issuer(&discovery_url, None, &metadata)
-            .unwrap();
+        assert_eq!(
+            AuthorizationManager::expected_issuer_for_authorization_metadata_url(&discovery_url)
+                .as_deref(),
+            Some(expected_issuer)
+        );
+    }
+
+    #[rstest]
+    #[case::extra_suffix("https://auth.example.com/.well-known/oauth-authorization-server.json")]
+    #[case::unrelated_document("https://auth.example.com/.well-known/jwks.json")]
+    fn expected_issuer_is_not_derived_from_unrecognized_well_known_url(
+        #[case] discovery_url: &str,
+    ) {
+        let discovery_url = Url::parse(discovery_url).unwrap();
+
+        assert_eq!(
+            AuthorizationManager::expected_issuer_for_authorization_metadata_url(&discovery_url),
+            None
+        );
+    }
+
+    #[rstest]
+    #[case::extra_suffix("https://auth.example.com/.well-known/oauth-authorization-server.json")]
+    #[case::unrelated_document("https://auth.example.com/.well-known/jwks.json")]
+    #[tokio::test]
+    async fn authorization_metadata_skips_well_known_url_without_derivable_issuer(
+        #[case] unrecognized_url: &str,
+    ) {
+        let client = RecordingOAuthHttpClient::with_responses(vec![
+            empty_response(401),
+            http_response(
+                200,
+                serde_json::json!({
+                    "resource": "https://mcp.example.com/",
+                    "authorization_servers": [unrecognized_url, "https://good.example.com"]
+                }),
+            ),
+            http_response(
+                200,
+                serde_json::json!({
+                    "issuer": "https://good.example.com",
+                    "authorization_endpoint": "https://good.example.com/authorize",
+                    "token_endpoint": "https://good.example.com/token"
+                }),
+            ),
+        ]);
+        let recorder = client.clone();
+        let manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+
+        let metadata = manager.resolve_metadata().await.unwrap().metadata;
+
+        assert_eq!(metadata.issuer.as_deref(), Some("https://good.example.com"));
+        assert!(
+            recorder
+                .requests()
+                .iter()
+                .all(|request| request.uri != unrecognized_url),
+            "fetched metadata from a URL with no derivable issuer"
+        );
     }
 
     #[test]
@@ -5437,30 +5820,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authorization_metadata_accepts_oidc_path_inserted_issuer() {
-        let discovery_url =
-            Url::parse("https://auth.example.com/.well-known/openid-configuration/tenant1")
-                .unwrap();
-        let metadata = AuthorizationMetadata {
-            issuer: Some("https://auth.example.com/tenant1".to_string()),
-            authorization_endpoint: "https://auth.example.com/tenant1/authorize".to_string(),
-            token_endpoint: "https://auth.example.com/tenant1/token".to_string(),
-            ..Default::default()
-        };
-        let manager = AuthorizationManager::new("https://mcp.example.com/")
-            .await
-            .unwrap();
-
-        manager
-            .validate_authorization_metadata_issuer(&discovery_url, None, &metadata)
-            .unwrap();
-    }
-
-    #[tokio::test]
     async fn authorization_metadata_allows_missing_issuer_when_configured() {
-        let discovery_url =
-            Url::parse("https://auth.example.com/.well-known/openid-configuration/tenant1")
-                .unwrap();
         let metadata = AuthorizationMetadata {
             issuer: None,
             authorization_endpoint: "https://auth.example.com/tenant1/authorize".to_string(),
@@ -5474,15 +5834,12 @@ mod tests {
         manager.set_allow_missing_issuer(true);
 
         manager
-            .validate_authorization_metadata_issuer(&discovery_url, None, &metadata)
+            .validate_authorization_metadata_issuer("https://auth.example.com/tenant1", &metadata)
             .unwrap();
     }
 
     #[tokio::test]
     async fn authorization_metadata_rejects_missing_issuer_by_default() {
-        let discovery_url =
-            Url::parse("https://auth.example.com/.well-known/openid-configuration/tenant1")
-                .unwrap();
         let metadata = AuthorizationMetadata {
             issuer: None,
             authorization_endpoint: "https://auth.example.com/tenant1/authorize".to_string(),
@@ -5494,7 +5851,7 @@ mod tests {
             .unwrap();
 
         let error = manager
-            .validate_authorization_metadata_issuer(&discovery_url, None, &metadata)
+            .validate_authorization_metadata_issuer("https://auth.example.com/tenant1", &metadata)
             .unwrap_err();
 
         assert!(
@@ -8486,6 +8843,384 @@ mod tests {
         assert_eq!((initialized, credentials_cleared), (false, true));
     }
 
+    /// A store holding a token that `client_id` saved with `issuer` recorded.
+    async fn store_with_token_recorded_for(
+        client_id: &str,
+        issuer: Option<&str>,
+    ) -> InMemoryCredentialStore {
+        let store = InMemoryCredentialStore::new();
+        store
+            .save(
+                StoredCredentials::new(
+                    client_id.to_string(),
+                    Some(make_token_response("saved-token", Some(3600))),
+                    vec![],
+                    Some(AuthorizationManager::now_epoch_secs()),
+                )
+                .with_issuer(issuer.map(str::to_string)),
+            )
+            .await
+            .unwrap();
+        store
+    }
+
+    /// Metadata for the authorization server at `https://auth.example.com`.
+    fn auth_server_metadata(issuer: Option<&str>) -> AuthorizationMetadata {
+        AuthorizationMetadata {
+            authorization_endpoint: "https://auth.example.com/authorize".to_string(),
+            token_endpoint: "https://auth.example.com/token".to_string(),
+            issuer: issuer.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn initialize_from_store_discards_credentials_when_metadata_has_no_issuer() {
+        let store =
+            store_with_token_recorded_for("dcr-client", Some("https://old.example.com")).await;
+        let mut manager = manager_with_metadata(Some(auth_server_metadata(None))).await;
+        manager.set_credential_store(store.clone());
+
+        let initialized = manager.initialize_from_store().await.unwrap();
+        let credentials_cleared = store.load().await.unwrap().is_none();
+
+        assert_eq!((initialized, credentials_cleared), (false, true));
+    }
+
+    #[rstest]
+    #[case::metadata_with_an_issuer(Some("https://auth.example.com"))]
+    #[case::metadata_without_an_issuer(None)]
+    #[tokio::test]
+    async fn initialize_from_store_discards_credentials_saved_without_an_issuer(
+        #[case] metadata_issuer: Option<&str>,
+    ) {
+        let store = store_with_token_recorded_for("dcr-client", None).await;
+        let mut manager = manager_with_metadata(Some(auth_server_metadata(metadata_issuer))).await;
+        manager.set_credential_store(store.clone());
+
+        let initialized = manager.initialize_from_store().await.unwrap();
+        let credentials_cleared = store.load().await.unwrap().is_none();
+
+        assert_eq!((initialized, credentials_cleared), (false, true));
+    }
+
+    #[rstest]
+    #[case::recorded_for_another_issuer(Some("https://old.example.com"))]
+    #[case::saved_without_an_issuer(None)]
+    #[tokio::test]
+    async fn initialize_from_store_keeps_a_metadata_url_client_id_when_metadata_has_no_issuer(
+        #[case] stored_issuer: Option<&str>,
+    ) {
+        let client_id = "https://client.example.com/client-metadata.json";
+        let store = store_with_token_recorded_for(client_id, stored_issuer).await;
+        let mut manager = manager_with_metadata(Some(auth_server_metadata(None))).await;
+        manager.set_credential_store(store.clone());
+
+        let initialized = manager.initialize_from_store().await.unwrap();
+        let stored = store.load().await.unwrap().unwrap();
+
+        assert_eq!(
+            (
+                initialized,
+                stored.client_id.as_str(),
+                stored.token_response.is_some(),
+                stored.issuer.as_deref(),
+            ),
+            (
+                false,
+                client_id,
+                false,
+                Some("https://auth.example.com/token"),
+            )
+        );
+    }
+
+    #[rstest]
+    #[case::metadata_without_an_issuer(None)]
+    #[case::metadata_that_now_has_an_issuer(Some("https://auth.example.com"))]
+    #[tokio::test]
+    async fn initialize_from_store_restores_credentials_recorded_for_the_token_endpoint(
+        #[case] metadata_issuer: Option<&str>,
+    ) {
+        let store =
+            store_with_token_recorded_for("dcr-client", Some("https://auth.example.com/token"))
+                .await;
+        let mut manager = manager_with_metadata(Some(auth_server_metadata(metadata_issuer))).await;
+        manager.set_credential_store(store.clone());
+
+        let initialized = manager.initialize_from_store().await.unwrap();
+        let credentials_kept = store.load().await.unwrap().is_some();
+
+        assert_eq!((initialized, credentials_kept), (true, true));
+    }
+
+    async fn store_with_saved_token() -> InMemoryCredentialStore {
+        let store = InMemoryCredentialStore::new();
+        store
+            .save(StoredCredentials {
+                client_id: "saved-client".to_string(),
+                token_response: Some(make_token_response("saved-token", Some(3600))),
+                granted_scopes: vec![],
+                token_received_at: Some(AuthorizationManager::now_epoch_secs()),
+                issuer: Some("https://auth.example.com".to_string()),
+            })
+            .await
+            .unwrap();
+        store
+    }
+
+    /// The protected resource metadata of `https://mcp.example.com/mcp` and the
+    /// authorization server metadata it leads to.
+    fn published_metadata_responses() -> Vec<HttpResponse> {
+        vec![
+            http_response(
+                200,
+                serde_json::json!({
+                    "resource": "https://mcp.example.com/mcp",
+                    "authorization_servers": ["https://auth.example.com"]
+                }),
+            ),
+            http_response(
+                200,
+                serde_json::json!({
+                    "issuer": "https://auth.example.com",
+                    "authorization_endpoint": "https://auth.example.com/authorize",
+                    "token_endpoint": "https://auth.example.com/token"
+                }),
+            ),
+        ]
+    }
+
+    fn requested_uris(recorder: &RecordingOAuthHttpClient) -> Vec<String> {
+        recorder
+            .requests()
+            .into_iter()
+            .map(|request| request.uri)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn initialize_from_store_does_not_probe_the_resource_when_well_known_metadata_is_published()
+     {
+        let client = RecordingOAuthHttpClient::with_responses(published_metadata_responses());
+        let recorder = client.clone();
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+        manager.set_credential_store(store_with_saved_token().await);
+
+        manager.initialize_from_store().await.unwrap();
+
+        assert_eq!(
+            requested_uris(&recorder),
+            [
+                "https://mcp.example.com/.well-known/oauth-protected-resource/mcp",
+                "https://auth.example.com/.well-known/oauth-authorization-server",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_from_store_probes_the_resource_when_no_well_known_metadata_is_published() {
+        let mut responses = vec![
+            // none of the three well-known candidates serves the document
+            empty_response(404),
+            empty_response(404),
+            empty_response(404),
+            challenge_response(r#"Bearer resource_metadata="https://mcp.example.com/prm""#),
+        ];
+        responses.extend(published_metadata_responses());
+        let client = RecordingOAuthHttpClient::with_responses(responses);
+        let recorder = client.clone();
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+        manager.set_credential_store(store_with_saved_token().await);
+
+        manager.initialize_from_store().await.unwrap();
+
+        assert_eq!(
+            requested_uris(&recorder),
+            [
+                "https://mcp.example.com/.well-known/oauth-protected-resource/mcp",
+                "https://mcp.example.com/mcp/.well-known/oauth-protected-resource",
+                "https://mcp.example.com/.well-known/oauth-protected-resource",
+                "https://mcp.example.com/mcp",
+                "https://mcp.example.com/prm",
+                "https://auth.example.com/.well-known/oauth-authorization-server",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_from_store_prefers_advertised_metadata_over_a_parent_path_document() {
+        let mut responses = vec![
+            empty_response(404),
+            empty_response(404),
+            http_response(
+                200,
+                serde_json::json!({
+                    "resource": "https://mcp.example.com/",
+                    "authorization_servers": ["https://other-auth.example.com"]
+                }),
+            ),
+            challenge_response(r#"Bearer resource_metadata="https://mcp.example.com/prm""#),
+        ];
+        responses.extend(published_metadata_responses());
+        let client = RecordingOAuthHttpClient::with_responses(responses);
+        let recorder = client.clone();
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+        manager.set_credential_store(store_with_saved_token().await);
+
+        let initialized = manager.initialize_from_store().await.unwrap();
+
+        assert!(initialized);
+        assert_eq!(
+            requested_uris(&recorder),
+            [
+                "https://mcp.example.com/.well-known/oauth-protected-resource/mcp",
+                "https://mcp.example.com/mcp/.well-known/oauth-protected-resource",
+                "https://mcp.example.com/.well-known/oauth-protected-resource",
+                "https://mcp.example.com/mcp",
+                "https://mcp.example.com/prm",
+                "https://auth.example.com/.well-known/oauth-authorization-server",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_from_store_probes_the_resource_when_a_well_known_request_fails() {
+        let mut responses = vec![
+            empty_response(500),
+            challenge_response(r#"Bearer resource_metadata="https://mcp.example.com/prm""#),
+        ];
+        responses.extend(published_metadata_responses());
+        let client = RecordingOAuthHttpClient::with_responses(responses);
+        let recorder = client.clone();
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+        manager.set_credential_store(store_with_saved_token().await);
+
+        let initialized = manager.initialize_from_store().await.unwrap();
+
+        assert!(initialized);
+        assert_eq!(
+            requested_uris(&recorder),
+            [
+                "https://mcp.example.com/.well-known/oauth-protected-resource/mcp",
+                "https://mcp.example.com/mcp",
+                "https://mcp.example.com/prm",
+                "https://auth.example.com/.well-known/oauth-authorization-server",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_from_store_reports_the_well_known_failure_when_nothing_is_advertised() {
+        let client = RecordingOAuthHttpClient::with_responses(vec![
+            empty_response(500),
+            empty_response(406),
+        ]);
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+        manager.set_credential_store(store_with_saved_token().await);
+
+        let error = manager.initialize_from_store().await.unwrap_err();
+
+        assert!(matches!(
+            error,
+            AuthError::DiscoveryRequestFailed { url, .. }
+                if url.as_str() == "https://mcp.example.com/.well-known/oauth-protected-resource/mcp"
+        ));
+    }
+
+    #[tokio::test]
+    async fn initialize_from_store_uses_a_parent_path_document_when_nothing_is_advertised() {
+        let authorization_server_metadata = published_metadata_responses().pop().unwrap();
+        let client = RecordingOAuthHttpClient::with_responses(vec![
+            empty_response(404),
+            empty_response(404),
+            http_response(
+                200,
+                serde_json::json!({
+                    "resource": "https://mcp.example.com/",
+                    "authorization_servers": ["https://auth.example.com"]
+                }),
+            ),
+            empty_response(406),
+            authorization_server_metadata,
+        ]);
+        let recorder = client.clone();
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+        manager.set_credential_store(store_with_saved_token().await);
+
+        let initialized = manager.initialize_from_store().await.unwrap();
+
+        assert!(initialized);
+        assert_eq!(
+            requested_uris(&recorder),
+            [
+                "https://mcp.example.com/.well-known/oauth-protected-resource/mcp",
+                "https://mcp.example.com/mcp/.well-known/oauth-protected-resource",
+                "https://mcp.example.com/.well-known/oauth-protected-resource",
+                "https://mcp.example.com/mcp",
+                "https://auth.example.com/.well-known/oauth-authorization-server",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn set_credentials_does_not_probe_the_resource_when_well_known_metadata_is_published() {
+        let client = RecordingOAuthHttpClient::with_responses(published_metadata_responses());
+        let recorder = client.clone();
+        let mut state = super::OAuthState::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+
+        state
+            .set_credentials(
+                "saved-client",
+                make_token_response("saved-token", Some(3600)),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            requested_uris(&recorder),
+            [
+                "https://mcp.example.com/.well-known/oauth-protected-resource/mcp",
+                "https://auth.example.com/.well-known/oauth-authorization-server",
+            ]
+        );
+    }
+
     fn test_client_config() -> OAuthClientConfig {
         OAuthClientConfig {
             client_id: "my-client".to_string(),
@@ -9035,6 +9770,41 @@ mod tests {
             "a valid callback must consume its one-time authorization state"
         );
         assert_eq!(client.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn exchange_code_for_token_records_the_token_endpoint_when_metadata_has_no_issuer() {
+        let client = RecordingOAuthHttpClient::with_responses(vec![http_response(
+            200,
+            serde_json::json!({
+                "access_token": "access-token",
+                "token_type": "bearer",
+                "expires_in": 3600
+            }),
+        )]);
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+        manager.set_metadata(auth_server_metadata(None));
+        manager.configure_client_id("test-client-id").unwrap();
+        let pkce = PkceCodeVerifier::new("verifier".to_string());
+        let csrf = CsrfToken::new("csrf".to_string());
+        let state = StoredAuthorizationState::new_with_expected_issuer(&pkce, &csrf, None, false);
+        manager.state_store.save("csrf", state).await.unwrap();
+
+        manager
+            .exchange_code_for_token("code", "csrf")
+            .await
+            .unwrap();
+
+        let saved = manager.credential_store.load().await.unwrap().unwrap();
+        assert_eq!(
+            saved.issuer.as_deref(),
+            Some("https://auth.example.com/token")
+        );
     }
 
     // -- scope management --
@@ -9724,7 +10494,7 @@ mod tests {
             token_response: Some(make_token_response("short-lived", Some(expires_in))),
             granted_scopes: vec![],
             token_received_at: Some(SHORT_LIVED_NOW - age_secs),
-            issuer: None,
+            issuer: Some("http://localhost/token".into()),
         };
         manager.credential_store.save(stored).await.unwrap();
         manager
@@ -9916,7 +10686,7 @@ mod tests {
                 token_response: Some(stored_token),
                 granted_scopes: vec![],
                 token_received_at: Some(AuthorizationManager::now_epoch_secs() - stored_age_secs),
-                issuer: None,
+                issuer: Some(format!("http://{addr}/token")),
             })
             .await
             .unwrap();
@@ -10291,6 +11061,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn client_credentials_exchange_records_the_token_endpoint_when_metadata_has_no_issuer() {
+        let client = RecordingOAuthHttpClient::with_responses(vec![http_response(
+            200,
+            serde_json::json!({
+                "access_token": "m2m-token",
+                "token_type": "Bearer",
+                "expires_in": 3600
+            }),
+        )]);
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+        manager.set_metadata(auth_server_metadata(None));
+        let config = super::ClientCredentialsConfig::ClientSecret {
+            client_id: "m2m-client".to_string(),
+            client_secret: "test-secret".to_string(),
+            scopes: vec![],
+            resource: Some("https://mcp.example.com/mcp".to_string()),
+        };
+        manager.configure_client_credentials(&config).unwrap();
+
+        manager.exchange_client_credentials(&config).await.unwrap();
+
+        let saved = manager.credential_store.load().await.unwrap().unwrap();
+        assert_eq!(
+            saved.issuer.as_deref(),
+            Some("https://auth.example.com/token")
+        );
+    }
+
+    #[tokio::test]
     async fn oauth_state_restores_manager_after_failed_client_credentials() {
         let client = Arc::new(RecordingOAuthHttpClient::default());
         let mut state = super::OAuthState::new_with_oauth_http_client(
@@ -10442,6 +11246,565 @@ mod tests {
         assert_eq!(creds.unwrap().access_token().secret(), "saved-token");
     }
 
+    // -- expected authorization server issuer --
+
+    /// Authorization server metadata as a caller would hand to `set_metadata`,
+    /// with endpoints under `issuer` when there is one.
+    fn metadata_with_issuer(issuer: Option<&str>) -> AuthorizationMetadata {
+        let base = issuer
+            .unwrap_or("https://auth.example.com")
+            .trim_end_matches('/');
+        AuthorizationMetadata {
+            authorization_endpoint: format!("{base}/authorize"),
+            token_endpoint: format!("{base}/token"),
+            registration_endpoint: Some(format!("{base}/register")),
+            issuer: issuer.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    /// discovery responses for `https://mcp.example.com/`: a 401 without a
+    /// metadata pointer, the protected resource metadata, then authorization
+    /// server metadata that names `issuer` when there is one.
+    fn root_discovery_responses(issuer: Option<&str>) -> Vec<HttpResponse> {
+        let mut authorization_server_metadata = serde_json::json!({
+            "authorization_endpoint": "https://auth.example.com/authorize",
+            "token_endpoint": "https://auth.example.com/token"
+        });
+        if let Some(issuer) = issuer {
+            authorization_server_metadata["issuer"] = serde_json::json!(issuer);
+        }
+        vec![
+            empty_response(401),
+            http_response(
+                200,
+                serde_json::json!({
+                    "resource": "https://mcp.example.com/",
+                    "authorization_servers": ["https://auth.example.com"]
+                }),
+            ),
+            http_response(200, authorization_server_metadata),
+        ]
+    }
+
+    /// An `OAuthState` for `https://mcp.example.com/mcp` that expects
+    /// `expected_issuer`.
+    async fn oauth_state_expecting_issuer(
+        client: &RecordingOAuthHttpClient,
+        expected_issuer: &str,
+    ) -> super::OAuthState {
+        let mut state = super::OAuthState::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client.clone()),
+        )
+        .await
+        .unwrap();
+        state.set_expected_issuer(expected_issuer).unwrap();
+        state
+    }
+
+    fn m2m_credentials_config() -> super::ClientCredentialsConfig {
+        super::ClientCredentialsConfig::ClientSecret {
+            client_id: "m2m-client".to_string(),
+            client_secret: "test-secret".to_string(),
+            scopes: vec![],
+            resource: Some("https://mcp.example.com/mcp".to_string()),
+        }
+    }
+
+    #[rstest]
+    #[case::exact_match(
+        Some("https://auth.example.com"),
+        Some("https://auth.example.com"),
+        "accepted"
+    )]
+    #[case::root_trailing_slash(
+        Some("https://auth.example.com"),
+        Some("https://auth.example.com/"),
+        "accepted"
+    )]
+    #[case::other_host(
+        Some("https://auth.example.com"),
+        Some("https://login.example.com"),
+        "mismatch"
+    )]
+    #[case::other_path(
+        Some("https://auth.example.com/tenant1"),
+        Some("https://auth.example.com/tenant2"),
+        "mismatch"
+    )]
+    #[case::issuer_omitted(Some("https://auth.example.com"), None, "missing issuer")]
+    #[case::no_expected_issuer(None, Some("https://login.example.com"), "accepted")]
+    #[case::no_expected_issuer_and_issuer_omitted(None, None, "accepted")]
+    #[tokio::test]
+    async fn expected_issuer_accepts_matching_metadata_and_rejects_the_rest(
+        #[case] expected_issuer: Option<&str>,
+        #[case] metadata_issuer: Option<&str>,
+        #[case] expected_outcome: &str,
+    ) {
+        let mut manager = AuthorizationManager::new("https://mcp.example.com/mcp")
+            .await
+            .unwrap();
+        if let Some(expected_issuer) = expected_issuer {
+            manager.set_expected_issuer(expected_issuer).unwrap();
+        }
+
+        let outcome = match manager.check_expected_issuer(&metadata_with_issuer(metadata_issuer)) {
+            Ok(()) => "accepted",
+            Err(AuthError::AuthorizationServerMismatch { .. }) => "mismatch",
+            Err(AuthError::AuthorizationServerMissingIssuer { .. }) => "missing issuer",
+            Err(_) => "another error",
+        };
+
+        assert_eq!(outcome, expected_outcome);
+    }
+
+    #[rstest]
+    #[case::another_issuer(
+        root_discovery_responses(Some("https://auth.example.com")),
+        false,
+        "Authorization server issuer mismatch: expected https://login.example.com, received https://auth.example.com"
+    )]
+    #[case::no_metadata_published(
+        vec![
+            empty_response(404),
+            empty_response(404),
+            empty_response(404),
+            empty_response(404),
+        ],
+        false,
+        "Authorization server response missing required issuer: expected https://login.example.com"
+    )]
+    #[case::issuer_omitted(
+        root_discovery_responses(None),
+        true,
+        "Authorization server response missing required issuer: expected https://login.example.com"
+    )]
+    #[tokio::test]
+    async fn resolve_metadata_reports_an_issuer_other_than_the_expected_one(
+        #[case] responses: Vec<HttpResponse>,
+        #[case] allow_missing_issuer: bool,
+        #[case] expected_error: &str,
+    ) {
+        let client = RecordingOAuthHttpClient::with_responses(responses);
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+        manager.set_allow_missing_issuer(allow_missing_issuer);
+        manager
+            .set_expected_issuer("https://login.example.com")
+            .unwrap();
+
+        let error = manager.resolve_metadata().await.unwrap_err();
+
+        assert_eq!(error.to_string(), expected_error);
+    }
+
+    #[tokio::test]
+    async fn resolved_metadata_from_the_expected_issuer_configures_a_client() {
+        let client = RecordingOAuthHttpClient::with_responses(root_discovery_responses(Some(
+            "https://auth.example.com",
+        )));
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+        manager
+            .set_expected_issuer("https://auth.example.com")
+            .unwrap();
+
+        let resolution = manager.resolve_metadata().await.unwrap();
+        manager.set_metadata(resolution.metadata);
+        manager.configure_client(test_client_config()).unwrap();
+
+        let (client_id, _) = manager.get_credentials().await.unwrap();
+        assert_eq!(client_id, "my-client");
+    }
+
+    #[tokio::test]
+    async fn client_credentials_completes_when_the_discovered_issuer_is_expected() {
+        let mut responses = preregistered_discovery_responses();
+        responses.push(http_response(
+            200,
+            serde_json::json!({
+                "access_token": "m2m-token",
+                "token_type": "Bearer",
+                "expires_in": 3600
+            }),
+        ));
+        let client = RecordingOAuthHttpClient::with_responses(responses);
+        let mut state = oauth_state_expecting_issuer(&client, "https://auth.example.com").await;
+
+        state
+            .authenticate_client_credentials(m2m_credentials_config())
+            .await
+            .unwrap();
+
+        assert!(matches!(state, super::OAuthState::Authorized(_)));
+        let (_, creds) = state.get_credentials().await.unwrap();
+        assert_eq!(creds.unwrap().access_token().secret(), "m2m-token");
+    }
+
+    #[tokio::test]
+    async fn client_credentials_stays_unauthorized_when_the_discovered_issuer_is_not_expected() {
+        let client = RecordingOAuthHttpClient::with_responses(preregistered_discovery_responses());
+        let mut state = oauth_state_expecting_issuer(&client, "https://login.example.com").await;
+
+        let error = state
+            .authenticate_client_credentials(m2m_credentials_config())
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Authorization server issuer mismatch: expected https://login.example.com, received https://auth.example.com"
+        );
+        assert!(
+            matches!(state, super::OAuthState::Unauthorized(_)),
+            "state should remain Unauthorized when the issuer is not the expected one"
+        );
+        assert_eq!(
+            requested_uris(&client),
+            [
+                "https://mcp.example.com/mcp",
+                "https://mcp.example.com/.well-known/oauth-protected-resource",
+                "https://auth.example.com/.well-known/oauth-authorization-server",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn set_credentials_stores_nothing_when_the_discovered_issuer_is_not_expected() {
+        let client = RecordingOAuthHttpClient::with_responses(published_metadata_responses());
+        let mut state = oauth_state_expecting_issuer(&client, "https://login.example.com").await;
+
+        let error = state
+            .set_credentials(
+                "saved-client",
+                make_token_response("saved-token", Some(3600)),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Authorization server issuer mismatch: expected https://login.example.com, received https://auth.example.com"
+        );
+        let super::OAuthState::Unauthorized(manager) = &state else {
+            panic!("state should remain Unauthorized when the issuer is not the expected one");
+        };
+        assert!(
+            manager.credential_store.load().await.unwrap().is_none(),
+            "set_credentials must not store credentials for an issuer it did not expect"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_authorization_opens_a_session_when_the_discovered_issuer_is_expected() {
+        let client = RecordingOAuthHttpClient::with_responses(preregistered_discovery_responses());
+        let mut state = oauth_state_expecting_issuer(&client, "https://auth.example.com").await;
+
+        let request = AuthorizationRequest::new("http://localhost:8080/callback")
+            .with_preregistered_client("preregistered-client")
+            .with_client_secret("secret");
+        state.start_authorization(request).await.unwrap();
+
+        assert!(matches!(state, super::OAuthState::Session(_)));
+    }
+
+    #[rstest]
+    #[case::preregistered_client(
+        AuthorizationRequest::new("http://localhost:8080/callback")
+            .with_preregistered_client("preregistered-client")
+            .with_client_secret("secret")
+    )]
+    #[case::client_metadata_url(
+        AuthorizationRequest::new("http://localhost:8080/callback")
+            .with_client_metadata_url("https://client.example.com/metadata.json")
+    )]
+    #[case::dynamic_registration(
+        AuthorizationRequest::new("http://localhost:8080/callback").with_client_name("My MCP Client")
+    )]
+    #[tokio::test]
+    async fn start_authorization_returns_to_unauthorized_when_the_discovered_issuer_is_not_expected(
+        #[case] request: AuthorizationRequest,
+    ) {
+        let client = RecordingOAuthHttpClient::with_responses(preregistered_discovery_responses());
+        let mut state = oauth_state_expecting_issuer(&client, "https://login.example.com").await;
+
+        let error = state.start_authorization(request).await.unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Authorization server issuer mismatch: expected https://login.example.com, received https://auth.example.com"
+        );
+        assert!(
+            matches!(state, super::OAuthState::Unauthorized(_)),
+            "state should return to Unauthorized when the issuer is not the expected one"
+        );
+        assert_eq!(
+            requested_uris(&client),
+            [
+                "https://mcp.example.com/mcp",
+                "https://mcp.example.com/.well-known/oauth-protected-resource",
+                "https://auth.example.com/.well-known/oauth-authorization-server",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_from_store_keeps_stored_credentials_when_the_discovered_issuer_is_not_expected()
+     {
+        let client = RecordingOAuthHttpClient::with_responses(published_metadata_responses());
+        let store = InMemoryCredentialStore::new();
+        store
+            .save(
+                StoredCredentials::new(
+                    "saved-client".to_string(),
+                    Some(make_token_response("saved-token", Some(3600))),
+                    vec![],
+                    Some(AuthorizationManager::now_epoch_secs()),
+                )
+                .with_issuer(Some("https://login.example.com".to_string())),
+            )
+            .await
+            .unwrap();
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+        manager
+            .set_expected_issuer("https://login.example.com")
+            .unwrap();
+        manager.set_credential_store(store.clone());
+
+        let error = manager.initialize_from_store().await.unwrap_err();
+        let stored = store.load().await.unwrap().unwrap();
+
+        assert_eq!(
+            error.to_string(),
+            "Authorization server issuer mismatch: expected https://login.example.com, received https://auth.example.com"
+        );
+        assert_eq!(
+            (stored.client_id.as_str(), stored.token_response.is_some()),
+            ("saved-client", true)
+        );
+    }
+
+    #[rstest]
+    #[case::registered_client("saved-client")]
+    #[case::cimd_client("https://client.example.com/metadata.json")]
+    #[tokio::test]
+    async fn initialize_from_store_keeps_stored_credentials_when_the_set_metadata_issuer_is_not_expected(
+        #[case] client_id: &str,
+    ) {
+        let client = RecordingOAuthHttpClient::default();
+        let store = InMemoryCredentialStore::new();
+        store
+            .save(
+                StoredCredentials::new(
+                    client_id.to_string(),
+                    Some(make_token_response("saved-token", Some(3600))),
+                    vec![],
+                    Some(AuthorizationManager::now_epoch_secs()),
+                )
+                .with_issuer(Some("https://auth.example.com".to_string())),
+            )
+            .await
+            .unwrap();
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client.clone()),
+        )
+        .await
+        .unwrap();
+        manager
+            .set_expected_issuer("https://auth.example.com")
+            .unwrap();
+        manager.set_credential_store(store.clone());
+        manager.set_metadata(metadata_with_issuer(Some("https://other.example.com")));
+
+        let error = manager.initialize_from_store().await.unwrap_err();
+        let stored = store.load().await.unwrap().unwrap();
+
+        assert_eq!(
+            error.to_string(),
+            "Authorization server issuer mismatch: expected https://auth.example.com, received https://other.example.com"
+        );
+        assert_eq!(
+            (
+                stored.client_id.as_str(),
+                stored.token_response.is_some(),
+                stored.issuer.as_deref()
+            ),
+            (client_id, true, Some("https://auth.example.com"))
+        );
+        assert!(manager.oauth_client.is_none());
+        assert!(client.requests().is_empty());
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum ConfigureCall {
+        Client,
+        ClientId,
+        ClientCredentials,
+        RegisterClient,
+    }
+
+    #[rstest]
+    #[case::configure_client(ConfigureCall::Client)]
+    #[case::configure_client_id(ConfigureCall::ClientId)]
+    #[case::configure_client_credentials(ConfigureCall::ClientCredentials)]
+    #[case::register_client(ConfigureCall::RegisterClient)]
+    #[tokio::test]
+    async fn configure_client_rejects_metadata_from_another_issuer(#[case] call: ConfigureCall) {
+        let client = RecordingOAuthHttpClient::default();
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client.clone()),
+        )
+        .await
+        .unwrap();
+        manager
+            .set_expected_issuer("https://auth.example.com")
+            .unwrap();
+        manager.set_metadata(metadata_with_issuer(Some("https://other.example.com")));
+
+        let error = match call {
+            ConfigureCall::Client => manager.configure_client(test_client_config()),
+            ConfigureCall::ClientId => manager.configure_client_id("my-client"),
+            ConfigureCall::ClientCredentials => {
+                manager.configure_client_credentials(&m2m_credentials_config())
+            }
+            ConfigureCall::RegisterClient => manager
+                .register_client("My MCP Client", "http://localhost:8080/callback", &[])
+                .await
+                .map(|_| ()),
+        }
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Authorization server issuer mismatch: expected https://auth.example.com, received https://other.example.com"
+        );
+        assert!(
+            manager.oauth_client.is_none(),
+            "no OAuth client must be configured from metadata of another issuer"
+        );
+        assert!(
+            client.requests().is_empty(),
+            "metadata of another issuer must be rejected before any request"
+        );
+    }
+
+    #[cfg(feature = "auth-client-credentials-jwt")]
+    #[tokio::test]
+    async fn private_key_jwt_exchange_rejects_metadata_from_another_issuer() {
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(RecordingOAuthHttpClient::default()),
+        )
+        .await
+        .unwrap();
+        manager
+            .set_expected_issuer("https://auth.example.com")
+            .unwrap();
+        manager.set_metadata(metadata_with_issuer(Some("https://other.example.com")));
+        let config = super::ClientCredentialsConfig::PrivateKeyJwt {
+            client_id: "m2m-client".to_string(),
+            signing_key: b"signing-key".to_vec(),
+            signing_algorithm: super::JwtSigningAlgorithm::RS256,
+            token_endpoint_audience: None,
+            scopes: vec![],
+            resource: Some("https://mcp.example.com/mcp".to_string()),
+        };
+
+        let error = manager
+            .exchange_client_credentials(&config)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Authorization server issuer mismatch: expected https://auth.example.com, received https://other.example.com"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_expected_issuer_is_refused_once_metadata_is_set() {
+        let mut manager = manager_with_metadata(None).await;
+
+        let error = manager
+            .set_expected_issuer("https://auth.example.com")
+            .unwrap_err();
+
+        assert!(
+            matches!(error, AuthError::InternalError(_)),
+            "expected the setter to be refused, got: {error:?}"
+        );
+        // the refused value is not kept, so the metadata set earlier still works
+        manager.configure_client(test_client_config()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn set_expected_issuer_is_refused_outside_the_unauthorized_state() {
+        let mut authorized = super::OAuthState::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(RecordingOAuthHttpClient::with_responses(
+                published_metadata_responses(),
+            )),
+        )
+        .await
+        .unwrap();
+        authorized
+            .set_credentials(
+                "saved-client",
+                make_token_response("saved-token", Some(3600)),
+            )
+            .await
+            .unwrap();
+        let mut session = super::OAuthState::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(RecordingOAuthHttpClient::with_responses(
+                preregistered_discovery_responses(),
+            )),
+        )
+        .await
+        .unwrap();
+        session
+            .start_authorization(
+                AuthorizationRequest::new("http://localhost:8080/callback")
+                    .with_preregistered_client("preregistered-client"),
+            )
+            .await
+            .unwrap();
+
+        let authorized_error = authorized
+            .set_expected_issuer("https://auth.example.com")
+            .unwrap_err();
+        let session_error = session
+            .set_expected_issuer("https://auth.example.com")
+            .unwrap_err();
+
+        assert!(
+            matches!(authorized_error, AuthError::InternalError(_)),
+            "expected the setter to be refused once authorized, got: {authorized_error:?}"
+        );
+        assert!(
+            matches!(session_error, AuthError::InternalError(_)),
+            "expected the setter to be refused during a session, got: {session_error:?}"
+        );
+        assert!(matches!(authorized, super::OAuthState::Authorized(_)));
+        assert!(matches!(session, super::OAuthState::Session(_)));
+    }
+
     #[test]
     fn client_credentials_config_returns_correct_accessor_values() {
         let config = super::ClientCredentialsConfig::ClientSecret {
@@ -10516,7 +11879,7 @@ mod tests {
                 )),
                 granted_scopes: vec![],
                 token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-                issuer: None,
+                issuer: Some(format!("http://{addr}/token")),
             })
             .await
             .unwrap();
@@ -10663,7 +12026,7 @@ mod tests {
                 )),
                 granted_scopes: vec![],
                 token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-                issuer: None,
+                issuer: Some(format!("http://{addr}/token")),
             })
             .await
             .unwrap();
@@ -10876,7 +12239,7 @@ mod tests {
             )),
             granted_scopes: vec!["read".to_string(), "write".to_string()],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-            issuer: None,
+            issuer: Some(format!("{base_url}/token")),
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -10914,7 +12277,7 @@ mod tests {
             )),
             granted_scopes: vec![],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-            issuer: None,
+            issuer: Some(format!("{base_url}/token")),
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -10953,7 +12316,7 @@ mod tests {
             )),
             granted_scopes: vec!["read".to_string()],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-            issuer: None,
+            issuer: Some(format!("{base_url}/token")),
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -10993,7 +12356,7 @@ mod tests {
             )),
             granted_scopes: vec!["read".to_string(), "offline_access".to_string()],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-            issuer: None,
+            issuer: Some(format!("{base_url}/token")),
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -11031,7 +12394,7 @@ mod tests {
             )),
             granted_scopes: vec![],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-            issuer: None,
+            issuer: Some(format!("{base_url}/token")),
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -11070,7 +12433,7 @@ mod tests {
             )),
             granted_scopes: vec!["mcp_api".to_string(), "refresh_token".to_string()],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-            issuer: None,
+            issuer: Some(format!("{base_url}/token")),
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -11102,7 +12465,7 @@ mod tests {
             )),
             granted_scopes: grant.iter().map(|s| s.to_string()).collect(),
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-            issuer: None,
+            issuer: Some(format!("{base_url}/token")),
         };
         manager.credential_store.save(stored).await.unwrap();
         manager
@@ -11190,7 +12553,7 @@ mod tests {
             )),
             granted_scopes: vec!["read".to_string(), "write".to_string()],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-            issuer: None,
+            issuer: Some(format!("{base_url}/token")),
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -11237,7 +12600,7 @@ mod tests {
             )),
             granted_scopes: vec![],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-            issuer: None,
+            issuer: Some(format!("{base_url}/token")),
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -11301,7 +12664,7 @@ mod tests {
             )),
             granted_scopes: vec![],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-            issuer: None,
+            issuer: Some(format!("{base_url}/token")),
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -11398,7 +12761,8 @@ mod tests {
             Some(make_token_response_with_refresh("old-token", "old-refresh")),
             vec!["read".into()],
             Some(AuthorizationManager::now_epoch_secs()),
-        );
+        )
+        .with_issuer(Some("https://auth.example.com/token".into()));
         let credential_store = InMemoryCredentialStore::new();
         credential_store.save(credentials).await.unwrap();
         RefreshStore {
@@ -11659,6 +13023,115 @@ mod tests {
         assert!(store.lock.try_lock().is_ok());
     }
 
+    /// `refresh_manager`, with its client configured for `metadata` instead.
+    async fn refresh_manager_configured_for(
+        store: RefreshStore,
+        http_client: Arc<RefreshHttpClient>,
+        metadata: AuthorizationMetadata,
+    ) -> AuthorizationManager {
+        let mut manager = refresh_manager(store, http_client).await;
+        manager.set_metadata(metadata);
+        manager.configure_client(test_client_config()).unwrap();
+        manager
+    }
+
+    #[rstest]
+    #[case::metadata_with_another_issuer(
+        Some("https://old.example.com"),
+        Some("https://auth.example.com")
+    )]
+    #[case::metadata_without_an_issuer(Some("https://old.example.com"), None)]
+    #[case::no_recorded_issuer(None, Some("https://auth.example.com"))]
+    #[case::no_recorded_issuer_and_metadata_without_one(None, None)]
+    #[tokio::test]
+    async fn refresh_requires_authorization_unless_stored_issuer_matches(
+        #[case] stored_issuer: Option<&str>,
+        #[case] metadata_issuer: Option<&str>,
+    ) {
+        let store = refresh_store().await;
+        let credentials = store
+            .credentials
+            .load()
+            .await
+            .unwrap()
+            .unwrap()
+            .with_issuer(stored_issuer.map(str::to_string));
+        store.credentials.save(credentials.clone()).await.unwrap();
+        let http_client = refresh_http_client(&store);
+        let manager = refresh_manager_configured_for(
+            store.clone(),
+            http_client.clone(),
+            auth_server_metadata(metadata_issuer),
+        )
+        .await;
+
+        assert!(matches!(
+            manager.refresh_token().await,
+            Err(AuthError::AuthorizationRequired)
+        ));
+        assert!(http_client.recording.requests().is_empty());
+        assert_eq!(
+            serde_json::to_value(store.credentials.load().await.unwrap()).unwrap(),
+            serde_json::to_value(Some(credentials)).unwrap()
+        );
+        assert!(store.lock.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn refresh_records_the_server_the_client_was_configured_with() {
+        let store = refresh_store().await;
+        let credentials = store
+            .credentials
+            .load()
+            .await
+            .unwrap()
+            .unwrap()
+            .with_issuer(Some("https://auth.example.com".into()));
+        store.credentials.save(credentials).await.unwrap();
+        let http_client = refresh_http_client(&store);
+        let mut manager = refresh_manager_configured_for(
+            store.clone(),
+            http_client.clone(),
+            auth_server_metadata(Some("https://auth.example.com")),
+        )
+        .await;
+        // the client keeps the endpoints it was configured with
+        manager.set_metadata(AuthorizationMetadata {
+            authorization_endpoint: "https://new.example.com/authorize".into(),
+            token_endpoint: "https://new.example.com/token".into(),
+            issuer: Some("https://new.example.com".into()),
+            ..Default::default()
+        });
+
+        manager.refresh_token().await.unwrap();
+
+        let saved = store.credentials.load().await.unwrap().unwrap();
+        assert_eq!(
+            (
+                requested_uris(&http_client.recording),
+                saved.issuer.as_deref()
+            ),
+            (
+                vec!["https://auth.example.com/token".to_string()],
+                Some("https://auth.example.com")
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_records_the_token_endpoint_when_metadata_has_no_issuer() {
+        let store = refresh_store().await;
+        let manager = refresh_manager(store.clone(), refresh_http_client(&store)).await;
+
+        manager.refresh_token().await.unwrap();
+
+        let saved = store.credentials.load().await.unwrap().unwrap();
+        assert_eq!(
+            saved.issuer.as_deref(),
+            Some("https://auth.example.com/token")
+        );
+    }
+
     #[tokio::test]
     async fn refresh_rejects_credentials_for_another_client_without_a_guard() {
         let (base_url, captured) = start_token_server().await;
@@ -11706,12 +13179,15 @@ mod tests {
         manager.configure_client(test_client_config()).unwrap();
         manager
             .credential_store
-            .save(StoredCredentials::new(
-                "my-client".into(),
-                Some(make_token_response_with_refresh("old-token", "old-refresh")),
-                vec!["read".into()],
-                Some(AuthorizationManager::now_epoch_secs()),
-            ))
+            .save(
+                StoredCredentials::new(
+                    "my-client".into(),
+                    Some(make_token_response_with_refresh("old-token", "old-refresh")),
+                    vec!["read".into()],
+                    Some(AuthorizationManager::now_epoch_secs()),
+                )
+                .with_issuer(Some(format!("{base_url}/token"))),
+            )
             .await
             .unwrap();
         *manager.current_scopes.write().await = vec!["stale".into()];

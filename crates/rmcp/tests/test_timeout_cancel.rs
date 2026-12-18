@@ -287,7 +287,7 @@ async fn concurrent_timeouts_cancel_every_request() {
 mod client {
     use rmcp::{
         RoleClient,
-        model::{CallToolRequestParams, ClientRequest, RequestId, ServerConfig},
+        model::{CallToolRequestParams, ClientRequest},
     };
     use tokio::sync::mpsc;
 
@@ -321,49 +321,6 @@ mod client {
 
         async fn close(&mut self) -> Result<(), Self::Error> {
             Ok(())
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn timed_out_requests_do_not_remain_associated() {
-        let (sent, mut output) = mpsc::unbounded_channel();
-        let (input, incoming) = mpsc::unbounded_channel();
-        let service = serve_directly::<RoleClient, _, _, _, _>(
-            (),
-            StalledClientCancellation { sent, incoming },
-            Some(ServerConfig::default().into()),
-        );
-        for options in timeout_options() {
-            let handle = service
-                .send_request_with_option(ClientRequest::PingRequest(Default::default()), options)
-                .await
-                .unwrap();
-            while !matches!(output.recv().await, Some(JsonRpcMessage::Request(_))) {}
-            assert!(matches!(
-                handle.await_response().await,
-                Err(ServiceError::Timeout { .. })
-            ));
-            input
-                .send(JsonRpcMessage::request(
-                    ServerRequest::ListRootsRequest(Default::default()),
-                    RequestId::Number(9000),
-                ))
-                .unwrap();
-            let reply = tokio::time::timeout(DEADLINE, async {
-                loop {
-                    let message = output.recv().await.unwrap();
-                    if !matches!(message, JsonRpcMessage::Notification(_)) {
-                        break message;
-                    }
-                }
-            })
-            .await
-            .unwrap();
-            assert!(
-                matches!(reply, JsonRpcMessage::Error(ref error)
-                if error.id == Some(RequestId::Number(9000)) && error.error.code == rmcp::model::ErrorCode::INVALID_PARAMS),
-                "timed-out request still counted as pending: {reply:?}"
-            );
         }
     }
 
@@ -483,35 +440,6 @@ async fn retargeted_handle_preserves_other_waiters() {
                 Ok(Err(ServiceError::Timeout { timeout })) if timeout == REQUEST_TIMEOUT
             ));
 
-            // Observe the original responder pool before any ping response or
-            // shutdown can remove it. A transferred receiver is still pending.
-            remote_a
-                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9001,\"method\":\"roots/list\"}\n")
-                .await
-                .unwrap();
-            let reply = tokio::time::timeout(DEADLINE, async {
-                loop {
-                    let mut line = String::new();
-                    remote_a.read_line(&mut line).await.unwrap();
-                    let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
-                    if reply["id"] == 9001 {
-                        break reply;
-                    }
-                }
-            })
-            .await
-            .unwrap();
-            if swap_receivers {
-                assert!(
-                    reply["result"].is_object(),
-                    "retargeted handle lost transferred request association: {reply}"
-                );
-            } else {
-                assert_eq!(
-                    reply["error"]["code"], -32602,
-                    "retargeted handle left original request pending: {reply}"
-                );
-            }
             let remote = if swap_receivers {
                 &mut remote_a
             } else {

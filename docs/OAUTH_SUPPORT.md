@@ -159,10 +159,41 @@ intentionally support that legacy behavior; clients using discovery as an
 OAuth capability check should treat it as unsupported.
 
 Applications using `OAuthState` do not need to handle these sources directly:
-the state machine resolves metadata internally and retains the legacy fallback.
-Low-level `AuthorizationManager` users can use
+the state machine resolves metadata internally and retains the legacy fallback,
+unless an [expected issuer](#set-the-expected-authorization-server-issuer) is
+set. Low-level `AuthorizationManager` users can use
 `AuthorizationMetadataSource::is_discovered()` when they only need to
 distinguish server-published metadata from synthesized metadata.
+
+#### Set the expected authorization server issuer
+
+By default the SDK uses whichever authorization server discovery finds for the
+resource. When the application already knows which authorization server
+protects the resource, for example because its client ID or client secret was
+registered there, set that server's issuer before authorizing:
+
+```rust ignore
+let mut oauth_state = OAuthState::new(&server_url, None).await?;
+oauth_state.set_expected_issuer("https://auth.example.com")?;
+```
+
+`start_authorization`, `set_credentials` and `authenticate_client_credentials`
+then return `AuthError::AuthorizationServerMismatch` when the discovered
+metadata names another issuer, and `AuthError::AuthorizationServerMissingIssuer`
+when it names none, as the legacy fallback does. The state stays
+`Unauthorized`: no client is registered and no token request is made.
+
+- Pass the issuer exactly as the authorization server publishes it. The values
+  are compared as strings, and only a trailing slash on an issuer without a
+  path is ignored.
+- When a resource names several authorization servers, the first one that
+  publishes metadata is the one compared.
+- Call `set_expected_issuer` right after creating the state machine. It returns
+  an error outside the `Unauthorized` state and once metadata has been resolved.
+- `AuthorizationManager::set_expected_issuer` does the same for low-level
+  callers. It also applies to metadata passed to `set_metadata`, and it must be
+  called before `set_metadata`.
+- When no expected issuer is set, nothing changes.
 
 ### 3. Start authorization with OAuthState
 
@@ -234,6 +265,10 @@ oauth_state
     .await
     .context("Failed to start authorization")?;
 ```
+
+Pre-registered credentials are registered with one authorization server. When
+you know its issuer, call `set_expected_issuer` before `start_authorization`;
+see [Set the expected authorization server issuer](#set-the-expected-authorization-server-issuer).
 
 ### 4. Get authorization url and handle callback
 
@@ -450,7 +485,7 @@ cargo run -p mcp-client-examples --example clients_oauth_client
 
 # Run the Client Credentials client
 cargo run -p mcp-client-examples --example clients_client_credentials -- \
-  <server_url> <client_id> <client_secret>
+  <server_url> <client_id> <client_secret> [expected_issuer]
 ```
 
 ## Authorization Flow Description
@@ -481,6 +516,22 @@ Use the concrete scopes your provider returned in the token response, not the on
 - Only scopes from the original grant are sent.
 - If none of the scopes you set are in the original grant, refresh fails with `AuthError::TokenRefreshFailed` instead of leaving `scope` out, since that would hand back the full grant.
 - A refresh never shrinks the stored grant, even when the provider returns a narrower access token.
+
+## Stored credentials
+
+Saved credentials record the authorization server they came from in `StoredCredentials::issuer`: its `issuer`, or its token endpoint when its metadata has no `issuer`. The SDK records it on every save.
+
+`initialize_from_store` restores tokens, and a refresh uses them, only when the recorded server is the one the client is configured for. Otherwise `initialize_from_store` returns `false` and a refresh returns `AuthError::AuthorizationRequired`, so the application needs to start a new authorization.
+
+**Behaviour change:** earlier releases accepted credentials with no recorded issuer. Credentials saved that way now need one re-authorization. The credentials saved after it record their authorization server.
+
+- A custom `CredentialStore` needs to persist `issuer`. Serializing the whole `StoredCredentials` does this.
+- Credentials you build yourself, for example to import tokens, need `with_issuer`:
+
+```rust ignore
+let credentials = StoredCredentials::new(client_id, Some(token_response), granted_scopes, None)
+    .with_issuer(Some("https://auth.example.com".to_string()));
+```
 
 ## Security Considerations
 

@@ -3,7 +3,9 @@
 //! These pin the behavior that keeps older/strict peers working:
 //! - `EmptyResult` stays a bare `{}` (some peers strict-validate empty results
 //!   and reject extra keys),
-//! - ordinary results carry `resultType: "complete"` by default, and
+//! - ordinary results carry `resultType: "complete"` by default,
+//! - [`ServerResult::fill_missing_result_type`] adds `"complete"` to a result
+//!   without the field, such as a forwarded legacy result, and
 //! - [`ServerResult::strip_result_type_for_legacy_peer`] removes the
 //!   `"complete"` discriminator so legacy sessions keep their historical wire
 //!   shape (round-tripping a legacy result never adds the field).
@@ -36,9 +38,6 @@ fn paginated_result_serializes_complete_result_type() {
     assert_eq!(value["resultType"], "complete");
 }
 
-// Guards the convention the server handler relies on: every constructor and
-// `Default` impl produces `Some(COMPLETE)`, so 2026-07-28 sessions always
-// include the spec-required field unless a handler clears it explicitly.
 #[test]
 fn constructors_and_defaults_produce_complete_result_type() {
     let complete = Some(ResultType::COMPLETE);
@@ -166,6 +165,45 @@ fn strip_removes_complete_result_type_from_paginated_result() {
 
     let value = serde_json::to_value(result).expect("serialize ServerResult");
     assert_eq!(value, json!({ "tools": [] }));
+}
+
+#[test]
+fn fill_adds_complete_result_type_to_forwarded_legacy_result() {
+    let legacy = json!({
+        "content": [],
+        "isError": false,
+    });
+    let forwarded: CallToolResult =
+        serde_json::from_value(legacy).expect("deserialize legacy CallToolResult");
+
+    let mut result = ServerResult::CallToolResult(forwarded);
+    result.fill_missing_result_type();
+
+    let value = serde_json::to_value(result).expect("serialize ServerResult");
+    assert_eq!(value["resultType"], "complete");
+}
+
+#[test]
+fn fill_preserves_custom_result_type() {
+    let streaming: ResultType =
+        serde_json::from_value(json!("streaming")).expect("deserialize ResultType");
+    let mut tool_result = CallToolResult::success(vec![ContentBlock::text("ok")]);
+    tool_result.result_type = Some(streaming);
+
+    let mut result = ServerResult::CallToolResult(tool_result);
+    result.fill_missing_result_type();
+
+    let value = serde_json::to_value(result).expect("serialize ServerResult");
+    assert_eq!(value["resultType"], "streaming");
+}
+
+#[test]
+fn fill_leaves_empty_result_bare() {
+    let mut result = ServerResult::EmptyResult(EmptyResult {});
+    result.fill_missing_result_type();
+
+    let value = serde_json::to_value(result).expect("serialize ServerResult");
+    assert_eq!(value, json!({}));
 }
 
 #[test]

@@ -1367,6 +1367,43 @@ fn validate_dns_rebinding_headers(
     Ok(())
 }
 
+/// Rejects a request that carries `Mcp-Session-Id` or `MCP-Protocol-Version`
+/// more than once, even with identical values.
+///
+/// Each carries a single value, and the handlers read the first field line. An
+/// intermediary that resolves duplicates differently (last line, joined
+/// values) would route on a session or version this server never uses, so the
+/// ambiguity is rejected, as `header_str` does for the SEP-2243 headers.
+///
+/// This also applies to requests that never use `Mcp-Session-Id`, such as those
+/// to a stateless server, because an intermediary may still route on it.
+///
+/// `request_id` is the id of the JSON-RPC request in the body, if there is one.
+/// A client drops an error without an id, which would leave its request pending.
+fn reject_duplicate_singleton_headers(
+    headers: &HeaderMap,
+    request_id: Option<RequestId>,
+) -> HttpResult<()> {
+    let is_duplicated = |name| headers.get_all(name).iter().nth(1).is_some();
+
+    if is_duplicated(HEADER_MCP_PROTOCOL_VERSION) {
+        tracing::warn!("rejected request with duplicate {HEADER_MCP_PROTOCOL_VERSION} header");
+        return Err(header_mismatch_jsonrpc_response(
+            request_id,
+            format!("duplicate {HEADER_MCP_PROTOCOL_VERSION} header"),
+        )
+        .into());
+    }
+    if is_duplicated(HEADER_SESSION_ID) {
+        tracing::warn!("rejected request with duplicate {HEADER_SESSION_ID} header");
+        return Err(bad_request_response(&format!(
+            "Bad Request: duplicate {HEADER_SESSION_ID} header"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 fn validate_origin_header(
     headers: &HeaderMap,
     config: &StreamableHttpServerConfig,
@@ -2027,6 +2064,7 @@ where
                 )
                 .expect("valid response"));
         }
+        reject_duplicate_singleton_headers(request.headers(), None)?;
         let request_uses_legacy_protocol = is_legacy_request(None, request.headers())?;
         let legacy_request = self.config.legacy_session_mode && request_uses_legacy_protocol;
         if !legacy_request {
@@ -2192,6 +2230,11 @@ where
             Ok(message) => message,
             Err(response) => return Ok(response),
         };
+        let request_id = match &message {
+            ClientJsonRpcMessage::Request(request) => Some(request.id.clone()),
+            _ => None,
+        };
+        reject_duplicate_singleton_headers(&part.headers, request_id)?;
 
         let use_session =
             self.config.legacy_session_mode && is_legacy_request(Some(&message), &part.headers)?;
@@ -2522,6 +2565,7 @@ where
         B: Body + Send + 'static,
         B::Error: Display,
     {
+        reject_duplicate_singleton_headers(request.headers(), None)?;
         if !is_legacy_request(None, request.headers())? {
             return Ok(method_not_allowed_response());
         }

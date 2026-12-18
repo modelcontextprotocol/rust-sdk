@@ -21,20 +21,21 @@ use crate::{
         CallToolResult, CancelTaskParams, CancelTaskRequest, CancelledNotification,
         CancelledNotificationParam, ClientConfig, ClientJsonRpcMessage, ClientNotification,
         ClientRequest, ClientResult, CompleteRequest, CompleteRequestParams, CompleteResult,
-        CompletionContext, CompletionInfo, ConstString, DEFAULT_LIST_ALL_MAX_PAGES,
-        DEFAULT_MRTR_MAX_ROUNDS, DiscoverRequest, DiscoverRequestMethod, DiscoverRequestParams,
-        DiscoverResult, ErrorData, GetExtensions, GetMeta, GetPromptRequest,
-        GetPromptRequestParams, GetPromptResponse, GetPromptResult, GetSkillRequest,
-        GetSkillRequestMethod, GetSkillRequestParams, GetSkillResult, GetTaskParams,
-        GetTaskRequest, GetTaskResult, InitializeRequest, InitializeRequestParams,
+        CompletionContext, CompletionInfo, ConstString, CreateMessageRequestMethod,
+        DEFAULT_LIST_ALL_MAX_PAGES, DEFAULT_MRTR_MAX_ROUNDS, DiscoverRequest,
+        DiscoverRequestMethod, DiscoverRequestParams, DiscoverResult,
+        ElicitationCreateRequestMethod, ErrorCode, ErrorData, GetExtensions, GetMeta,
+        GetPromptRequest, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
+        GetSkillRequest, GetSkillRequestMethod, GetSkillRequestParams, GetSkillResult,
+        GetTaskParams, GetTaskRequest, GetTaskResult, InitializeRequest, InitializeRequestParams,
         InitializeResult, InitializeResultMethod, InitializedNotification, InputRequest,
         InputRequiredResult, InputResponses, JsonRpcResponse, ListPromptsRequest,
         ListPromptsRequestMethod, ListPromptsResult, ListResourceTemplatesRequest,
         ListResourceTemplatesRequestMethod, ListResourceTemplatesResult, ListResourcesRequest,
-        ListResourcesRequestMethod, ListResourcesResult, ListSkillsRequest,
+        ListResourcesRequestMethod, ListResourcesResult, ListRootsRequestMethod, ListSkillsRequest,
         ListSkillsRequestMethod, ListSkillsResult, ListToolsRequest, ListToolsRequestMethod,
         ListToolsResult, MetaObject, NumberOrString, PaginatedRequestParams, PaginatedResult,
-        ProgressNotification, ProgressNotificationParam, ProtocolVersion,
+        PingRequestMethod, ProgressNotification, ProgressNotificationParam, ProtocolVersion,
         ReadResourceDirectoryRequest, ReadResourceDirectoryRequestMethod,
         ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult, ReadResourceRequest,
         ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Reference, RequestId,
@@ -482,43 +483,31 @@ impl ServiceRole for RoleClient {
         matches!(request, ClientRequest::SubscriptionsListenRequest(_))
     }
 
-    // SEP-2260: reject restricted server requests that arrived unassociated
-    // with any in-flight outbound request. Without stream separation
-    // (`Unknown`) the coarse in-flight check under-approximates the SHOULD.
-    fn enforce_peer_request_association(
+    // 2026-07-28 removed every server-to-client request (SEP-2575, SEP-2322).
+    // Match by name: a malformed built-in request deserializes as `CustomRequest`.
+    // The error goes out even on Streamable HTTP, which forbids client responses,
+    // so the server gets an answer instead of waiting for a timeout.
+    fn enforce_peer_request(
         peer_request: &Self::PeerReq,
         peer_info: Option<&Self::PeerInfo>,
-        association: PeerRequestAssociation,
     ) -> Result<(), ErrorData> {
-        let restricted = matches!(
-            peer_request,
-            ServerRequest::CreateMessageRequest(_)
-                | ServerRequest::ListRootsRequest(_)
-                | ServerRequest::ElicitRequest(_)
-        );
-        if !restricted {
+        const REMOVED: [&str; 4] = [
+            PingRequestMethod::VALUE,
+            ListRootsRequestMethod::VALUE,
+            CreateMessageRequestMethod::VALUE,
+            ElicitationCreateRequestMethod::VALUE,
+        ];
+        let method = peer_request.method();
+        if !REMOVED.contains(&method)
+            || peer_info.is_none_or(|info| info.protocol_version < ProtocolVersion::V_2026_07_28)
+        {
             return Ok(());
         }
-        let strict =
-            peer_info.is_some_and(|info| info.protocol_version >= ProtocolVersion::V_2026_07_28);
-        if !strict {
-            return Ok(());
-        }
-        let associated = match association {
-            PeerRequestAssociation::Associated => true,
-            PeerRequestAssociation::Unassociated => false,
-            PeerRequestAssociation::Unknown {
-                has_pending_outbound_request,
-            } => has_pending_outbound_request,
-        };
-        if associated {
-            Ok(())
-        } else {
-            Err(ErrorData::invalid_params(
-                "SEP-2260: server-to-client requests must be associated with an in-flight client request",
-                None,
-            ))
-        }
+        Err(ErrorData::new(
+            ErrorCode::METHOD_NOT_FOUND,
+            method.to_owned(),
+            None,
+        ))
     }
 
     async fn invalidate_response_cache(peer: &Peer<Self>, notification: &Self::PeerNot) {
@@ -1061,6 +1050,7 @@ where
         peer,
         peer_rx,
         VecDeque::new(),
+        false,
         ct,
     ))
 }
@@ -2952,7 +2942,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             server.receive().await,
-            Some(ClientJsonRpcMessage::Response(_))
+            Some(ClientJsonRpcMessage::Response(_) | ClientJsonRpcMessage::Error(_))
         ));
         assert!(matches!(
             subscription.request.as_mut().unwrap().rx.try_recv(),
@@ -2976,7 +2966,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        // Ordered input makes the ping response a barrier for cancellation handling.
+        // Ordered input makes the ping reply a barrier for cancellation handling.
         server
             .send(ServerJsonRpcMessage::request(
                 PingRequest {
@@ -2990,7 +2980,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             server.receive().await,
-            Some(ClientJsonRpcMessage::Response(_))
+            Some(ClientJsonRpcMessage::Response(_) | ClientJsonRpcMessage::Error(_))
         ));
         assert!(
             matches!(
@@ -3512,72 +3502,107 @@ mod tests {
 }
 
 #[cfg(test)]
-mod sep2260_association_tests {
+mod enforce_peer_request_tests {
     use super::*;
-    use crate::{
-        model::{
-            CreateMessageRequest, CreateMessageRequestParams, SamplingMessage, ServerCapabilities,
-        },
-        service::PeerRequestAssociation,
+    use crate::model::{
+        CreateMessageRequest, CreateMessageRequestParams, CustomRequest, ElicitRequest,
+        ElicitRequestParams, ListRootsRequest, PingRequest, SamplingMessage, ServerCapabilities,
     };
-
-    fn sampling_request() -> ServerRequest {
-        ServerRequest::CreateMessageRequest(CreateMessageRequest::new(
-            CreateMessageRequestParams::new(vec![SamplingMessage::user_text("hi")], 16),
-        ))
-    }
 
     fn server_info(version: ProtocolVersion) -> ServerPeerInfo {
         ServerPeerInfo::new(version, ServerCapabilities::default())
     }
 
-    fn enforce(
-        info: &ServerPeerInfo,
-        association: PeerRequestAssociation,
-    ) -> Result<(), ErrorData> {
-        RoleClient::enforce_peer_request_association(&sampling_request(), Some(info), association)
+    #[expect(
+        deprecated,
+        reason = "Sampling is deprecated by SEP-2577 but is still a ServerRequest variant"
+    )]
+    fn sampling() -> ServerRequest {
+        ServerRequest::CreateMessageRequest(CreateMessageRequest::new(
+            CreateMessageRequestParams::new(vec![SamplingMessage::user_text("hi")], 16),
+        ))
+    }
+
+    fn enforce_on(version: ProtocolVersion, request: &ServerRequest) -> Result<(), ErrorData> {
+        RoleClient::enforce_peer_request(request, Some(&server_info(version)))
     }
 
     #[test]
-    fn strict_rejects_unassociated() {
-        let info = server_info(ProtocolVersion::V_2026_07_28);
-        let err = enforce(&info, PeerRequestAssociation::Unassociated).unwrap_err();
-        assert_eq!(err.code, crate::model::ErrorCode::INVALID_PARAMS);
-    }
-
-    #[test]
-    fn strict_accepts_associated() {
-        let info = server_info(ProtocolVersion::V_2026_07_28);
-        assert!(enforce(&info, PeerRequestAssociation::Associated).is_ok());
-    }
-
-    #[test]
-    fn strict_unknown_falls_back_to_coarse_check() {
-        let info = server_info(ProtocolVersion::V_2026_07_28);
-        assert!(
-            enforce(
-                &info,
-                PeerRequestAssociation::Unknown {
-                    has_pending_outbound_request: true
-                }
-            )
-            .is_ok()
-        );
-        assert!(
-            enforce(
-                &info,
-                PeerRequestAssociation::Unknown {
-                    has_pending_outbound_request: false
-                }
-            )
-            .is_err()
+    fn rejects_ping_on_2026_07_28_with_method_not_found() {
+        let request = ServerRequest::PingRequest(PingRequest::default());
+        let error = enforce_on(ProtocolVersion::V_2026_07_28, &request).unwrap_err();
+        assert_eq!(
+            error,
+            ErrorData::new(ErrorCode::METHOD_NOT_FOUND, "ping", None)
         );
     }
 
     #[test]
-    fn legacy_protocol_accepts_even_unassociated() {
-        let info = server_info(ProtocolVersion::V_2025_11_25);
-        assert!(enforce(&info, PeerRequestAssociation::Unassociated).is_ok());
+    fn rejects_sampling_on_2026_07_28_with_method_not_found() {
+        let error = enforce_on(ProtocolVersion::V_2026_07_28, &sampling()).unwrap_err();
+        assert_eq!(
+            error,
+            ErrorData::new(ErrorCode::METHOD_NOT_FOUND, "sampling/createMessage", None)
+        );
+    }
+
+    #[test]
+    fn rejects_roots_list_on_2026_07_28_with_method_not_found() {
+        let request = ServerRequest::ListRootsRequest(ListRootsRequest::default());
+        let error = enforce_on(ProtocolVersion::V_2026_07_28, &request).unwrap_err();
+        assert_eq!(
+            error,
+            ErrorData::new(ErrorCode::METHOD_NOT_FOUND, "roots/list", None)
+        );
+    }
+
+    #[test]
+    fn rejects_elicitation_on_2026_07_28_with_method_not_found() {
+        let request = ServerRequest::ElicitRequest(ElicitRequest::new(
+            ElicitRequestParams::UrlElicitationParams {
+                meta: None,
+                message: "open the page".to_owned(),
+                url: "https://example.com".to_owned(),
+                elicitation_id: String::new(),
+            },
+        ));
+        let error = enforce_on(ProtocolVersion::V_2026_07_28, &request).unwrap_err();
+        assert_eq!(
+            error,
+            ErrorData::new(ErrorCode::METHOD_NOT_FOUND, "elicitation/create", None)
+        );
+    }
+
+    #[test]
+    fn accepts_custom_request_on_2026_07_28() {
+        let request = ServerRequest::CustomRequest(CustomRequest::new("x/custom", None));
+        assert_eq!(enforce_on(ProtocolVersion::V_2026_07_28, &request), Ok(()));
+    }
+
+    #[test]
+    fn rejects_malformed_sampling_on_2026_07_28_with_method_not_found() {
+        let request: ServerRequest =
+            serde_json::from_value(serde_json::json!({ "method": "sampling/createMessage" }))
+                .unwrap();
+        assert!(matches!(request, ServerRequest::CustomRequest(_)));
+        let error = enforce_on(ProtocolVersion::V_2026_07_28, &request).unwrap_err();
+        assert_eq!(
+            error,
+            ErrorData::new(ErrorCode::METHOD_NOT_FOUND, "sampling/createMessage", None)
+        );
+    }
+
+    #[test]
+    fn accepts_sampling_on_2025_11_25() {
+        assert_eq!(
+            enforce_on(ProtocolVersion::V_2025_11_25, &sampling()),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn accepts_sampling_before_peer_info_is_known() {
+        assert_eq!(RoleClient::enforce_peer_request(&sampling(), None), Ok(()));
     }
 }
 

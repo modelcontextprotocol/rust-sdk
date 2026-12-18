@@ -60,6 +60,11 @@ pub type TransportWriter<Role, W> = FramedWrite<W, JsonRpcMessageCodec<TxJsonRpc
 /// HTTP is also acceptable over stdio.
 pub const DEFAULT_MAX_LINE_LENGTH: usize = 16 * 1024 * 1024;
 
+/// Largest read or write buffer kept between messages. A larger message gets a
+/// buffer of its own size, which is released once the message is done, so one
+/// large message does not hold its memory until the transport closes.
+const MAX_RETAINED_BUFFER_CAPACITY: usize = 64 * 1024;
+
 /// Maximum prefix retained while draining an oversized line. A small prefix is
 /// enough to recover the conventional early `id` and `method` fields without
 /// undermining the line-length bound.
@@ -213,6 +218,7 @@ where
                     self.oversized_response_scanner.feed(&self.line_buf);
                     self.oversized_response_scanner.feed(&available[..take]);
                     self.line_buf.clear();
+                    self.line_buf.shrink_to(MAX_RETAINED_BUFFER_CAPACITY);
                     (
                         take,
                         if newline.is_some() {
@@ -686,7 +692,15 @@ where
         async move {
             let mut write = lock.lock().await;
             if let Some(ref mut write) = *write {
-                write.send(item).await.map_err(Into::into)
+                write.feed(item).await?;
+                // Read before the flush: it advances the buffer, which lowers `capacity()`.
+                let oversized = write.write_buffer().capacity() > MAX_RETAINED_BUFFER_CAPACITY;
+                write.flush().await?;
+                // Replaced only after a completed flush, when the buffer holds no unsent bytes.
+                if oversized {
+                    *write.write_buffer_mut() = BytesMut::new();
+                }
+                Ok(())
             } else {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::NotConnected,
@@ -748,9 +762,10 @@ where
                     return None;
                 }
             }
-            // A returned `read_until` means a full line is buffered. Parse it
-            // (borrowing `line_buf`), then clear the buffer — retaining its
-            // capacity for the next read — before handling the parse result.
+            // A returned `read_line` means a full line is buffered. Parse it
+            // (borrowing `line_buf`), then clear the buffer, keeping up to
+            // `MAX_RETAINED_BUFFER_CAPACITY` for the next read, before handling
+            // the parse result.
             let parsed = {
                 let line = without_carriage_return(
                     self.line_buf.strip_suffix(b"\n").unwrap_or(&self.line_buf),
@@ -762,6 +777,7 @@ where
                 try_parse_with_compatibility::<RxJsonRpcMessage<Role>>(line, "receive")
             };
             self.line_buf.clear();
+            self.line_buf.shrink_to(MAX_RETAINED_BUFFER_CAPACITY);
             match parsed {
                 Ok(Some(msg)) => return Some(msg),
                 Ok(None) => continue,
@@ -1613,6 +1629,77 @@ mod test {
                 "error": {"code": -32600, "message": "Invalid request"},
             }),
         );
+    }
+
+    #[cfg(feature = "server")]
+    fn text_reply(id: i64, text_len: usize) -> TxJsonRpcMessage<crate::RoleServer> {
+        use crate::model::{CallToolResult, ContentBlock, ServerResult};
+
+        let result = CallToolResult::success(vec![ContentBlock::text("x".repeat(text_len))]);
+        TxJsonRpcMessage::<crate::RoleServer>::response(
+            ServerResult::CallToolResult(result),
+            RequestId::Number(id),
+        )
+    }
+
+    #[cfg(feature = "server")]
+    async fn write_buffer_capacity<R, W>(
+        transport: &AsyncRwTransport<crate::RoleServer, R, W>,
+    ) -> usize
+    where
+        R: AsyncRead,
+        W: AsyncWrite,
+    {
+        let write = transport.write.lock().await;
+        write
+            .as_ref()
+            .expect("transport is open")
+            .write_buffer()
+            .capacity()
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn send_should_release_write_buffer_after_large_message() {
+        use crate::{RoleServer, transport::Transport};
+
+        let mut transport =
+            AsyncRwTransport::<RoleServer, _, _>::new(tokio::io::empty(), tokio::io::sink());
+        transport.send(text_reply(1, 1024 * 1024)).await.unwrap();
+
+        assert!(write_buffer_capacity(&transport).await <= MAX_RETAINED_BUFFER_CAPACITY);
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn send_should_keep_write_buffer_after_small_message() {
+        use crate::{RoleServer, transport::Transport};
+
+        let mut transport =
+            AsyncRwTransport::<RoleServer, _, _>::new(tokio::io::empty(), tokio::io::sink());
+        transport.send(text_reply(1, 100)).await.unwrap();
+
+        assert!(write_buffer_capacity(&transport).await > 0);
+    }
+
+    #[cfg(feature = "server")]
+    #[rstest::rstest]
+    #[case::delivered_line(usize::MAX)]
+    #[case::oversized_line(512 * 1024)]
+    #[tokio::test]
+    async fn receive_should_shrink_line_buffer_after_large_line(#[case] max_line_length: usize) {
+        use crate::{RoleServer, transport::Transport};
+
+        let input = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/large\",\"params\":{{\"text\":\"{}\"}}}}\n",
+            "x".repeat(1024 * 1024)
+        );
+        let mut transport =
+            AsyncRwTransport::<RoleServer, _, _>::new(input.as_bytes(), tokio::io::sink())
+                .with_max_line_length(max_line_length);
+        while transport.receive().await.is_some() {}
+
+        assert!(transport.line_buf.capacity() <= MAX_RETAINED_BUFFER_CAPACITY);
     }
 
     #[test]

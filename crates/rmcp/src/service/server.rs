@@ -457,6 +457,8 @@ impl<S: Service<RoleServer>> ServiceExt<RoleServer> for S {
     }
 }
 
+/// Serves `service` over `transport`; see [`ServiceExt::serve`] for how startup
+/// waits and how to bound it.
 pub async fn serve_server<S, T, E, A>(
     service: S,
     transport: T,
@@ -483,6 +485,8 @@ where
         .ok_or_else(|| ServerInitializeError::ConnectionClosed(context.to_string()))
 }
 
+/// Like [`serve_server`], but cancelling `ct` ends startup with
+/// [`ServerInitializeError::Cancelled`] or shuts down the running service.
 pub async fn serve_server_with_ct<S, T, E, A>(
     service: S,
     transport: T,
@@ -608,7 +612,7 @@ where
     let mut transport = transport.into_transport();
     let id_provider = <Arc<AtomicU32RequestIdProvider>>::default();
 
-    let (peer, peer_rx) = Peer::new(id_provider.clone(), None);
+    let (peer, mut peer_rx) = Peer::new(id_provider.clone(), None);
 
     // Select the lifecycle only after an initialize request or the first valid
     // non-discover request with complete inline metadata. A discover request is
@@ -715,6 +719,7 @@ where
                     peer,
                     peer_rx,
                     VecDeque::from([ClientJsonRpcMessage::request(request, id)]),
+                    false,
                     ct,
                 ));
             }
@@ -746,8 +751,31 @@ where
         extensions: request.extensions().clone(),
         peer: peer.clone(),
     };
+    // `peer_rx` is drained only by the service loop, which starts after the response.
+    let mut early_notifications = Vec::new();
+    let handled = {
+        let handling = service.handle_request(request, context);
+        tokio::pin!(handling);
+        loop {
+            tokio::select! {
+                result = &mut handling => break result,
+                Some(message) = peer_rx.recv() => match message {
+                    PeerSinkMessage::Notification { notification, responder, cancellation_permit, .. } => {
+                        let _ = responder.send(Ok(()));
+                        early_notifications.push((notification, cancellation_permit));
+                    }
+                    PeerSinkMessage::Request { responder, .. } => {
+                        let _ = responder.send(Err(ServiceError::McpError(ErrorData::invalid_request(
+                            "requests cannot be sent until the initialize response has been sent",
+                            None,
+                        ))));
+                    }
+                },
+            }
+        }
+    };
     // Send initialize response
-    let mut init_response = match service.handle_request(request, context).await {
+    let mut init_response = match handled {
         Ok(ServerResult::InitializeResult(init_response)) => init_response,
         Ok(result) => {
             return Err(ServerInitializeError::UnexpectedInitializeResponse(result));
@@ -775,6 +803,33 @@ where
         .map_err(|error| {
             ServerInitializeError::transport::<T>(error, "sending initialize response")
         })?;
+    // Written before the service loop reads `peer_rx`, so whatever a task sent
+    // after these still follows them.
+    let mut received_during_replay = VecDeque::new();
+    let mut inbound_open = true;
+    for (notification, _cancellation_permit) in early_notifications {
+        let send = transport.send(ServerJsonRpcMessage::notification(notification));
+        tokio::pin!(send);
+        loop {
+            tokio::select! {
+                biased;
+                sent = &mut send => {
+                    sent.map_err(|error| {
+                        ServerInitializeError::transport::<T>(
+                            error,
+                            "sending notification queued during initialize",
+                        )
+                    })?;
+                    break;
+                }
+                // A client that writes before it reads would otherwise block both sides.
+                message = transport.receive(), if inbound_open => match message {
+                    Some(message) => received_during_replay.push_back(message),
+                    None => inbound_open = false,
+                },
+            }
+        }
+    }
 
     // Enter the main service loop immediately after sending InitializeResult.
     // The initialized notification will be handled as a regular notification by serve_inner.
@@ -787,7 +842,8 @@ where
         transport,
         peer,
         peer_rx,
-        VecDeque::new(),
+        received_during_replay,
+        !inbound_open,
         ct,
     ))
 }
