@@ -250,7 +250,7 @@ type Delivery = oneshot::Receiver<Result<(), SessionError>>;
 
 /// What a stream is asked to send.
 enum Outgoing {
-    Message(ServerJsonRpcMessage),
+    Message(Box<ServerJsonRpcMessage>),
     Priming(Duration),
     /// Nothing to send; only the [`AfterSend`] step, in order with the messages before it.
     Nothing,
@@ -773,7 +773,7 @@ impl LocalSessionWorker {
                 return;
             };
             let result = match outgoing {
-                Outgoing::Message(message) => cached_tx.send(message).await,
+                Outgoing::Message(message) => cached_tx.send(*message).await,
                 Outgoing::Priming(retry) => cached_tx.send_priming(retry).await,
                 Outgoing::Nothing => Ok(()),
             };
@@ -850,7 +850,7 @@ impl LocalSessionWorker {
             }
             OutboundChannel::Common => (StreamKey::Common, AfterSend::Nothing),
         };
-        let delivery = self.queue(key, Outgoing::Message(message), after)?;
+        let delivery = self.queue(key, Outgoing::Message(Box::new(message)), after)?;
         self.flush(key).await;
         Ok(delivery)
     }
@@ -1507,7 +1507,8 @@ impl Worker for LocalSessionWorker {
                     }
                 }
                 InnerEvent::StreamReady(key) => {
-                    if closing.run_until_cancelled(self.flush(key)).await.is_none() {
+                    let flushed = closing.run_until_cancelled(self.flush(key)).await;
+                    if flushed.is_none() {
                         return Err(WorkerQuitReason::TransportClosed);
                     }
                 }
