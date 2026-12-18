@@ -278,10 +278,18 @@ let auth_url = oauth_state.get_authorization_url().await?;
 println!("Please open the following URL in your browser for authorization:\n{}", auth_url);
 
 // handle callback - in real applications, this is typically done in a callback server
-let auth_code = "Authorization code (`code` param) obtained from browser after user authorization";
-let csrf_token = "CSRF token (`state` param) obtained from browser after user authorization";
-oauth_state.handle_callback(auth_code, csrf_token).await?;
+let callback_url = "Redirect URL the browser was sent to after user authorization, with its `code`, `state` and `iss` params";
+oauth_state.handle_callback_url(callback_url).await?;
 ```
+
+`handle_callback_url` reads `code`, `state` and the RFC 9207 `iss` parameter
+from the redirect URL and checks `iss` against the issuer. `handle_callback`
+takes only `code` and `state`. Some authorization servers need `iss` in the
+callback: those that advertise `authorization_response_iss_parameter_supported`,
+and those whose authorization endpoint is on another origin than their issuer.
+For them, `handle_callback` fails with `AuthError::AuthorizationServerMissingIssuer`.
+If the metadata names no issuer, the authorization endpoint must be on the
+token endpoint's origin.
 
 ### 5. Use Authorized Streamable HTTP Transport and create client
 
