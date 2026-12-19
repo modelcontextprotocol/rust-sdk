@@ -141,18 +141,13 @@ pub(crate) fn build_get_info(
     if has_prompts {
         capability_calls.push(quote! { .enable_prompts() });
     }
-    let server_info_expr = match (name, version) {
-        (Some(n), Some(v)) => quote! { rmcp::model::Implementation::new(#n, #v) },
-        (Some(n), None) => {
-            quote! { rmcp::model::Implementation::new(#n, env!("CARGO_PKG_VERSION")) }
-        }
-        (None, Some(v)) => {
-            quote! { rmcp::model::Implementation::new(env!("CARGO_CRATE_NAME"), #v) }
-        }
-        (None, None) => quote! { rmcp::model::Implementation::from_build_env() },
-    };
+    // `env!` has to be in the generated code so it reads the caller's crate, not rmcp's.
+    let name = name.map_or_else(|| quote! { env!("CARGO_CRATE_NAME") }, |n| quote! { #n });
+    let version = version.map_or_else(|| quote! { env!("CARGO_PKG_VERSION") }, |v| quote! { #v });
 
-    let mut builder_calls = vec![quote! { .with_server_info(#server_info_expr) }];
+    let mut builder_calls = vec![quote! {
+        .with_server_info(rmcp::model::Implementation::new(#name, #version))
+    }];
     if let Some(i) = instructions {
         builder_calls.push(quote! { .with_instructions(#i.to_string()) });
     }

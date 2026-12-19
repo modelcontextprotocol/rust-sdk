@@ -460,6 +460,13 @@ fn test_minimal_server_get_info_auto_generated() {
     );
 }
 
+#[test]
+fn tool_handler_should_default_server_name_to_the_callers_crate() {
+    let info = MinimalServer.get_info();
+
+    assert_eq!(info.server_info.name, env!("CARGO_CRATE_NAME"));
+}
+
 #[tokio::test]
 async fn test_minimal_server_tool_call() -> anyhow::Result<()> {
     let (server_transport, client_transport) = tokio::io::duplex(4096);
