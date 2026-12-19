@@ -108,6 +108,9 @@ impl ServerHandler for SkillServer {
         let mut result = match cursor.as_deref() {
             None => ListSkillsResult::with_all_items(vec![self.pdf_skill()]),
             Some("page-2") => ListSkillsResult::with_all_items(vec![dynamic_skill()]),
+            Some("expired-page") => {
+                return Err(ErrorData::resource_not_found("page expired", None));
+            }
             Some(other) => {
                 return Err(ErrorData::invalid_params(
                     format!("unknown cursor {other}"),
@@ -390,6 +393,24 @@ async fn get_skill_should_remap_resource_not_found_to_invalid_params_for_2026_07
 
     let error = client
         .get_skill(GetSkillRequestParams::new(PDF_SKILL_URI))
+        .await
+        .expect_err("handler returns resource not found");
+    disconnect(client, server_task).await;
+
+    assert_eq!(error_code(error), ErrorCode::INVALID_PARAMS);
+}
+
+#[tokio::test]
+async fn list_skills_should_remap_resource_not_found_to_invalid_params_for_2026_07_28() {
+    let (client, server_task) = connect(
+        SkillServer::with_directory_read(),
+        ProtocolVersion::V_2026_07_28,
+    );
+
+    let error = client
+        .list_skills(Some(
+            PaginatedRequestParams::default().with_cursor(Some("expired-page".into())),
+        ))
         .await
         .expect_err("handler returns resource not found");
     disconnect(client, server_task).await;
