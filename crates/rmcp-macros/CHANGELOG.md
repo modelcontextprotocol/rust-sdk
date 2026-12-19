@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.16.1](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-macros-v3.16.0...rmcp-macros-v3.16.1) - 2026-12-19
+
+### Fixed
+
+- *(macros)* honor cfg on tool and prompt routes ([#1607](https://github.com/modelcontextprotocol/rust-sdk/pull/1607))
+
 ## [3.15.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-macros-v3.14.0...rmcp-macros-v3.15.0) - 2026-12-15
 
 ### Other
