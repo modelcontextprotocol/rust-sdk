@@ -29,6 +29,9 @@ For **getting started**, **usage guides**, and **full MCP feature documentation*
 | `elicitation` | Elicitation support | |
 | `skill-digest` | Compute and verify SEP-2640 skill file digests | ✅ |
 | `skills-fs` | Serve SEP-2640 skills from a directory tree (`SkillCatalog`, includes `skill-digest`) | |
+| `events` | SEP-3415 Events: discovery, polling, push, and catalog change notifications (MCP 2026-07-28 or later) | |
+| `events-webhook-receiver` | Verify Events webhook deliveries and subscribe to them from a client (includes `events`) | |
+| `events-webhook` | Deliver Events by webhook from a server (includes `events-webhook-receiver`) | |
 
 ### Transport features
 
