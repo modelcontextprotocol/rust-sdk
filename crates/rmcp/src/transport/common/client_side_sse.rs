@@ -446,8 +446,6 @@ where
                 SseAutoReconnectStreamStateProj::Connected { stream } => {
                     match ready!(stream.poll_next(cx)) {
                         Some(Ok(sse)) => {
-                            *this.connected_retry_times = 0;
-                            *this.connected_at = None;
                             if let Some(new_server_retry) = sse.retry {
                                 *this.server_retry_interval =
                                     Some(Duration::from_millis(new_server_retry));
@@ -462,29 +460,48 @@ where
                                 matches!(sse.event.as_deref(), None | Some("") | Some("message"));
                             if !is_message_event {
                                 match this.connector.handle_control_event(&sse) {
-                                    Ok(()) => continue,
+                                    Ok(()) => {
+                                        *this.connected_retry_times = 0;
+                                        *this.connected_at = None;
+                                        continue;
+                                    }
                                     Err(e) => {
                                         this.state.set(SseAutoReconnectStreamState::Terminated);
                                         return Poll::Ready(Some(Err(e)));
                                     }
                                 }
                             }
-                            if let Some(data) = sse.data {
-                                match serde_json::from_str::<ServerJsonRpcMessage>(&data) {
-                                    Err(e) => {
-                                        // Downgrade to debug to avoid noisy logs when servers emit
-                                        // non-JSON payloads as message frames. Include last_event_id
-                                        // to aid troubleshooting while keeping default behaviour.
-                                        let last_id = this.last_event_id.as_deref().unwrap_or("");
-                                        tracing::debug!(last_event_id=%last_id, "failed to deserialize server message: {e}");
-                                        continue;
+                            match sse.data.as_deref() {
+                                None | Some("") => {
+                                    // SEP-1699 priming events carry a non-empty event ID with
+                                    // empty data and may close immediately on polling servers;
+                                    // reset the counter so `max_times` does not cut off valid
+                                    // long-running polls, while leaving id-less empty frames
+                                    // counted.
+                                    if sse.id.as_deref().is_some_and(|id| !id.is_empty()) {
+                                        *this.connected_retry_times = 0;
+                                        *this.connected_at = None;
                                     }
-                                    Ok(message) => {
-                                        return Poll::Ready(Some(Ok(message)));
+                                    continue;
+                                }
+                                Some(data) => {
+                                    match serde_json::from_str::<ServerJsonRpcMessage>(data) {
+                                        Err(e) => {
+                                            // Downgrade to debug to avoid noisy logs when servers emit
+                                            // non-JSON payloads as message frames. Include last_event_id
+                                            // to aid troubleshooting while keeping default behaviour.
+                                            let last_id =
+                                                this.last_event_id.as_deref().unwrap_or("");
+                                            tracing::debug!(last_event_id=%last_id, "failed to deserialize server message: {e}");
+                                            continue;
+                                        }
+                                        Ok(message) => {
+                                            *this.connected_retry_times = 0;
+                                            *this.connected_at = None;
+                                            return Poll::Ready(Some(Ok(message)));
+                                        }
                                     }
-                                };
-                            } else {
-                                continue;
+                                }
                             }
                         }
                         Some(Err(e)) => {
@@ -1121,6 +1138,8 @@ mod tests {
     enum ScriptedReconnectReply {
         Empty,
         PrimingEvent,
+        IdlessEmptyFrame,
+        MalformedFrame,
         Notification,
         QuietThenClose(Duration),
         ImmediateStreamError,
@@ -1150,6 +1169,15 @@ mod tests {
                 ScriptedReconnectReply::PrimingEvent => {
                     let mut sse = Sse::default().data("");
                     sse.id = Some(format!("prime-{idx}"));
+                    futures::stream::iter([Ok(sse)]).boxed()
+                }
+                ScriptedReconnectReply::IdlessEmptyFrame => {
+                    let sse = Sse::default().data("");
+                    futures::stream::iter([Ok(sse)]).boxed()
+                }
+                ScriptedReconnectReply::MalformedFrame => {
+                    let mut sse = Sse::default().data("not-json");
+                    sse.id = Some(format!("bad-{idx}"));
                     futures::stream::iter([Ok(sse)]).boxed()
                 }
                 ScriptedReconnectReply::Notification => {
@@ -1427,5 +1455,44 @@ mod tests {
             .map(|at| *at - start)
             .collect();
         assert_eq!(offsets, [100, 300].map(Duration::from_millis));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn malformed_and_idless_empty_frames_do_not_reset_retry_count() {
+        let mut initial = Sse::default().data("");
+        initial.id = Some("1".into());
+        let reconnects = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stream = SseAutoReconnectStream::new_after_event_id(
+            futures::stream::iter([Ok(initial)]).boxed(),
+            ScriptedReconnect {
+                replies: std::collections::VecDeque::from([
+                    ScriptedReconnectReply::MalformedFrame,
+                    ScriptedReconnectReply::IdlessEmptyFrame,
+                    ScriptedReconnectReply::MalformedFrame,
+                ]),
+                reconnects: reconnects.clone(),
+            },
+            Arc::new(ExponentialBackoff {
+                max_times: Some(3),
+                base_duration: Duration::from_millis(100),
+                max_delay: None,
+            }),
+        );
+        let mut stream = std::pin::pin!(stream);
+        let start = tokio::time::Instant::now();
+
+        assert!(stream.next().await.is_none());
+
+        let offsets: Vec<_> = reconnects
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|at| *at - start)
+            .collect();
+        assert_eq!(
+            offsets,
+            [100, 300, 700].map(Duration::from_millis),
+            "malformed non-JSON frames and id-less empty frames must not reset retry_times"
+        );
     }
 }
