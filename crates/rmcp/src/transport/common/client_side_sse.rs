@@ -308,6 +308,35 @@ pub(crate) trait SseStreamReconnect {
     }
 }
 
+/// How long a reconnected SSE stream must stay open without delivering an event
+/// before its reconnect retry counter is reset.
+const RETRY_RESET_AFTER: Duration = Duration::from_secs(1);
+
+fn next_retry_after_connected_close(
+    retry_policy: &dyn SseRetryPolicy,
+    server_retry_interval: Option<Duration>,
+    connected_retry_times: &mut usize,
+    connected_at: &mut Option<tokio::time::Instant>,
+) -> Option<(Duration, usize)> {
+    if connected_at
+        .take()
+        .is_some_and(|at| at.elapsed() >= RETRY_RESET_AFTER)
+    {
+        *connected_retry_times = 0;
+    }
+    let retry_times = *connected_retry_times;
+    let interval = retry_policy.retry(retry_times).map(|interval| {
+        if retry_times == 0 {
+            server_retry_interval.unwrap_or(interval)
+        } else {
+            server_retry_interval
+                .map(|server_retry| server_retry.max(interval))
+                .unwrap_or(interval)
+        }
+    })?;
+    Some((interval, retry_times))
+}
+
 pin_project_lite::pin_project! {
     pub(crate) struct SseAutoReconnectStream<R>
     where R: SseStreamReconnect
@@ -316,6 +345,8 @@ pin_project_lite::pin_project! {
         reconnect_only_after_event_id: bool,
         last_event_id: Option<String>,
         server_retry_interval: Option<Duration>,
+        connected_retry_times: usize,
+        connected_at: Option<tokio::time::Instant>,
         connector: R,
         #[pin]
         state: SseAutoReconnectStreamState<R::Future>,
@@ -333,6 +364,8 @@ impl<R: SseStreamReconnect> SseAutoReconnectStream<R> {
             reconnect_only_after_event_id: false,
             last_event_id: None,
             server_retry_interval: None,
+            connected_retry_times: 0,
+            connected_at: None,
             connector,
             state: SseAutoReconnectStreamState::Connected { stream },
         }
@@ -348,6 +381,8 @@ impl<R: SseStreamReconnect> SseAutoReconnectStream<R> {
             reconnect_only_after_event_id: true,
             last_event_id: None,
             server_retry_interval: None,
+            connected_retry_times: 0,
+            connected_at: None,
             connector,
             state: SseAutoReconnectStreamState::Connected { stream },
         }
@@ -362,6 +397,8 @@ impl<E: std::error::Error + Send> SseAutoReconnectStream<NeverReconnect<E>> {
             reconnect_only_after_event_id: false,
             last_event_id: None,
             server_retry_interval: None,
+            connected_retry_times: 0,
+            connected_at: None,
             connector: NeverReconnect {
                 error: Some(error_when_reconnect),
             },
@@ -423,29 +460,48 @@ where
                                 matches!(sse.event.as_deref(), None | Some("") | Some("message"));
                             if !is_message_event {
                                 match this.connector.handle_control_event(&sse) {
-                                    Ok(()) => continue,
+                                    Ok(()) => {
+                                        *this.connected_retry_times = 0;
+                                        *this.connected_at = None;
+                                        continue;
+                                    }
                                     Err(e) => {
                                         this.state.set(SseAutoReconnectStreamState::Terminated);
                                         return Poll::Ready(Some(Err(e)));
                                     }
                                 }
                             }
-                            if let Some(data) = sse.data {
-                                match serde_json::from_str::<ServerJsonRpcMessage>(&data) {
-                                    Err(e) => {
-                                        // Downgrade to debug to avoid noisy logs when servers emit
-                                        // non-JSON payloads as message frames. Include last_event_id
-                                        // to aid troubleshooting while keeping default behaviour.
-                                        let last_id = this.last_event_id.as_deref().unwrap_or("");
-                                        tracing::debug!(last_event_id=%last_id, "failed to deserialize server message: {e}");
-                                        continue;
+                            match sse.data.as_deref() {
+                                None | Some("") => {
+                                    // SEP-1699 priming events carry a non-empty event ID with
+                                    // empty data and may close immediately on polling servers;
+                                    // reset the counter so `max_times` does not cut off valid
+                                    // long-running polls, while leaving id-less empty frames
+                                    // counted.
+                                    if sse.id.as_deref().is_some_and(|id| !id.is_empty()) {
+                                        *this.connected_retry_times = 0;
+                                        *this.connected_at = None;
                                     }
-                                    Ok(message) => {
-                                        return Poll::Ready(Some(Ok(message)));
+                                    continue;
+                                }
+                                Some(data) => {
+                                    match serde_json::from_str::<ServerJsonRpcMessage>(data) {
+                                        Err(e) => {
+                                            // Downgrade to debug to avoid noisy logs when servers emit
+                                            // non-JSON payloads as message frames. Include last_event_id
+                                            // to aid troubleshooting while keeping default behaviour.
+                                            let last_id =
+                                                this.last_event_id.as_deref().unwrap_or("");
+                                            tracing::debug!(last_event_id=%last_id, "failed to deserialize server message: {e}");
+                                            continue;
+                                        }
+                                        Ok(message) => {
+                                            *this.connected_retry_times = 0;
+                                            *this.connected_at = None;
+                                            return Poll::Ready(Some(Ok(message)));
+                                        }
                                     }
-                                };
-                            } else {
-                                continue;
+                                }
                             }
                         }
                         Some(Err(e)) => {
@@ -463,18 +519,20 @@ where
                             }
                             this.connector
                                 .handle_stream_error(&e, this.last_event_id.as_deref());
-                            let interval = this
-                                .retry_policy
-                                .retry(0)
-                                .map(|interval| this.server_retry_interval.unwrap_or(interval));
-                            if let Some(interval) = interval {
+                            if let Some((interval, retry_times)) = next_retry_after_connected_close(
+                                this.retry_policy.as_ref(),
+                                *this.server_retry_interval,
+                                this.connected_retry_times,
+                                this.connected_at,
+                            ) {
                                 tracing::debug!(
                                     ?interval,
+                                    retry_times,
                                     "sse stream errored, waiting before reconnecting"
                                 );
                                 SseAutoReconnectStreamState::WaitingNextRetry {
                                     sleep: tokio::time::sleep(interval),
-                                    retry_times: 0,
+                                    retry_times,
                                 }
                             } else {
                                 tracing::debug!("sse stream errored, no reconnect policy");
@@ -495,18 +553,20 @@ where
                             // Per SEP-1699, a graceful stream close is
                             // reconnectable.  If the server sent a `retry` field
                             // we MUST wait that long before reconnecting.
-                            let interval = this
-                                .retry_policy
-                                .retry(0)
-                                .map(|interval| this.server_retry_interval.unwrap_or(interval));
-                            if let Some(interval) = interval {
+                            if let Some((interval, retry_times)) = next_retry_after_connected_close(
+                                this.retry_policy.as_ref(),
+                                *this.server_retry_interval,
+                                this.connected_retry_times,
+                                this.connected_at,
+                            ) {
                                 tracing::debug!(
                                     ?interval,
+                                    retry_times,
                                     "sse stream ended gracefully, reconnecting"
                                 );
                                 SseAutoReconnectStreamState::WaitingNextRetry {
                                     sleep: tokio::time::sleep(interval),
-                                    retry_times: 0,
+                                    retry_times,
                                 }
                             } else {
                                 tracing::debug!("sse stream terminated, no reconnect policy");
@@ -523,6 +583,8 @@ where
                     let retry_result = ready!(retrying.poll(cx));
                     match retry_result {
                         Ok(new_stream) => {
+                            *this.connected_retry_times = *retry_times + 1;
+                            *this.connected_at = Some(tokio::time::Instant::now());
                             SseAutoReconnectStreamState::Connected { stream: new_stream }
                         }
                         Err(e) => {
@@ -1071,5 +1133,366 @@ mod tests {
         assert!(stream.next().await.is_none());
         assert_eq!(polls.load(Ordering::Relaxed), 1);
         assert_eq!(attempts.load(Ordering::Relaxed), 0);
+    }
+
+    enum ScriptedReconnectReply {
+        Empty,
+        PrimingEvent,
+        IdlessEmptyFrame,
+        MalformedFrame,
+        Notification,
+        QuietThenClose(Duration),
+        ImmediateStreamError,
+    }
+
+    struct ScriptedReconnect {
+        replies: std::collections::VecDeque<ScriptedReconnectReply>,
+        reconnects: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
+    }
+
+    impl SseStreamReconnect for ScriptedReconnect {
+        type Error = TestReconnectError;
+        type Future = futures::future::Ready<Result<BoxedSseResponse, Self::Error>>;
+
+        fn retry_connection(&mut self, _last_event_id: Option<&str>) -> Self::Future {
+            let mut reconnects = self.reconnects.lock().unwrap();
+            reconnects.push(tokio::time::Instant::now());
+            let idx = reconnects.len();
+            drop(reconnects);
+
+            let reply = self
+                .replies
+                .pop_front()
+                .unwrap_or(ScriptedReconnectReply::Empty);
+            let stream: BoxedSseResponse = match reply {
+                ScriptedReconnectReply::Empty => futures::stream::empty().boxed(),
+                ScriptedReconnectReply::PrimingEvent => {
+                    let mut sse = Sse::default().data("");
+                    sse.id = Some(format!("prime-{idx}"));
+                    futures::stream::iter([Ok(sse)]).boxed()
+                }
+                ScriptedReconnectReply::IdlessEmptyFrame => {
+                    let sse = Sse::default().data("");
+                    futures::stream::iter([Ok(sse)]).boxed()
+                }
+                ScriptedReconnectReply::MalformedFrame => {
+                    let mut sse = Sse::default().data("not-json");
+                    sse.id = Some(format!("bad-{idx}"));
+                    futures::stream::iter([Ok(sse)]).boxed()
+                }
+                ScriptedReconnectReply::Notification => {
+                    let mut sse = Sse::default()
+                        .data(r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#);
+                    sse.id = Some(format!("msg-{idx}"));
+                    futures::stream::iter([Ok(sse)]).boxed()
+                }
+                ScriptedReconnectReply::QuietThenClose(stay_open) => {
+                    futures::stream::once(async move {
+                        tokio::time::sleep(stay_open).await;
+                    })
+                    .filter_map(|_| futures::future::ready(None))
+                    .boxed()
+                }
+                ScriptedReconnectReply::ImmediateStreamError => {
+                    let source = futures::stream::iter([Err::<Bytes, _>(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "connection reset",
+                    ))]);
+                    bounded_sse_stream(source, 1024)
+                }
+            };
+            futures::future::ready(Ok(stream))
+        }
+
+        fn map_fatal_stream_error(&mut self, error: SseError) -> Option<Self::Error> {
+            Some(TestReconnectError::Sse(error))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_reconnects_respect_max_times_and_exponential_backoff() {
+        let mut initial = Sse::default().data("");
+        initial.id = Some("1".into());
+        let reconnects = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stream = SseAutoReconnectStream::new_after_event_id(
+            futures::stream::iter([Ok(initial)]).boxed(),
+            ScriptedReconnect {
+                replies: std::collections::VecDeque::new(),
+                reconnects: reconnects.clone(),
+            },
+            Arc::new(ExponentialBackoff {
+                max_times: Some(3),
+                base_duration: Duration::from_millis(100),
+                max_delay: None,
+            }),
+        );
+        let mut stream = std::pin::pin!(stream);
+        let start = tokio::time::Instant::now();
+
+        assert!(stream.next().await.is_none());
+        assert!(stream.next().await.is_none());
+
+        let offsets: Vec<_> = reconnects
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|at| *at - start)
+            .collect();
+        assert_eq!(
+            offsets,
+            [100, 300, 700].map(Duration::from_millis),
+            "empty 200 reconnects should back off exponentially and stop after max_times"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_reconnects_respect_max_times_with_zero_delay_policy() {
+        let mut initial = Sse::default().data("");
+        initial.id = Some("1".into());
+        let reconnects = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stream = SseAutoReconnectStream::new_after_event_id(
+            futures::stream::iter([Ok(initial)]).boxed(),
+            ScriptedReconnect {
+                replies: std::collections::VecDeque::new(),
+                reconnects: reconnects.clone(),
+            },
+            Arc::new(FixedInterval {
+                max_times: Some(3),
+                duration: Duration::ZERO,
+            }),
+        );
+        let mut stream = std::pin::pin!(stream);
+
+        assert!(stream.next().await.is_none());
+        assert_eq!(reconnects.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_delivering_event_resets_retry_count() {
+        let mut initial = Sse::default().data("");
+        initial.id = Some("1".into());
+        let reconnects = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stream = SseAutoReconnectStream::new_after_event_id(
+            futures::stream::iter([Ok(initial)]).boxed(),
+            ScriptedReconnect {
+                replies: std::collections::VecDeque::from([
+                    ScriptedReconnectReply::Empty,
+                    ScriptedReconnectReply::Notification,
+                    ScriptedReconnectReply::Empty,
+                    ScriptedReconnectReply::Empty,
+                ]),
+                reconnects: reconnects.clone(),
+            },
+            Arc::new(ExponentialBackoff {
+                max_times: Some(2),
+                base_duration: Duration::from_millis(100),
+                max_delay: None,
+            }),
+        );
+        let mut stream = std::pin::pin!(stream);
+        let start = tokio::time::Instant::now();
+
+        assert!(matches!(stream.next().await, Some(Ok(_))));
+        assert!(stream.next().await.is_none());
+
+        let offsets: Vec<_> = reconnects
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|at| *at - start)
+            .collect();
+        assert_eq!(
+            offsets,
+            [100, 300, 400, 600].map(Duration::from_millis),
+            "delivering an event should reset both retry_times and backoff"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn priming_event_resets_retry_count_on_polling_server() {
+        let mut initial = Sse::default().data("");
+        initial.id = Some("1".into());
+        let reconnects = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stream = SseAutoReconnectStream::new_after_event_id(
+            futures::stream::iter([Ok(initial)]).boxed(),
+            ScriptedReconnect {
+                replies: std::collections::VecDeque::from([
+                    ScriptedReconnectReply::PrimingEvent,
+                    ScriptedReconnectReply::PrimingEvent,
+                    ScriptedReconnectReply::PrimingEvent,
+                    ScriptedReconnectReply::Notification,
+                ]),
+                reconnects: reconnects.clone(),
+            },
+            Arc::new(ExponentialBackoff {
+                max_times: Some(2),
+                base_duration: Duration::from_millis(100),
+                max_delay: None,
+            }),
+        );
+        let mut stream = std::pin::pin!(stream);
+        let start = tokio::time::Instant::now();
+
+        assert!(matches!(stream.next().await, Some(Ok(_))));
+
+        let offsets: Vec<_> = reconnects
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|at| *at - start)
+            .collect();
+        assert_eq!(
+            offsets,
+            [100, 200, 300, 400].map(Duration::from_millis),
+            "SEP-1699 priming events should reset the retry counter"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quiet_stream_staying_open_past_grace_period_resets_retry_count() {
+        let reconnects = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stream = SseAutoReconnectStream::new(
+            futures::stream::empty().boxed(),
+            ScriptedReconnect {
+                replies: std::collections::VecDeque::from([
+                    ScriptedReconnectReply::Empty,
+                    ScriptedReconnectReply::QuietThenClose(Duration::from_secs(2)),
+                    ScriptedReconnectReply::Notification,
+                ]),
+                reconnects: reconnects.clone(),
+            },
+            Arc::new(ExponentialBackoff {
+                max_times: Some(2),
+                base_duration: Duration::from_millis(100),
+                max_delay: None,
+            }),
+        );
+        let mut stream = std::pin::pin!(stream);
+        let start = tokio::time::Instant::now();
+
+        assert!(matches!(stream.next().await, Some(Ok(_))));
+
+        let offsets: Vec<_> = reconnects
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|at| *at - start)
+            .collect();
+        assert_eq!(
+            offsets,
+            [100, 300, 2400].map(Duration::from_millis),
+            "a quiet stream that stays open past RETRY_RESET_AFTER should reset retry_times"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_reconnect_after_server_retry_interval_still_backs_off() {
+        let mut initial = Sse::default().data("");
+        initial.id = Some("1".into());
+        initial.retry = Some(50);
+        let reconnects = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stream = SseAutoReconnectStream::new_after_event_id(
+            futures::stream::iter([Ok(initial)]).boxed(),
+            ScriptedReconnect {
+                replies: std::collections::VecDeque::new(),
+                reconnects: reconnects.clone(),
+            },
+            Arc::new(ExponentialBackoff {
+                max_times: Some(3),
+                base_duration: Duration::from_millis(100),
+                max_delay: None,
+            }),
+        );
+        let mut stream = std::pin::pin!(stream);
+        let start = tokio::time::Instant::now();
+
+        assert!(stream.next().await.is_none());
+
+        let offsets: Vec<_> = reconnects
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|at| *at - start)
+            .collect();
+        assert_eq!(
+            offsets,
+            [50, 250, 650].map(Duration::from_millis),
+            "first reconnect honors server retry interval; subsequent empty reconnects back off"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnected_stream_immediate_error_counts_against_max_times() {
+        let reconnects = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stream = SseAutoReconnectStream::new(
+            futures::stream::empty().boxed(),
+            ScriptedReconnect {
+                replies: std::collections::VecDeque::from([
+                    ScriptedReconnectReply::ImmediateStreamError,
+                    ScriptedReconnectReply::ImmediateStreamError,
+                ]),
+                reconnects: reconnects.clone(),
+            },
+            Arc::new(ExponentialBackoff {
+                max_times: Some(2),
+                base_duration: Duration::from_millis(100),
+                max_delay: None,
+            }),
+        );
+        let mut stream = std::pin::pin!(stream);
+        let start = tokio::time::Instant::now();
+
+        assert!(matches!(
+            stream.next().await,
+            Some(Err(TestReconnectError::Sse(_)))
+        ));
+        assert!(stream.next().await.is_none());
+
+        let offsets: Vec<_> = reconnects
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|at| *at - start)
+            .collect();
+        assert_eq!(offsets, [100, 300].map(Duration::from_millis));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn malformed_and_idless_empty_frames_do_not_reset_retry_count() {
+        let mut initial = Sse::default().data("");
+        initial.id = Some("1".into());
+        let reconnects = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stream = SseAutoReconnectStream::new_after_event_id(
+            futures::stream::iter([Ok(initial)]).boxed(),
+            ScriptedReconnect {
+                replies: std::collections::VecDeque::from([
+                    ScriptedReconnectReply::MalformedFrame,
+                    ScriptedReconnectReply::IdlessEmptyFrame,
+                    ScriptedReconnectReply::MalformedFrame,
+                ]),
+                reconnects: reconnects.clone(),
+            },
+            Arc::new(ExponentialBackoff {
+                max_times: Some(3),
+                base_duration: Duration::from_millis(100),
+                max_delay: None,
+            }),
+        );
+        let mut stream = std::pin::pin!(stream);
+        let start = tokio::time::Instant::now();
+
+        assert!(stream.next().await.is_none());
+
+        let offsets: Vec<_> = reconnects
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|at| *at - start)
+            .collect();
+        assert_eq!(
+            offsets,
+            [100, 300, 700].map(Duration::from_millis),
+            "malformed non-JSON frames and id-less empty frames must not reset retry_times"
+        );
     }
 }
