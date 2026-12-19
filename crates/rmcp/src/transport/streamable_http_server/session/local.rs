@@ -282,7 +282,8 @@ struct CachedTx {
     tx: Sender<ServerSseMessage>,
     /// Sends the stream's channel had no room for. The worker must never wait on a stream, so a
     /// client that stops reading one stream cannot hold up the rest of the session. The sender
-    /// of a queued message waits for its [`Delivery`] instead.
+    /// of a queued message waits for its [`Delivery`] instead. The queue has no cap of its own:
+    /// it holds the sends that are in flight, each one owned by a sender that is waiting.
     pending: VecDeque<Queued>,
     cache: VecDeque<ServerSseMessage>,
     http_request_id: Option<HttpRequestId>,
@@ -781,11 +782,15 @@ impl LocalSessionWorker {
                 Outgoing::Priming(retry) => cached_tx.send_priming(retry).await,
                 Outgoing::Nothing => Ok(()),
             };
-            if result.is_ok() {
-                match after {
-                    AfterSend::Nothing => {}
-                    AfterSend::CompleteRequest(id) => self.complete_request_wise_channel(id),
-                    AfterSend::CloseStream(key) => self.close_stream(key),
+            match after {
+                AfterSend::Nothing => {}
+                // The request ends with its final response, also when that response could not
+                // be stored: its sender is told, and the stream must not stay open.
+                AfterSend::CompleteRequest(id) => self.complete_request_wise_channel(id),
+                AfterSend::CloseStream(key) => {
+                    if result.is_ok() {
+                        self.close_stream(key);
+                    }
                 }
             }
             let _ = done.send(result);
@@ -1709,6 +1714,66 @@ mod completed_channel_resume_tests {
             events.push(msg);
         }
         events
+    }
+
+    struct FailingStore(std::sync::atomic::AtomicBool);
+
+    #[async_trait::async_trait]
+    impl EventStore for FailingStore {
+        async fn store_event(
+            &self,
+            _stream_id: &str,
+            _event: &ServerSseMessage,
+        ) -> Result<crate::transport::streamable_http_server::session::EventId, EventStoreError>
+        {
+            if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                Err("event store is down".into())
+            } else {
+                Ok("stored".to_owned())
+            }
+        }
+
+        async fn replay_events_after(
+            &self,
+            _last_event_id: &str,
+        ) -> Result<crate::transport::streamable_http_server::session::EventStream, EventStoreError>
+        {
+            Err("not used".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn final_response_that_cannot_be_stored_still_completes_its_request() {
+        let store = Arc::new(FailingStore(std::sync::atomic::AtomicBool::new(false)));
+        let (_handle, mut worker) = create_local_session_with_event_store(
+            "test-session",
+            SessionConfig::default(),
+            Some(store.clone()),
+        );
+        let receiver = worker.establish_request_wise_channel().await.unwrap();
+        let http_request_id = receiver.http_request_id.unwrap();
+        let req_id = RequestId::Number(2);
+        worker.register_resource(ResourceKey::McpRequestId(req_id.clone()), http_request_id);
+
+        store.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        let delivery = worker
+            .handle_server_message(ServerJsonRpcMessage::response(
+                ServerResult::EmptyResult(EmptyResult {}),
+                req_id,
+            ))
+            .await
+            .unwrap();
+        // The sender is told that the response was not sent.
+        assert!(delivery.await.unwrap().is_err());
+
+        // The request still ends: its stream must not stay open with nothing left to send.
+        assert!(worker.resource_router.is_empty());
+        assert!(
+            worker
+                .tx_router
+                .get(&http_request_id)
+                .is_some_and(|ch| ch.completed_at.is_some())
+        );
     }
 
     #[tokio::test]
