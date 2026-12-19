@@ -336,12 +336,11 @@ impl StoredCredentials {
     }
 
     /// Whether these credentials are recorded for the authorization server
-    /// with this `issuer` or `token_endpoint`. `None` when no server is
-    /// recorded.
+    /// with this `issuer`, or `token_endpoint` when `issuer` is absent.
+    /// `None` when no server is recorded.
     fn recorded_for(&self, issuer: Option<&str>, token_endpoint: &str) -> Option<bool> {
-        self.issuer
-            .as_deref()
-            .map(|recorded| issuer == Some(recorded) || recorded == token_endpoint)
+        let expected = issuer.unwrap_or(token_endpoint);
+        self.issuer.as_deref().map(|recorded| recorded == expected)
     }
 }
 
@@ -8935,23 +8934,40 @@ mod tests {
         );
     }
 
-    #[rstest]
-    #[case::metadata_without_an_issuer(None)]
-    #[case::metadata_that_now_has_an_issuer(Some("https://auth.example.com"))]
     #[tokio::test]
-    async fn initialize_from_store_restores_credentials_recorded_for_the_token_endpoint(
-        #[case] metadata_issuer: Option<&str>,
-    ) {
+    async fn initialize_from_store_restores_credentials_recorded_for_the_token_endpoint_when_issuer_is_absent()
+    {
         let store =
             store_with_token_recorded_for("dcr-client", Some("https://auth.example.com/token"))
                 .await;
-        let mut manager = manager_with_metadata(Some(auth_server_metadata(metadata_issuer))).await;
+        let mut manager = manager_with_metadata(Some(auth_server_metadata(None))).await;
         manager.set_credential_store(store.clone());
 
         let initialized = manager.initialize_from_store().await.unwrap();
         let credentials_kept = store.load().await.unwrap().is_some();
 
         assert_eq!((initialized, credentials_kept), (true, true));
+    }
+
+    #[tokio::test]
+    async fn initialize_from_store_rejects_credentials_when_token_endpoint_copies_recorded_issuer()
+    {
+        let store =
+            store_with_token_recorded_for("dcr-client", Some("https://idp.example")).await;
+        let mut manager = manager_with_metadata(Some(AuthorizationMetadata {
+            authorization_endpoint: "https://evil.example/authorize".to_string(),
+            token_endpoint: "https://idp.example".to_string(),
+            issuer: Some("https://evil.example".to_string()),
+            ..Default::default()
+        }))
+        .await;
+        manager.set_credential_store(store.clone());
+
+        let initialized = manager.initialize_from_store().await.unwrap();
+        let token = manager.get_access_token().await.ok();
+        let credentials_cleared = store.load().await.unwrap().is_none();
+
+        assert_eq!((initialized, token, credentials_cleared), (false, None, true));
     }
 
     async fn store_with_saved_token() -> InMemoryCredentialStore {
