@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use thiserror::Error;
 use tokio::{
     sync::{
@@ -245,8 +245,46 @@ use super::{
     EventStore, EventStoreError, RestoreOutcome, ServerSseMessage, SessionManager, StreamId,
 };
 
+/// Resolves once a queued message has left its stream's queue, with the outcome.
+type Delivery = oneshot::Receiver<Result<(), SessionError>>;
+
+/// What a stream is asked to send.
+enum Outgoing {
+    Message(Box<ServerJsonRpcMessage>),
+    Priming(Duration),
+    /// Nothing to send; only the [`AfterSend`] step, in order with the messages before it.
+    Nothing,
+}
+
+/// A step to take once an [`Outgoing`] has been sent.
+enum AfterSend {
+    Nothing,
+    /// The message was the final response of its request.
+    CompleteRequest(HttpRequestId),
+    /// Drop the sender so the stream ends.
+    CloseStream(StreamKey),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamKey {
+    Request(HttpRequestId),
+    Common,
+}
+
+/// A send that is waiting for room on a stream whose client is not reading it.
+struct Queued {
+    outgoing: Outgoing,
+    after: AfterSend,
+    done: oneshot::Sender<Result<(), SessionError>>,
+}
+
 struct CachedTx {
     tx: Sender<ServerSseMessage>,
+    /// Sends the stream's channel had no room for. The worker must never wait on a stream, so a
+    /// client that stops reading one stream cannot hold up the rest of the session. The sender
+    /// of a queued message waits for its [`Delivery`] instead. The queue has no cap of its own:
+    /// it holds the sends that are in flight, each one owned by a sender that is waiting.
+    pending: VecDeque<Queued>,
     cache: VecDeque<ServerSseMessage>,
     http_request_id: Option<HttpRequestId>,
     capacity: usize,
@@ -264,6 +302,7 @@ impl CachedTx {
         event_store: Option<Arc<dyn EventStore>>,
     ) -> Self {
         Self {
+            pending: VecDeque::new(),
             cache: VecDeque::with_capacity(tx.capacity()),
             capacity: tx.capacity(),
             tx,
@@ -282,6 +321,11 @@ impl CachedTx {
         // is not cached. Events start at 1, so `Last-Event-ID: 0` always
         // means that no event has been read yet.
         Self::new(tx, None, 1, format!("{session_id}:common"), event_store)
+    }
+
+    /// Whether a send gets through now: the channel has room, or has no receiver left.
+    fn has_room(&self) -> bool {
+        self.tx.is_closed() || self.tx.capacity() > 0
     }
 
     fn next_event_id(&self) -> EventId {
@@ -685,25 +729,139 @@ impl LocalSessionWorker {
             }
         }
     }
+    fn cached_tx_mut(&mut self, key: StreamKey) -> Option<&mut CachedTx> {
+        match key {
+            StreamKey::Request(id) => self.tx_router.get_mut(&id).map(|rw| &mut rw.tx),
+            StreamKey::Common => Some(&mut self.common),
+        }
+    }
+    /// Queues a send for a stream, behind everything already waiting for it.
+    fn queue(
+        &mut self,
+        key: StreamKey,
+        outgoing: Outgoing,
+        after: AfterSend,
+    ) -> Result<Delivery, SessionError> {
+        let cached_tx = self
+            .cached_tx_mut(key)
+            .ok_or(SessionError::ChannelClosed(match key {
+                StreamKey::Request(id) => Some(id),
+                StreamKey::Common => None,
+            }))?;
+        let (done, delivery) = oneshot::channel();
+        cached_tx.pending.push_back(Queued {
+            outgoing,
+            after,
+            done,
+        });
+        Ok(delivery)
+    }
+    /// Sends the queued messages of a stream for as long as it has room.
+    async fn flush(&mut self, key: StreamKey) {
+        loop {
+            let Some(cached_tx) = self.cached_tx_mut(key) else {
+                return;
+            };
+            let Some(front) = cached_tx.pending.front() else {
+                return;
+            };
+            // Ending a stream sends nothing, so it needs no room.
+            if !matches!(front.outgoing, Outgoing::Nothing) && !cached_tx.has_room() {
+                return;
+            }
+            let Some(Queued {
+                outgoing,
+                after,
+                done,
+            }) = cached_tx.pending.pop_front()
+            else {
+                return;
+            };
+            let result = match outgoing {
+                Outgoing::Message(message) => cached_tx.send(*message).await,
+                Outgoing::Priming(retry) => cached_tx.send_priming(retry).await,
+                Outgoing::Nothing => Ok(()),
+            };
+            match after {
+                AfterSend::Nothing => {}
+                // The request ends with its final response, also when that response could not
+                // be stored: its sender is told, and the stream must not stay open.
+                AfterSend::CompleteRequest(id) => self.complete_request_wise_channel(id),
+                AfterSend::CloseStream(key) => {
+                    if result.is_ok() {
+                        self.close_stream(key);
+                    }
+                }
+            }
+            let _ = done.send(result);
+        }
+    }
+    /// Ends a stream by dropping its sender.
+    fn close_stream(&mut self, key: StreamKey) {
+        tracing::debug!(?key, "closed SSE stream for server-initiated disconnection");
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        match key {
+            StreamKey::Request(id) => {
+                if let Some(request_wise) = self.tx_router.get_mut(&id) {
+                    request_wise.tx.tx = tx;
+                }
+            }
+            StreamKey::Common => {
+                self.common.tx = tx;
+                // Also close all shadow streams
+                self.shadow_txs.clear();
+            }
+        }
+    }
+    /// Resolves with the first stream that has queued sends and room for them.
+    async fn wait_for_room(
+        tx_router: &HashMap<HttpRequestId, HttpRequestWise>,
+        common: &CachedTx,
+    ) -> StreamKey {
+        async fn room(cached_tx: &CachedTx, key: StreamKey) -> StreamKey {
+            // A closed channel resolves at once as well. Only the worker sends on the
+            // channel, so the room is still there when the permit is dropped.
+            let _ = cached_tx.tx.reserve().await;
+            key
+        }
+        let mut waiting = FuturesUnordered::new();
+        for (id, request_wise) in tx_router {
+            if !request_wise.tx.pending.is_empty() {
+                waiting.push(room(&request_wise.tx, StreamKey::Request(*id)));
+            }
+        }
+        if !common.pending.is_empty() {
+            waiting.push(room(common, StreamKey::Common));
+        }
+        match waiting.next().await {
+            Some(key) => key,
+            None => std::future::pending().await,
+        }
+    }
+    /// Routes a message of the service to its stream. The message is sent as soon as the stream
+    /// has room for it. The returned [`Delivery`] resolves then, so the sender can wait for it
+    /// without the session worker waiting too.
     async fn handle_server_message(
         &mut self,
         message: ServerJsonRpcMessage,
-    ) -> Result<(), SessionError> {
-        let outbound_channel = self.resolve_outbound_channel(&message);
-        match outbound_channel {
+    ) -> Result<Delivery, SessionError> {
+        let (key, after) = match self.resolve_outbound_channel(&message) {
             OutboundChannel::RequestWise { id, close } => {
-                if let Some(request_wise) = self.tx_router.get_mut(&id) {
-                    request_wise.tx.send(message).await?;
-                    if close {
-                        self.complete_request_wise_channel(id);
-                    }
-                } else {
+                if !self.tx_router.contains_key(&id) {
                     return Err(SessionError::ChannelClosed(Some(id)));
                 }
+                let after = if close {
+                    AfterSend::CompleteRequest(id)
+                } else {
+                    AfterSend::Nothing
+                };
+                (StreamKey::Request(id), after)
             }
-            OutboundChannel::Common => self.common.send(message).await?,
-        }
-        Ok(())
+            OutboundChannel::Common => (StreamKey::Common, AfterSend::Nothing),
+        };
+        let delivery = self.queue(key, Outgoing::Message(Box::new(message)), after)?;
+        self.flush(key).await;
+        Ok(delivery)
     }
     async fn resume(
         &mut self,
@@ -805,53 +963,32 @@ impl LocalSessionWorker {
         })
     }
 
+    /// Ends a stream after the messages queued for it, with a priming event first if
+    /// `retry_interval` is set. The returned [`Delivery`] resolves once the stream is closed.
     async fn close_sse_stream(
         &mut self,
         http_request_id: Option<HttpRequestId>,
         retry_interval: Option<Duration>,
-    ) -> Result<(), SessionError> {
-        match http_request_id {
+    ) -> Result<Delivery, SessionError> {
+        let key = match http_request_id {
             // Close a request-wise stream
             Some(id) => {
-                let request_wise = self
-                    .tx_router
-                    .get_mut(&id)
+                self.tx_router
+                    .get(&id)
                     .filter(|rw| rw.completed_at.is_none())
                     .ok_or(SessionError::ChannelClosed(Some(id)))?;
-
-                // Send priming event if retry interval is specified
-                if let Some(interval) = retry_interval {
-                    request_wise.tx.send_priming(interval).await?;
-                }
-
-                // Close the stream by dropping the sender
-                let (tx, _rx) = tokio::sync::mpsc::channel(1);
-                request_wise.tx.tx = tx;
-
-                tracing::debug!(
-                    http_request_id = id,
-                    "closed SSE stream for server-initiated disconnection"
-                );
-                Ok(())
+                StreamKey::Request(id)
             }
             // Close the standalone (common) stream
-            None => {
-                // Send priming event if retry interval is specified
-                if let Some(interval) = retry_interval {
-                    self.common.send_priming(interval).await?;
-                }
-
-                // Close the stream by dropping the sender
-                let (tx, _rx) = tokio::sync::mpsc::channel(1);
-                self.common.tx = tx;
-
-                // Also close all shadow streams
-                self.shadow_txs.clear();
-
-                tracing::debug!("closed standalone SSE stream for server-initiated disconnection");
-                Ok(())
-            }
-        }
+            None => StreamKey::Common,
+        };
+        let outgoing = match retry_interval {
+            Some(interval) => Outgoing::Priming(interval),
+            None => Outgoing::Nothing,
+        };
+        let delivery = self.queue(key, outgoing, AfterSend::CloseStream(key))?;
+        self.flush(key).await;
+        Ok(delivery)
     }
 }
 
@@ -1130,6 +1267,7 @@ impl Worker for LocalSessionWorker {
         enum InnerEvent {
             FromHttpService(SessionEvent),
             FromHandler(WorkerSendRequest<LocalSessionWorker>),
+            StreamReady(StreamKey),
         }
         let init_timeout = self.session_config.init_timeout.unwrap_or(Duration::MAX);
         let evt = tokio::select! {
@@ -1177,6 +1315,8 @@ impl Worker for LocalSessionWorker {
         // cancelled `closing`, so the check ends the worker before it takes any event.
         self.ready.cancel();
         let mut idle_deadline = self.next_idle_deadline();
+        // Answers to the sends of the service that wait for room on a stream.
+        let mut deliveries: FuturesUnordered<BoxFuture<'static, ()>> = FuturesUnordered::new();
         loop {
             if closing.is_cancelled() {
                 return Err(WorkerQuitReason::TransportClosed);
@@ -1193,6 +1333,12 @@ impl Worker for LocalSessionWorker {
                 },
                 from_handler = context.recv_from_handler() => {
                     InnerEvent::FromHandler(from_handler?)
+                }
+                key = Self::wait_for_room(&self.tx_router, &self.common) => {
+                    InnerEvent::StreamReady(key)
+                }
+                Some(()) = deliveries.next() => {
+                    continue;
                 }
                 _ = ct.cancelled() => {
                     return Err(WorkerQuitReason::Cancelled)
@@ -1242,20 +1388,42 @@ impl Worker for LocalSessionWorker {
                             // no need to unregister resource
                         }
                     };
-                    // A send blocked on a full response stream must not hold up a close.
+                    // The message waits for room on its stream without the worker waiting for
+                    // it: only the sender is answered later.
                     let Some(handle_result) = closing
                         .run_until_cancelled(self.handle_server_message(message))
                         .await
                     else {
                         return Err(WorkerQuitReason::TransportClosed);
                     };
-                    let handle_result =
-                        handle_result.map_err(LocalSessionWorkerError::FailToHandleMessage);
-                    let _ = responder.send(handle_result).inspect_err(|error| {
-                        tracing::warn!(?error, "failed to send message to http service handler");
-                    });
-                    if let Some(to_unregister) = to_unregister {
-                        self.unregister_resource(&to_unregister);
+                    match handle_result {
+                        Ok(delivery) => deliveries.push(Box::pin(async move {
+                            let result = delivery
+                                .await
+                                .unwrap_or(Err(SessionError::ChannelClosed(None)))
+                                .map_err(LocalSessionWorkerError::FailToHandleMessage);
+                            let _ = responder.send(result).inspect_err(|error| {
+                                tracing::warn!(
+                                    ?error,
+                                    "failed to send message to http service handler"
+                                );
+                            });
+                        })),
+                        Err(error) => {
+                            let _ = responder
+                                .send(Err(LocalSessionWorkerError::FailToHandleMessage(error)))
+                                .inspect_err(|error| {
+                                    tracing::warn!(
+                                        ?error,
+                                        "failed to send message to http service handler"
+                                    );
+                                });
+                            // Nothing was queued: a response that found no stream still ends
+                            // its request. A queued final response ends it once it is sent.
+                            if let Some(to_unregister) = to_unregister {
+                                self.unregister_resource(&to_unregister);
+                            }
+                        }
                     }
                 }
                 InnerEvent::FromHttpService(SessionEvent::ClientMessage {
@@ -1329,15 +1497,31 @@ impl Worker for LocalSessionWorker {
                     retry_interval,
                     responder,
                 }) => {
-                    // The priming event of a disconnect can block on a full stream that the
-                    // client does not read.
+                    // The priming event of a disconnect can wait on a full stream that the
+                    // client does not read. Only the caller waits for it.
                     let Some(handle_result) = closing
                         .run_until_cancelled(self.close_sse_stream(http_request_id, retry_interval))
                         .await
                     else {
                         return Err(WorkerQuitReason::TransportClosed);
                     };
-                    let _ = responder.send(handle_result);
+                    match handle_result {
+                        Ok(delivery) => deliveries.push(Box::pin(async move {
+                            let result = delivery
+                                .await
+                                .unwrap_or(Err(SessionError::ChannelClosed(None)));
+                            let _ = responder.send(result);
+                        })),
+                        Err(error) => {
+                            let _ = responder.send(Err(error));
+                        }
+                    }
+                }
+                InnerEvent::StreamReady(key) => {
+                    let flushed = closing.run_until_cancelled(self.flush(key)).await;
+                    if flushed.is_none() {
+                        return Err(WorkerQuitReason::TransportClosed);
+                    }
                 }
                 _ => {
                     // ignore
@@ -1530,6 +1714,66 @@ mod completed_channel_resume_tests {
             events.push(msg);
         }
         events
+    }
+
+    struct FailingStore(std::sync::atomic::AtomicBool);
+
+    #[async_trait::async_trait]
+    impl EventStore for FailingStore {
+        async fn store_event(
+            &self,
+            _stream_id: &str,
+            _event: &ServerSseMessage,
+        ) -> Result<crate::transport::streamable_http_server::session::EventId, EventStoreError>
+        {
+            if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                Err("event store is down".into())
+            } else {
+                Ok("stored".to_owned())
+            }
+        }
+
+        async fn replay_events_after(
+            &self,
+            _last_event_id: &str,
+        ) -> Result<crate::transport::streamable_http_server::session::EventStream, EventStoreError>
+        {
+            Err("not used".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn final_response_that_cannot_be_stored_still_completes_its_request() {
+        let store = Arc::new(FailingStore(std::sync::atomic::AtomicBool::new(false)));
+        let (_handle, mut worker) = create_local_session_with_event_store(
+            "test-session",
+            SessionConfig::default(),
+            Some(store.clone()),
+        );
+        let receiver = worker.establish_request_wise_channel().await.unwrap();
+        let http_request_id = receiver.http_request_id.unwrap();
+        let req_id = RequestId::Number(2);
+        worker.register_resource(ResourceKey::McpRequestId(req_id.clone()), http_request_id);
+
+        store.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        let delivery = worker
+            .handle_server_message(ServerJsonRpcMessage::response(
+                ServerResult::EmptyResult(EmptyResult {}),
+                req_id,
+            ))
+            .await
+            .unwrap();
+        // The sender is told that the response was not sent.
+        assert!(delivery.await.unwrap().is_err());
+
+        // The request still ends: its stream must not stay open with nothing left to send.
+        assert!(worker.resource_router.is_empty());
+        assert!(
+            worker
+                .tx_router
+                .get(&http_request_id)
+                .is_some_and(|ch| ch.completed_at.is_some())
+        );
     }
 
     #[tokio::test]
@@ -1839,6 +2083,106 @@ mod completed_channel_resume_tests {
         );
     }
 
+    /// A stream that the client does not read must not stop the session from taking the
+    /// client's next request.
+    #[tokio::test(start_paused = true)]
+    async fn unread_stream_does_not_block_other_requests() {
+        use crate::{
+            model::{ServerNotification, ToolListChangedNotification},
+            transport::Transport,
+        };
+
+        let config = SessionConfig {
+            channel_capacity: 1,
+            keep_alive: None,
+            sse_retry: None,
+            ..SessionConfig::default()
+        };
+        let (handle, mut transport) = spawn_initialized_session(config).await;
+        let _unread = handle.establish_common_channel().await.unwrap();
+        // The first notification fills the stream's one slot. The second has nowhere to go.
+        for _ in 0..2 {
+            let send = transport.send(ServerJsonRpcMessage::notification(
+                ServerNotification::ToolListChangedNotification(
+                    ToolListChangedNotification::default(),
+                ),
+            ));
+            tokio::spawn(send);
+        }
+        advance(Duration::from_millis(100)).await;
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            start_ping_request(&handle, &mut transport, RequestId::Number(2)),
+        )
+        .await
+        .expect("a request on another stream must still reach the service");
+    }
+
+    /// The final response of a request that waits for room on a full stream still goes out on
+    /// that stream, ahead of the stream ending.
+    #[tokio::test(start_paused = true)]
+    async fn final_response_queued_behind_a_full_stream_is_delivered_on_it() {
+        use crate::{
+            model::{EmptyResult, ServerResult},
+            transport::Transport,
+        };
+
+        let config = SessionConfig {
+            channel_capacity: 1,
+            keep_alive: None,
+            sse_retry: Some(Duration::from_millis(50)),
+            ..SessionConfig::default()
+        };
+        let (handle, mut transport) = spawn_initialized_session(config).await;
+        // The priming event fills the one slot of the stream, and the client does not read it.
+        let mut receiver = start_ping_request(&handle, &mut transport, RequestId::Number(2)).await;
+        let response = tokio::spawn(transport.send(ServerJsonRpcMessage::response(
+            ServerResult::EmptyResult(EmptyResult {}),
+            RequestId::Number(2),
+        )));
+        advance(Duration::from_millis(100)).await;
+
+        assert_eq!(
+            receiver.inner.recv().await.unwrap().event_id.unwrap(),
+            "0/0"
+        );
+        let delivered = receiver.inner.recv().await;
+        assert_eq!(
+            delivered
+                .expect("the response goes out on the stream")
+                .event_id
+                .unwrap(),
+            "1/0"
+        );
+        assert!(receiver.inner.recv().await.is_none());
+        response.await.unwrap().unwrap();
+    }
+
+    /// Ending a stream without a priming event does not wait for the client to read it.
+    #[tokio::test(start_paused = true)]
+    async fn close_sse_stream_without_priming_does_not_wait_for_room() {
+        let config = SessionConfig {
+            channel_capacity: 1,
+            keep_alive: None,
+            sse_retry: Some(Duration::from_millis(50)),
+            ..SessionConfig::default()
+        };
+        let (handle, mut transport) = spawn_initialized_session(config).await;
+        let mut receiver = start_ping_request(&handle, &mut transport, RequestId::Number(2)).await;
+        let http_request_id = receiver.http_request_id.unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            handle.close_sse_stream(http_request_id, None),
+        )
+        .await
+        .expect("the stream ends at once")
+        .unwrap();
+        assert!(receiver.inner.recv().await.is_some());
+        assert!(receiver.inner.recv().await.is_none());
+    }
+
     const KEEP_ALIVE: Duration = Duration::from_secs(10);
 
     fn keep_alive_config() -> SessionConfig {
@@ -2127,7 +2471,10 @@ mod completed_channel_resume_tests {
 #[cfg(test)]
 mod resume_replay_tests {
     use super::*;
-    use crate::model::{NumberOrString, ProgressNotification, ToolListChangedNotification};
+    use crate::model::{
+        EmptyResult, NumberOrString, ProgressNotification, ServerResult,
+        ToolListChangedNotification,
+    };
 
     /// Takes what a resume has replayed. `sync` sends before `resume` returns,
     /// so nothing is still on its way when this runs.
@@ -2246,5 +2593,139 @@ mod resume_replay_tests {
 
         let mut receiver = worker.establish_common_channel().await.unwrap();
         assert_eq!(replayed_ids(&mut receiver).len(), 2);
+    }
+
+    /// Counts the sends that have gone out, and forgets them.
+    fn take_delivered(deliveries: &mut Vec<Delivery>) -> usize {
+        let before = deliveries.len();
+        deliveries.retain_mut(|delivery| match delivery.try_recv() {
+            Ok(result) => {
+                result.unwrap();
+                false
+            }
+            Err(oneshot::error::TryRecvError::Empty) => true,
+            Err(oneshot::error::TryRecvError::Closed) => panic!("a send was dropped"),
+        });
+        before - deliveries.len()
+    }
+
+    fn small_stream_config() -> SessionConfig {
+        SessionConfig {
+            channel_capacity: 2,
+            keep_alive: None,
+            sse_retry: None,
+            ..SessionConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_for_a_full_stream_wait_and_go_out_in_order() {
+        let (_handle, mut worker) = create_local_session("test-session", small_stream_config());
+        let mut receiver = worker.establish_common_channel().await.unwrap();
+        let mut deliveries = Vec::new();
+        for _ in 0..5 {
+            deliveries.push(
+                worker
+                    .handle_server_message(tool_list_changed())
+                    .await
+                    .unwrap(),
+            );
+        }
+        // Two fit in the stream. The other three wait, and their senders with them.
+        assert_eq!(take_delivered(&mut deliveries), 2);
+
+        let mut read = Vec::new();
+        for expected_delivered in [1, 1, 1] {
+            read.push(receiver.inner.recv().await.unwrap().event_id.unwrap());
+            worker.flush(StreamKey::Common).await;
+            assert_eq!(take_delivered(&mut deliveries), expected_delivered);
+        }
+        while let Ok(event) = receiver.inner.try_recv() {
+            read.push(event.event_id.unwrap());
+        }
+        assert_eq!(read, ["1", "2", "3", "4", "5"]);
+        assert!(deliveries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn resume_with_messages_waiting_sends_each_message_once() {
+        let (_handle, mut worker) = create_local_session("test-session", small_stream_config());
+        let stalled = worker.establish_request_wise_channel().await.unwrap();
+        let http_request_id = stalled.http_request_id.unwrap();
+        let token = ProgressToken(NumberOrString::Number(9));
+        worker.register_resource(ResourceKey::ProgressToken(token.clone()), http_request_id);
+        let mut deliveries = Vec::new();
+        for n in 0..4 {
+            deliveries.push(
+                worker
+                    .handle_server_message(progress(&token, n as f64))
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(take_delivered(&mut deliveries), 2);
+
+        // The client read the first event, then its connection went quiet and it came back.
+        // The replay takes one of the two places of the new stream, so one waiting message
+        // goes out behind it.
+        let mut resumed = worker.resume("0/0".parse().unwrap()).await.unwrap();
+        worker.flush(StreamKey::Request(http_request_id)).await;
+        assert_eq!(take_delivered(&mut deliveries), 1);
+        let mut read = replayed_ids(&mut resumed);
+        assert_eq!(read, ["1/0", "2/0"]);
+        worker.flush(StreamKey::Request(http_request_id)).await;
+        assert_eq!(take_delivered(&mut deliveries), 1);
+        read.extend(replayed_ids(&mut resumed));
+        assert_eq!(read, ["1/0", "2/0", "3/0"]);
+    }
+
+    #[tokio::test]
+    async fn final_response_waits_for_a_full_stream_and_then_completes() {
+        let config = SessionConfig {
+            channel_capacity: 1,
+            ..small_stream_config()
+        };
+        let (_handle, mut worker) = create_local_session("test-session", config);
+        let mut receiver = worker.establish_request_wise_channel().await.unwrap();
+        let http_request_id = receiver.http_request_id.unwrap();
+        let token = ProgressToken(NumberOrString::Number(9));
+        worker.register_resource(ResourceKey::ProgressToken(token.clone()), http_request_id);
+        let request_id = RequestId::Number(2);
+        worker.register_resource(
+            ResourceKey::McpRequestId(request_id.clone()),
+            http_request_id,
+        );
+
+        let mut deliveries = vec![
+            worker
+                .handle_server_message(progress(&token, 1.0))
+                .await
+                .unwrap(),
+            worker
+                .handle_server_message(ServerJsonRpcMessage::response(
+                    ServerResult::EmptyResult(EmptyResult {}),
+                    request_id,
+                ))
+                .await
+                .unwrap(),
+        ];
+        assert_eq!(take_delivered(&mut deliveries), 1);
+        assert!(worker.tx_router[&http_request_id].completed_at.is_none());
+
+        assert_eq!(
+            receiver.inner.recv().await.unwrap().event_id.unwrap(),
+            "0/0"
+        );
+        worker.flush(StreamKey::Request(http_request_id)).await;
+        assert_eq!(take_delivered(&mut deliveries), 1);
+        assert!(worker.tx_router[&http_request_id].completed_at.is_some());
+        assert_eq!(
+            receiver.inner.recv().await.unwrap().event_id.unwrap(),
+            "1/0"
+        );
+        assert!(
+            receiver.inner.recv().await.is_none(),
+            "the stream ends after the response"
+        );
     }
 }
