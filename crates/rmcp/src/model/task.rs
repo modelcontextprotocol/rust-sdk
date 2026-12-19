@@ -6,7 +6,12 @@
 //! The client then polls `tasks/get`, answers in-task server-to-client requests
 //! via `tasks/update`, and may signal cancellation via `tasks/cancel`.
 
-use serde::{Deserialize, Serialize};
+use std::{fmt, marker::PhantomData};
+
+use serde::{
+    Deserialize, Serialize,
+    de::{MapAccess, Visitor, value::MapAccessDeserializer},
+};
 
 use super::{InputRequests, JsonObject, MetaObject, ResultType};
 
@@ -299,16 +304,24 @@ impl<'de> Deserialize<'de> for CreateTaskResult {
     where
         D: serde::Deserializer<'de>,
     {
+        // Lists the `Task` fields instead of flattening `Task`: flatten buffers
+        // every unknown key, which copies the payload of each unrelated result
+        // that `ServerResult` probes against this type.
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Helper {
             result_type: ResultType,
-            #[serde(flatten)]
-            task: Task,
             #[serde(rename = "_meta", default)]
             meta: Option<MetaObject>,
+            task_id: String,
+            status: TaskStatus,
+            status_message: Option<String>,
+            created_at: String,
+            last_updated_at: String,
+            ttl_ms: Option<u64>,
+            poll_interval_ms: Option<u64>,
         }
-        let helper = Helper::deserialize(deserializer)?;
+        let helper: Helper = deserialize_map_only(deserializer)?;
         if !helper.result_type.is_task() {
             return Err(serde::de::Error::custom(
                 "CreateTaskResult requires resultType to be \"task\"",
@@ -316,7 +329,15 @@ impl<'de> Deserialize<'de> for CreateTaskResult {
         }
         Ok(CreateTaskResult {
             result_type: helper.result_type,
-            task: helper.task,
+            task: Task {
+                task_id: helper.task_id,
+                status: helper.status,
+                status_message: helper.status_message,
+                created_at: helper.created_at,
+                last_updated_at: helper.last_updated_at,
+                ttl_ms: helper.ttl_ms,
+                poll_interval_ms: helper.poll_interval_ms,
+            },
             meta: helper.meta,
         })
     }
@@ -343,7 +364,7 @@ impl CreateTaskResult {
 ///
 /// `resultType` is `"complete"` — this is the standard result shape for
 /// `tasks/get`, not a task handle.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[non_exhaustive]
@@ -357,6 +378,77 @@ pub struct GetTaskResult {
     /// The task with status-specific payload inlined.
     #[serde(flatten)]
     pub task: DetailedTask,
+}
+
+impl<'de> Deserialize<'de> for GetTaskResult {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Lists the task fields for the same reason as `CreateTaskResult`.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Helper {
+            #[serde(default)]
+            result_type: ResultType,
+            #[serde(rename = "_meta", default)]
+            meta: Option<MetaObject>,
+            task_id: String,
+            status: TaskStatus,
+            status_message: Option<String>,
+            created_at: String,
+            last_updated_at: String,
+            ttl_ms: Option<u64>,
+            poll_interval_ms: Option<u64>,
+            input_requests: Option<InputRequests>,
+            result: Option<JsonObject>,
+            error: Option<JsonObject>,
+        }
+        let helper: Helper = deserialize_map_only(deserializer)?;
+        let wire = DetailedTaskWire {
+            task: Task {
+                task_id: helper.task_id,
+                status: helper.status,
+                status_message: helper.status_message,
+                created_at: helper.created_at,
+                last_updated_at: helper.last_updated_at,
+                ttl_ms: helper.ttl_ms,
+                poll_interval_ms: helper.poll_interval_ms,
+            },
+            input_requests: helper.input_requests,
+            result: helper.result,
+            error: helper.error,
+        };
+        Ok(GetTaskResult {
+            result_type: helper.result_type,
+            meta: helper.meta,
+            task: DetailedTask::try_from(wire).map_err(serde::de::Error::custom)?,
+        })
+    }
+}
+
+/// Deserializes `T` from a JSON object only. A derived struct without
+/// `#[serde(flatten)]` would also accept a positional array.
+fn deserialize_map_only<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct MapOnly<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for MapOnly<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a map")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(MapOnly(PhantomData))
 }
 
 impl GetTaskResult {
@@ -444,6 +536,80 @@ mod tests {
         )
         .with_ttl_ms(60000)
         .with_poll_interval_ms(5000)
+    }
+
+    fn task_json_with_every_field() -> serde_json::Value {
+        json!({
+            "taskId": "task-1",
+            "status": "working",
+            "statusMessage": "halfway",
+            "createdAt": "2025-11-25T10:30:00Z",
+            "lastUpdatedAt": "2025-11-25T10:40:00Z",
+            "ttlMs": 60000,
+            "pollIntervalMs": 5000
+        })
+    }
+
+    #[test]
+    fn create_task_result_decodes_task_fields_like_task() {
+        let mut value = task_json_with_every_field();
+        value["resultType"] = json!("task");
+        let expected: Task = serde_json::from_value(value.clone()).unwrap();
+
+        let result: CreateTaskResult = serde_json::from_value(value).unwrap();
+
+        assert_eq!(result.task, expected);
+    }
+
+    #[test]
+    fn get_task_result_decodes_task_fields_like_task() {
+        let value = task_json_with_every_field();
+        let expected: Task = serde_json::from_value(value.clone()).unwrap();
+
+        let result: GetTaskResult = serde_json::from_value(value).unwrap();
+
+        assert_eq!(result.task.task, expected);
+    }
+
+    #[test]
+    fn create_task_result_rejects_positional_array() {
+        let value = json!([
+            "task",
+            null,
+            "task-1",
+            "working",
+            null,
+            "2025-11-25T10:30:00Z",
+            "2025-11-25T10:40:00Z",
+            null,
+            null
+        ]);
+
+        let result = serde_json::from_value::<CreateTaskResult>(value);
+
+        assert!(result.is_err(), "decoded a positional array: {result:?}");
+    }
+
+    #[test]
+    fn get_task_result_rejects_positional_array() {
+        let value = json!([
+            "complete",
+            null,
+            "task-1",
+            "working",
+            null,
+            "2025-11-25T10:30:00Z",
+            "2025-11-25T10:40:00Z",
+            null,
+            null,
+            null,
+            null,
+            null
+        ]);
+
+        let result = serde_json::from_value::<GetTaskResult>(value);
+
+        assert!(result.is_err(), "decoded a positional array: {result:?}");
     }
 
     #[test]
