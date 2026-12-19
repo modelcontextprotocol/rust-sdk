@@ -1802,7 +1802,15 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                             tracing::trace!("client message accepted");
                             Ok(())
                         }
-                        Ok(StreamableHttpPostResponse::Json(message, ..)) => {
+                        Ok(StreamableHttpPostResponse::Json(mut message, ..)) => {
+                            // A server that rejects a request before reading its id omits
+                            // the id or sends null. This is the reply to our own POST, so
+                            // the error belongs to the request that POST carried.
+                            if let ServerJsonRpcMessage::Error(error) = &mut message
+                                && error.id.is_none()
+                            {
+                                error.id = request_id;
+                            }
                             Self::forward_server_message(
                                 &mut context,
                                 message,

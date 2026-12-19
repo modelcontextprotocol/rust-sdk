@@ -24,8 +24,8 @@ use rmcp::{
 use rstest::rstest;
 
 /// Initialize succeeds; every later POST (including `tools/call`) returns
-/// HTTP 200 + `application/json` with a body that is not a JSON-RPC message.
-async fn spawn_malformed_json_request_server(call_body: &'static str) -> String {
+/// `call_status` + `application/json` with `call_body`.
+async fn spawn_json_call_server(call_status: StatusCode, call_body: &'static str) -> String {
     let router = Router::new().route(
         "/mcp",
         post(move |body: Bytes| async move {
@@ -59,7 +59,7 @@ async fn spawn_malformed_json_request_server(call_body: &'static str) -> String 
                 return StatusCode::ACCEPTED.into_response();
             }
             (
-                StatusCode::OK,
+                call_status,
                 [(http::header::CONTENT_TYPE, "application/json")],
                 call_body,
             )
@@ -105,7 +105,7 @@ async fn spawn_json_body_server(body: &'static str) -> String {
 #[case::html("<html>not json</html>")]
 #[tokio::test]
 async fn call_tool_errors_on_malformed_json_200(#[case] call_body: &'static str) {
-    let url = spawn_malformed_json_request_server(call_body).await;
+    let url = spawn_json_call_server(StatusCode::OK, call_body).await;
     let transport = StreamableHttpClientTransport::from_uri(url);
     let client = ().serve(transport).await.expect("initialize should succeed");
     let peer = client.peer().clone();
@@ -191,5 +191,46 @@ async fn post_notification_malformed_json_is_still_accepted() {
     match result {
         Ok(StreamableHttpPostResponse::Accepted) => {}
         other => panic!("expected Accepted, got: {other:?}"),
+    }
+}
+
+/// A server that rejects a request before reading its id answers with an error
+/// whose id is null or missing. The error arrives in the response to the
+/// request's own POST, so `call_tool` must return it instead of hanging.
+#[rstest]
+#[case::null_id(
+    StatusCode::BAD_REQUEST,
+    r#"{"jsonrpc":"2.0","error":{"code":-32000,"message":"rejected"},"id":null}"#
+)]
+#[case::missing_id(
+    StatusCode::BAD_REQUEST,
+    r#"{"jsonrpc":"2.0","error":{"code":-32000,"message":"rejected"}}"#
+)]
+#[case::null_id_with_success_status(
+    StatusCode::OK,
+    r#"{"jsonrpc":"2.0","error":{"code":-32000,"message":"rejected"},"id":null}"#
+)]
+#[tokio::test]
+async fn call_tool_returns_error_without_id(
+    #[case] call_status: StatusCode,
+    #[case] call_body: &'static str,
+) {
+    let url = spawn_json_call_server(call_status, call_body).await;
+    let transport = StreamableHttpClientTransport::from_uri(url);
+    let client = ().serve(transport).await.expect("initialize should succeed");
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.call_tool(CallToolRequestParams::new("anything")),
+    )
+    .await
+    .expect("call_tool must return instead of hanging on an error without an id");
+
+    match result {
+        Err(ServiceError::McpError(error)) => {
+            assert_eq!(error.code.0, -32000);
+            assert_eq!(error.message, "rejected");
+        }
+        other => panic!("expected McpError, got: {other:?}"),
     }
 }
