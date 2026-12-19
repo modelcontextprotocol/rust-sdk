@@ -153,3 +153,10 @@ mod nested {
         assert_server_handler(&server);
     }
 }
+
+#[test]
+fn prompt_handler_should_default_server_name_to_the_callers_crate() {
+    let info = TestPromptServer::new().get_info();
+
+    assert_eq!(info.server_info.name, env!("CARGO_CRATE_NAME"));
+}
