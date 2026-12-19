@@ -2230,6 +2230,15 @@ impl AuthorizationManager {
                 }
             };
 
+        // A 2xx alone does not mean the registration is usable: without a
+        // client identifier there is nothing to authorize or refresh with, so
+        // reject the response instead of configuring the client with it.
+        if reg_response.client_id.is_empty() {
+            return Err(AuthError::RegistrationFailed(
+                "registration response did not include a client_id".to_string(),
+            ));
+        }
+
         let config = OAuthClientConfig {
             client_id: reg_response.client_id,
             // Some IdP returns a response where the field 'client_secret' is present but with empty string value.
@@ -8130,6 +8139,40 @@ mod tests {
                 OAuthHttpRedirectPolicy::Stop,
                 OAuthHttpRedirectPolicy::Stop,
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn registration_rejects_an_empty_client_id() {
+        let client = RecordingOAuthHttpClient::with_responses(vec![http_response(
+            201,
+            serde_json::json!({
+                "client_id": "",
+                "redirect_uris": ["http://localhost/callback"]
+            }),
+        )]);
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client.clone()),
+        )
+        .await
+        .unwrap();
+        manager.set_metadata(AuthorizationMetadata {
+            authorization_endpoint: "https://auth.example.com/authorize".to_string(),
+            token_endpoint: "https://auth.example.com/token".to_string(),
+            registration_endpoint: Some("https://auth.example.com/register".to_string()),
+            response_types_supported: Some(vec!["code".to_string()]),
+            ..Default::default()
+        });
+
+        let err = manager
+            .register_client("Codex", "http://localhost/callback", &["profile"])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AuthError::RegistrationFailed(_)), "{err:?}");
+        assert!(
+            manager.get_authorization_url(&["profile"]).await.is_err(),
+            "the manager must not be configured with the unusable client id"
         );
     }
 
