@@ -26,12 +26,13 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
         with:
-          toolchain: "1.97"
+          toolchain: "1.99"
+      - name: Install release-plz
+        run: cargo install --locked release-plz --version 0.5.0
       - name: Run release-plz release
-        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
-        with:
-          command: release
+        run: release-plz release
         env:
+          GIT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   # Create a PR with the new versions and changelog, preparing the next release.
@@ -53,10 +54,15 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
         with:
-          toolchain: "1.97"
-      - name: Run release-plz release-pr
-        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+          toolchain: "1.99"
+      - name: Install cargo-semver-checks
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
-          command: release-pr
+          tool: cargo-semver-checks@0.52.0
+      - name: Install release-plz
+        run: cargo install --locked release-plz --version 0.5.0
+      - name: Run release-plz release-pr
+        run: release-plz release-pr
         env:
+          GIT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
