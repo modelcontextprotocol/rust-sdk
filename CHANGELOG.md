@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to this project will be documented in this file.
+This changelog covers `rmcp` and `rmcp-macros`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
@@ -427,6 +427,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Other
 
 - make async-trait optional ([#1119](https://github.com/modelcontextprotocol/rust-sdk/pull/1119))
+- upgrade darling and syn ([#1138](https://github.com/modelcontextprotocol/rust-sdk/pull/1138))
 
 ## [3.1.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.0.1...rmcp-v3.1.0) - 2026-07-31
 
@@ -459,9 +460,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [3.0.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.0.0-beta.5...rmcp-v3.0.0) - 2026-07-28
 
+This release adds support for MCP 2026-07-28. See the [breaking changes](https://github.com/modelcontextprotocol/rust-sdk/releases/tag/rmcp-v3.0.0) and [migration guide](https://github.com/modelcontextprotocol/rust-sdk/discussions/969).
+
 ### Fixed
 
 - recognize 2026 MCP methods ([#1076](https://github.com/modelcontextprotocol/rust-sdk/pull/1076))
+
+### Other
+
+- release stable 3.0.0
 
 ## [3.0.0-beta.5](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.0.0-beta.4...rmcp-v3.0.0-beta.5) - 2026-07-28
 
@@ -600,11 +607,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.0.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v1.8.0...rmcp-v2.0.0) - 2026-06-27
 
+[Migration guide](https://github.com/modelcontextprotocol/rust-sdk/discussions/926)
+
 ### Added
 
-- [**breaking**] relax tool result structuredContent type ([#919](https://github.com/modelcontextprotocol/rust-sdk/pull/919))
-- deprecate roots/sampling/logging types ([#923](https://github.com/modelcontextprotocol/rust-sdk/pull/923))
+- [**breaking**] *(rmcp)* add Audio variant to PromptMessageContent ([#865](https://github.com/modelcontextprotocol/rust-sdk/pull/865))
 - [**breaking**] align model types with MCP 2025-11-25 spec ([#927](https://github.com/modelcontextprotocol/rust-sdk/pull/927))
+- deprecate roots/sampling/logging types ([#923](https://github.com/modelcontextprotocol/rust-sdk/pull/923))
 
 ### Fixed
 
@@ -612,15 +621,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - block oauth metadata ssrf ([#935](https://github.com/modelcontextprotocol/rust-sdk/pull/935))
 - prevent streamable HTTP session leak ([#934](https://github.com/modelcontextprotocol/rust-sdk/pull/934))
 - fill missing fully qualified syntax in prompt_handler macros ([#866](https://github.com/modelcontextprotocol/rust-sdk/pull/866))
-- *(rmcp)* add Audio variant to PromptMessageContent ([#865](https://github.com/modelcontextprotocol/rust-sdk/pull/865))
 
 ### Other
 
 - consolidate repeated rmcp tests ([#931](https://github.com/modelcontextprotocol/rust-sdk/pull/931))
-- Revert "feat!: relax tool result structuredContent type ([#919](https://github.com/modelcontextprotocol/rust-sdk/pull/919))" ([#932](https://github.com/modelcontextprotocol/rust-sdk/pull/932))
 - align README examples with v2 model API ([#928](https://github.com/modelcontextprotocol/rust-sdk/pull/928))
 
 ## [1.8.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v1.7.0...rmcp-v1.8.0) - 2026-06-22
+
+**Breaking change** — `Peer::peer_info()` now returns `Option<Arc<R::PeerInfo>>`. See the [migration notes](https://github.com/modelcontextprotocol/rust-sdk/releases/tag/rmcp-v1.8.0).
 
 ### Added
 
@@ -699,6 +708,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - treat resource metadata JSON parse failure as soft error ([#810](https://github.com/modelcontextprotocol/rust-sdk/pull/810))
 - include http_request_id in request-wise priming event IDs ([#799](https://github.com/modelcontextprotocol/rust-sdk/pull/799))
 - *(http)* drain SSE stream for connection reuse ([#790](https://github.com/modelcontextprotocol/rust-sdk/pull/790))
+- *(macros)* respect `local` feature in `#[prompt]` macro — omit `+ Send` bound ([#803](https://github.com/modelcontextprotocol/rust-sdk/pull/803))
 
 ### Other
 
@@ -760,6 +770,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - handle ping requests sent before initialize handshake ([#745](https://github.com/modelcontextprotocol/rust-sdk/pull/745))
 - allow deserializing notifications without params field ([#729](https://github.com/modelcontextprotocol/rust-sdk/pull/729))
+- *(rmcp-macros)* use re-exported serde_json path in task_handler ([#735](https://github.com/modelcontextprotocol/rust-sdk/pull/735))
 
 ### Other
 
@@ -770,6 +781,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - accept logging/setLevel and ping before initialized notification ([#730](https://github.com/modelcontextprotocol/rust-sdk/pull/730))
+- *(rmcp-macros)* replace deprecated *Param type aliases with *Params ([#727](https://github.com/modelcontextprotocol/rust-sdk/pull/727))
 
 ## [1.1.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v1.0.0...rmcp-v1.1.0) - 2026-03-04
 
@@ -933,6 +945,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add SEP-991 (CIMD) support for URL-based client IDs ([#570](https://github.com/modelcontextprotocol/rust-sdk/pull/570))
 - merge cached_schema_for_type into schema_for_type ([#581](https://github.com/modelcontextprotocol/rust-sdk/pull/581))
 - Add NexusCore MCP to project list ([#573](https://github.com/modelcontextprotocol/rust-sdk/pull/573))
+- *(deps)* update darling requirement from 0.21 to 0.23 ([#574](https://github.com/modelcontextprotocol/rust-sdk/pull/574))
 
 ## [0.11.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v0.10.0...rmcp-v0.11.0) - 2025-12-08
 
@@ -1020,6 +1033,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Streamable HTTP: drain SSE frames until the initialize response, ignoring early notifications to prevent handshake timeouts ([#467](https://github.com/modelcontextprotocol/rust-sdk/pull/467))
 - bump crate version in README.md ([#471](https://github.com/modelcontextprotocol/rust-sdk/pull/471))
+- *(macro)* fix visibility attribute's usage of handler macro ([#481](https://github.com/modelcontextprotocol/rust-sdk/pull/481))
 
 ## [0.8.1](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v0.8.0...rmcp-v0.8.1) - 2025-10-07
 
@@ -1043,7 +1057,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - bump to rust 1.90.0 ([#453](https://github.com/modelcontextprotocol/rust-sdk/pull/453))
 
-## [0.7.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v0.6.4...rmcp-v0.7.0) - 2025-09-24
+## [0.7.0](https://github.com/modelcontextprotocol/rust-sdk/compare/83ce13c331d7803d142e7fd9bf612ae41a917bf0...rmcp-v0.7.0) - 2025-09-24
 
 ### Fixed
 
@@ -1051,13 +1065,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(oauth)* do not treat empty secret as valid for public clients ([#443](https://github.com/modelcontextprotocol/rust-sdk/pull/443))
 - *(clippy)* add doc comment for generated tool attr fn ([#439](https://github.com/modelcontextprotocol/rust-sdk/pull/439))
 - *(oauth)* require CSRF token as part of the OAuth authorization flow. ([#435](https://github.com/modelcontextprotocol/rust-sdk/pull/435))
+- *(macros)* support #[doc = include_str!(...)] for macros ([#444](https://github.com/modelcontextprotocol/rust-sdk/pull/444))
 
 ### Other
 
 - *(root)* Add Terminator to Built with rmcp section ([#437](https://github.com/modelcontextprotocol/rust-sdk/pull/437))
 - Non-empty paths in OAuth2 Authorization Server Metadata URLs ([#441](https://github.com/modelcontextprotocol/rust-sdk/pull/441))
 
-## [0.6.4](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v0.6.3...rmcp-v0.6.4) - 2025-09-11
+## [0.6.4](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v0.6.3...83ce13c331d7803d142e7fd9bf612ae41a917bf0) - 2025-09-11
 
 ### Added
 
@@ -1116,6 +1131,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(auth)* url parse is not correct ([#402](https://github.com/modelcontextprotocol/rust-sdk/pull/402))
 - *(readme)* missing use declarations, more accurate server instructions ([#399](https://github.com/modelcontextprotocol/rust-sdk/pull/399))
 - enhance transport graceful shutdown with proper writer closure ([#392](https://github.com/modelcontextprotocol/rust-sdk/pull/392))
+- *(macros)* Allow macros to work even if Future is not in scope ([#385](https://github.com/modelcontextprotocol/rust-sdk/pull/385))
 
 ### Other
 
@@ -1163,6 +1179,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - don't wrap errors in streamable http auth client ([#353](https://github.com/modelcontextprotocol/rust-sdk/pull/353))
 - *(prompt)* remove unused code ([#343](https://github.com/modelcontextprotocol/rust-sdk/pull/343))
 
+### Other
+
+- README.md codeblock terminator ([#348](https://github.com/modelcontextprotocol/rust-sdk/pull/348))
+
 ## [0.3.2](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v0.3.1...rmcp-v0.3.2) - 2025-07-30
 
 ### Fixed
@@ -1196,6 +1216,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(deps)* update schemars requirement from 0.8 to 1.0 ([#258](https://github.com/modelcontextprotocol/rust-sdk/pull/258))
 - *(rmcp)* bump rmcp-macros version to match ([#311](https://github.com/modelcontextprotocol/rust-sdk/pull/311))
 - fix packages used for server example ([#309](https://github.com/modelcontextprotocol/rust-sdk/pull/309))
+- *(deps)* update darling requirement from 0.20 to 0.21 ([#318](https://github.com/modelcontextprotocol/rust-sdk/pull/318))
 
 ## [0.2.1](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v0.2.0...rmcp-v0.2.1) - 2025-07-03
 
@@ -1203,7 +1224,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - *(docs)* Minor README updates ([#301](https://github.com/modelcontextprotocol/rust-sdk/pull/301))
 
-## [0.2.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v0.1.5...rmcp-v0.2.0) - 2025-07-02
+## [0.2.0](https://github.com/modelcontextprotocol/rust-sdk/releases/tag/rmcp-v0.2.0) - 2025-07-02
 
 ### Added
 
@@ -1228,6 +1249,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(tool)* allow tool call return a serializable value in json format ([#75](https://github.com/modelcontextprotocol/rust-sdk/pull/75)) ([#78](https://github.com/modelcontextprotocol/rust-sdk/pull/78))
 - Sse server auto ping ([#74](https://github.com/modelcontextprotocol/rust-sdk/pull/74))
 - *(transport)* Sse client transport trait ([#67](https://github.com/modelcontextprotocol/rust-sdk/pull/67))
+- *(rmcp-macro)* generate description from docs ([#141](https://github.com/modelcontextprotocol/rust-sdk/pull/141))
 
 ### Fixed
 
@@ -1262,6 +1284,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(notification)* fix wrongly error report in notification ([#70](https://github.com/modelcontextprotocol/rust-sdk/pull/70))
 - *(test)* fix tool deserialization error ([#68](https://github.com/modelcontextprotocol/rust-sdk/pull/68))
 - *(server)* add error enum while deal server info ([#51](https://github.com/modelcontextprotocol/rust-sdk/pull/51))
+- *(rmcp-macros)* fix extract_doc_line code ([#142](https://github.com/modelcontextprotocol/rust-sdk/pull/142))
+- *(macros)* add error deal ([#109](https://github.com/modelcontextprotocol/rust-sdk/pull/109))
 
 ### Other
 
@@ -1302,3 +1326,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - fix the branch name for git dependency ([#46](https://github.com/modelcontextprotocol/rust-sdk/pull/46))
 - Move whole rmcp crate to official rust sdk ([#44](https://github.com/modelcontextprotocol/rust-sdk/pull/44))
 - Initial commit
+- add spell check ([#82](https://github.com/modelcontextprotocol/rust-sdk/pull/82))
+
+## [0.1.5](https://github.com/4t145/rmcp/compare/release-0.1.4...release-0.1.5) - 2025-03-24
+
+### Added
+
+- *(transport)* add an SSE server transport ([#27](https://github.com/4t145/rmcp/issues/27))
+
+### Fixed
+
+- fix interoperability with the Python and TypeScript SDKs ([#32](https://github.com/4t145/rmcp/issues/32), [#31](https://github.com/4t145/rmcp/issues/31))
+- restore SSE client connections to Python servers ([#26](https://github.com/4t145/rmcp/issues/26))
+
+### Other
+
+- add a WebSocket transport example ([#28](https://github.com/4t145/rmcp/issues/28))
+
+## [0.1.4](https://github.com/4t145/rmcp/compare/release-0.1.3...release-0.1.4) - 2025-03-21
+
+### Added
+
+- simplify service startup and add helpers for listing all results
+- *(transport)* allow a custom HTTP client for SSE
+
+### Fixed
+
+- correct the resource template type and generate schemas for complex types ([#19](https://github.com/4t145/rmcp/issues/19))
+
+### Other
+
+- add a Chinese README, an HTTP upgrade example and an [Everything server example](https://github.com/4t145/rmcp/pull/13)
+
+## [0.1.3](https://github.com/4t145/rmcp/compare/release-0.1.2...release-0.1.3) - 2025-03-20
+
+### Added
+
+- add timeouts for individual requests and the SSE client
+- add capability builders and Tower service support for handlers
+- add helpers for constructing `JsonObject` values
+- *(macros)* include `tool_box` in the `tool` macro
+
+### Changed
+
+- return empty lists by default from list handlers
+- box services to simplify service management
+
+## [0.1.2](https://github.com/4t145/rmcp/compare/release-0.1.1...release-0.1.2) - 2025-03-18
+
+### Added
+
+- add a TCP transport example ([#2](https://github.com/4t145/rmcp/pull/2))
+
+### Changed
+
+- simplify the transport interface and rewrite the child process transport ([#3](https://github.com/4t145/rmcp/pull/3))
+- simplify access to peer information ([#4](https://github.com/4t145/rmcp/pull/4))
+
+## [0.1.1](https://github.com/4t145/rmcp/compare/release-0.1.0...release-0.1.1) - 2025-03-16
+
+### Other
+
+- include the README in the published crate
+
+## [0.1.0](https://crates.io/crates/rmcp/0.1.0) - 2025-03-16
+
+### Added
+
+- initial release of `rmcp` and `rmcp-macros` (later yanked)
