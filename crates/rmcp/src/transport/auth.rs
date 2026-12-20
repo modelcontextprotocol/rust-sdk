@@ -464,6 +464,22 @@ pub struct StoredAuthorizationState {
     pub token_endpoint: Option<String>,
 }
 
+/// `url` without its userinfo, query and fragment, for errors, logs and
+/// `Debug` output.
+fn url_for_display(url: &str) -> String {
+    match Url::parse(url) {
+        Ok(mut parsed) => {
+            // these fail only for URLs that cannot hold userinfo
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.into()
+        }
+        Err(_) => url.split(['?', '#']).next().unwrap_or(url).to_string(),
+    }
+}
+
 impl std::fmt::Debug for StoredAuthorizationState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StoredAuthorizationState")
@@ -473,7 +489,10 @@ impl std::fmt::Debug for StoredAuthorizationState {
             .field("require_issuer", &self.require_issuer)
             .field("created_at", &self.created_at)
             .field("requested_scopes", &self.requested_scopes)
-            .field("token_endpoint", &self.token_endpoint)
+            .field(
+                "token_endpoint",
+                &self.token_endpoint.as_deref().map(url_for_display),
+            )
             .finish()
     }
 }
@@ -2651,6 +2670,13 @@ impl AuthorizationManager {
         if recorded == Some(configured) && stored_state.expected_issuer == self.client_issuer {
             return Ok(());
         }
+        // Token endpoints are reported without their userinfo, query and
+        // fragment, which can hold values that don't belong in an error or a
+        // log.
+        let configured = url_for_display(configured);
+        let configured = configured.as_str();
+        let recorded = recorded.map(url_for_display);
+        let recorded = recorded.as_deref();
         tracing::warn!(
             recorded_token_endpoint = ?recorded,
             configured_token_endpoint = configured,
@@ -2668,8 +2694,14 @@ impl AuthorizationManager {
             Some(issuer) => format!("token endpoint {token_endpoint} with issuer {issuer}"),
             None => format!("token endpoint {token_endpoint} with no issuer"),
         };
+        let hidden_difference =
+            if recorded == configured && stored_state.expected_issuer == self.client_issuer {
+                "; the token endpoints differ in a part that is not shown"
+            } else {
+                ""
+            };
         Err(AuthError::AuthorizationFailed(format!(
-            "Authorization was started for {}, but this client is configured for {}",
+            "Authorization was started for {}, but this client is configured for {}{hidden_difference}",
             describe(recorded, stored_state.expected_issuer.as_deref()),
             describe(configured, self.client_issuer.as_deref()),
         )))
@@ -10039,6 +10071,58 @@ mod tests {
             (recorded, missing_issuer_refused),
             (client_requires, client_requires)
         );
+    }
+
+    #[rstest]
+    #[case::query("https://auth.example.com/token?key=")]
+    #[case::fragment("https://auth.example.com/token#")]
+    #[case::userinfo_and_query("https://user:in-url-value@auth.example.com/token?key=")]
+    #[tokio::test]
+    async fn token_endpoint_is_reported_without_userinfo_query_and_fragment(
+        #[case] token_endpoint: &str,
+    ) {
+        let metadata = |query: &str| AuthorizationMetadata {
+            authorization_endpoint: "https://auth.example.com/authorize".to_string(),
+            token_endpoint: format!("{token_endpoint}{query}"),
+            issuer: Some("https://auth.example.com".to_string()),
+            ..Default::default()
+        };
+        let state_store = InMemoryStateStore::new();
+        let client = RecordingOAuthHttpClient::with_responses(vec![]);
+        let mut managers = Vec::new();
+        for query in ["first-value", "second-value"] {
+            managers.push(
+                code_exchange_manager(
+                    &client,
+                    &state_store,
+                    &InMemoryCredentialStore::new(),
+                    metadata(query),
+                )
+                .await,
+            );
+        }
+
+        let url = managers[0].get_authorization_url(&[]).await.unwrap();
+        let state = state_parameter(&url);
+        let error = managers[1]
+            .exchange_code_for_token("code", &state)
+            .await
+            .unwrap_err()
+            .to_string();
+        let debug = format!("{:?}", state_store.load(&state).await.unwrap().unwrap());
+
+        assert_eq!(
+            (
+                error.as_str(),
+                debug.contains(r#"token_endpoint: Some("https://auth.example.com/token")"#),
+            ),
+            (
+                "OAuth authorization failed: Authorization was started for token endpoint https://auth.example.com/token with issuer https://auth.example.com, but this client is configured for token endpoint https://auth.example.com/token with issuer https://auth.example.com; the token endpoints differ in a part that is not shown",
+                true,
+            ),
+            "debug: {debug}"
+        );
+        assert_eq!(requested_uris(&client), Vec::<String>::new());
     }
 
     fn legacy_fallback_metadata() -> AuthorizationMetadata {
