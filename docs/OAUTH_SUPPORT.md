@@ -523,6 +523,8 @@ Saved credentials record the authorization server they came from in `StoredCrede
 
 `initialize_from_store` restores tokens, and a refresh uses them, only when the recorded server is the one the client is configured for. Otherwise `initialize_from_store` returns `false` and a refresh returns `AuthError::AuthorizationRequired`, so the application needs to start a new authorization.
 
+**Behaviour change:** the SDK compares the saved value with the current server's `issuer`, and uses the token endpoint only when the metadata omits `issuer`. Credentials saved for a server that later starts publishing an `issuer` need one re-authorization.
+
 **Behaviour change:** earlier releases accepted credentials with no recorded issuer. Credentials saved that way now need one re-authorization. The credentials saved after it record their authorization server.
 
 - A custom `CredentialStore` needs to persist `issuer`. Serializing the whole `StoredCredentials` does this.

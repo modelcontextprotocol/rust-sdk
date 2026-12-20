@@ -336,12 +336,12 @@ impl StoredCredentials {
     }
 
     /// Whether these credentials are recorded for the authorization server
-    /// with this `issuer` or `token_endpoint`. `None` when no server is
-    /// recorded.
+    /// with this `issuer`, or with this `token_endpoint` when it has no
+    /// `issuer`. `None` when no server is recorded.
     fn recorded_for(&self, issuer: Option<&str>, token_endpoint: &str) -> Option<bool> {
         self.issuer
             .as_deref()
-            .map(|recorded| issuer == Some(recorded) || recorded == token_endpoint)
+            .map(|recorded| recorded == issuer.unwrap_or(token_endpoint))
     }
 }
 
@@ -1865,10 +1865,10 @@ impl AuthorizationManager {
     /// This will load credentials from the credential store and configure
     /// the client if credentials are found. Stored tokens are kept only when
     /// [`StoredCredentials::issuer`] is the current authorization server's
-    /// `issuer` or its token endpoint. Otherwise, including when no issuer is
-    /// stored, the credentials are cleared; a client ID that is a metadata URL
-    /// is kept without its tokens. Returns `false` when credentials are absent
-    /// or discarded.
+    /// `issuer`, or its token endpoint when its metadata has no `issuer`.
+    /// Otherwise, including when no server is recorded, the credentials are
+    /// cleared; a client ID that is a metadata URL is kept without its tokens.
+    /// Returns `false` when credentials are absent or discarded.
     ///
     /// Metadata is read from the well-known locations first. The resource
     /// endpoint is asked for a challenge only when they publish nothing.
@@ -9091,23 +9091,39 @@ mod tests {
         );
     }
 
-    #[rstest]
-    #[case::metadata_without_an_issuer(None)]
-    #[case::metadata_that_now_has_an_issuer(Some("https://auth.example.com"))]
     #[tokio::test]
-    async fn initialize_from_store_restores_credentials_recorded_for_the_token_endpoint(
-        #[case] metadata_issuer: Option<&str>,
-    ) {
+    async fn initialize_from_store_restores_credentials_recorded_for_the_token_endpoint_when_metadata_has_no_issuer()
+     {
         let store =
             store_with_token_recorded_for("dcr-client", Some("https://auth.example.com/token"))
                 .await;
-        let mut manager = manager_with_metadata(Some(auth_server_metadata(metadata_issuer))).await;
+        let mut manager = manager_with_metadata(Some(auth_server_metadata(None))).await;
         manager.set_credential_store(store.clone());
 
         let initialized = manager.initialize_from_store().await.unwrap();
         let credentials_kept = store.load().await.unwrap().is_some();
 
         assert_eq!((initialized, credentials_kept), (true, true));
+    }
+
+    #[rstest]
+    #[case::another_issuer("https://evil.example.com")]
+    #[case::the_same_server_now_publishing_an_issuer("https://auth.example.com")]
+    #[tokio::test]
+    async fn initialize_from_store_discards_credentials_when_only_the_token_endpoint_matches(
+        #[case] metadata_issuer: &str,
+    ) {
+        let store =
+            store_with_token_recorded_for("dcr-client", Some("https://auth.example.com/token"))
+                .await;
+        let mut manager =
+            manager_with_metadata(Some(auth_server_metadata(Some(metadata_issuer)))).await;
+        manager.set_credential_store(store.clone());
+
+        let initialized = manager.initialize_from_store().await.unwrap();
+        let credentials_cleared = store.load().await.unwrap().is_none();
+
+        assert_eq!((initialized, credentials_cleared), (false, true));
     }
 
     async fn store_with_saved_token() -> InMemoryCredentialStore {
@@ -13676,6 +13692,10 @@ mod tests {
         Some("https://auth.example.com")
     )]
     #[case::metadata_without_an_issuer(Some("https://old.example.com"), None)]
+    #[case::only_the_token_endpoint_matches(
+        Some("https://auth.example.com/token"),
+        Some("https://evil.example.com")
+    )]
     #[case::no_recorded_issuer(None, Some("https://auth.example.com"))]
     #[case::no_recorded_issuer_and_metadata_without_one(None, None)]
     #[tokio::test]
