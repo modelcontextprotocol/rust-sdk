@@ -381,9 +381,11 @@ pub struct GetTaskResult {
 }
 
 impl<'de> Deserialize<'de> for GetTaskResult {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    // `__D` is the name serde's derive gave this parameter; the public API
+    // check compares it.
+    fn deserialize<__D>(deserializer: __D) -> Result<Self, __D::Error>
     where
-        D: serde::Deserializer<'de>,
+        __D: serde::Deserializer<'de>,
     {
         // Lists the task fields for the same reason as `CreateTaskResult`.
         #[derive(Deserialize)]
