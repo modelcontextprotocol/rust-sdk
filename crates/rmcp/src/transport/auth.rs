@@ -1813,10 +1813,9 @@ impl AuthorizationManager {
     /// the client if credentials are found. Stored tokens are kept only when
     /// [`StoredCredentials::issuer`] is the current authorization server's
     /// `issuer`, or its token endpoint when its metadata has no `issuer`.
-    /// Otherwise, including when no issuer is
-    /// stored, the credentials are cleared; a client ID that is a metadata URL
-    /// is kept without its tokens. Returns `false` when credentials are absent
-    /// or discarded.
+    /// Otherwise, including when no server is recorded, the credentials are
+    /// cleared; a client ID that is a metadata URL is kept without its tokens.
+    /// Returns `false` when credentials are absent or discarded.
     ///
     /// Metadata is read from the well-known locations first. The resource
     /// endpoint is asked for a challenge only when they publish nothing.
