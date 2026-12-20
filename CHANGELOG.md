@@ -466,10 +466,6 @@ This release adds support for MCP 2026-07-28. See the [breaking changes](https:/
 
 - recognize 2026 MCP methods ([#1076](https://github.com/modelcontextprotocol/rust-sdk/pull/1076))
 
-### Other
-
-- release stable 3.0.0
-
 ## [3.0.0-beta.5](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.0.0-beta.4...rmcp-v3.0.0-beta.5) - 2026-07-28
 
 ### Fixed
@@ -1356,7 +1352,7 @@ This release adds support for MCP 2026-07-28. See the [breaking changes](https:/
 
 ### Other
 
-- add a Chinese README, an HTTP upgrade example and an [Everything server example](https://github.com/4t145/rmcp/pull/13)
+- add a Chinese README, an HTTP upgrade example and an Everything server example ([#13](https://github.com/4t145/rmcp/pull/13))
 
 ## [0.1.3](https://github.com/4t145/rmcp/compare/release-0.1.2...release-0.1.3) - 2025-03-20
 
