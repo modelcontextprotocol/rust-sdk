@@ -156,3 +156,15 @@ async fn main() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_handler_should_default_server_version_to_the_callers_package() {
+        let info = rmcp::ServerHandler::get_info(&StructuredOutputServer::new());
+
+        assert_eq!(info.server_info.version, env!("CARGO_PKG_VERSION"));
+    }
+}
