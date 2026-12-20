@@ -1931,13 +1931,13 @@ See [Oauth_support](docs/OAUTH_SUPPORT.md) for details.
 
 ### Contributing
 
-See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for the contributing guide.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the contributing guide.
 
 ### Triage
 
 New issues and pull requests are labeled by an automated pass and then assigned to
 the maintainer on weekly rotation, who owns the final call. See
-[docs/CONTRIBUTING.md](docs/CONTRIBUTING.md#triage) for the rotation and the response-time
+[CONTRIBUTING.md](CONTRIBUTING.md#triage) for the rotation and the response-time
 expectations.
 
 ### Using Dev Container
