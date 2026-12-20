@@ -10130,7 +10130,7 @@ mod tests {
         "https://auth.example.com/token",
         false
     )]
-    #[case::unparseable_issuer(
+    #[case::unparsable_issuer(
         "https://auth.example.com/authorize",
         Some("not a url"),
         "https://auth.example.com/token",
