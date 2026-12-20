@@ -79,13 +79,18 @@ fn completed_get_task_result_is_buffered_once_when_decoded_as_server_result() {
         "createdAt": "2025-11-25T10:30:00Z",
         "lastUpdatedAt": "2025-11-25T10:40:00Z",
         "ttlMs": null,
+        "isError": false,
         "result": tool_result()
     })
     .to_string();
 
     // Decoding into `Value` builds the payload exactly once.
     let baseline = allocations(|| serde_json::from_str::<Value>(&text).unwrap());
-    let decoded = allocations(|| serde_json::from_str::<ServerResult>(&text).unwrap());
+    let decoded = allocations(|| {
+        let result = serde_json::from_str::<ServerResult>(&text).unwrap();
+        assert!(matches!(result, ServerResult::GetTaskResult(_)));
+        result
+    });
 
     assert!(
         decoded < baseline + MAX_PROBING_ALLOCATIONS,
