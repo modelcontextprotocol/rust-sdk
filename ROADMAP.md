@@ -108,5 +108,5 @@ the milestone:
 
 ## Nice-to-have (scorecard hygiene, not required for Tier 1)
 
-- [ ] Add a top-level `CHANGELOG.md` (release notes are currently managed by release-plz).
+- [x] Add a top-level [CHANGELOG.md](CHANGELOG.md) managed by release-plz.
 - [x] Add a top-level [CONTRIBUTING.md](CONTRIBUTING.md).
