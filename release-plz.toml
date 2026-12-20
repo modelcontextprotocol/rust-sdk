@@ -4,4 +4,4 @@ changelog_path = "./CHANGELOG.md"
 changelog_include = ["rmcp-macros"]
 # Only check default features for semver compatibility.
 # The `local` feature intentionally changes the API surface.
-semver_check_features = ["default"]
+semver_check_features = [["default"]]
