@@ -3,6 +3,7 @@
 //! sent, also on a multi-thread runtime: progress must not go backwards and log
 //! lines must not be shuffled.
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -12,7 +13,7 @@ use rmcp::{
     handler::server::tool::ToolRouter,
     model::{
         CallToolRequestParams, ClientRequest, LoggingLevel, LoggingMessageNotificationParam,
-        ProgressNotificationParam, Request, RequestMetaObject,
+        ProgressNotificationParam, ProgressToken, Request, RequestMetaObject,
     },
     service::{NotificationContext, PeerRequestOptions},
     tool, tool_handler, tool_router,
@@ -24,8 +25,23 @@ const WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Default)]
 struct RecordingClient {
-    progress: Arc<Mutex<Vec<f64>>>,
+    progress: Arc<Mutex<HashMap<ProgressToken, Vec<f64>>>>,
     logs: Arc<Mutex<Vec<u64>>>,
+}
+
+impl RecordingClient {
+    fn progress_of(&self, token: &ProgressToken) -> Vec<f64> {
+        self.progress
+            .lock()
+            .unwrap()
+            .get(token)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn logs(&self) -> Vec<u64> {
+        self.logs.lock().unwrap().clone()
+    }
 }
 
 impl ClientHandler for RecordingClient {
@@ -34,7 +50,12 @@ impl ClientHandler for RecordingClient {
         params: ProgressNotificationParam,
         _context: NotificationContext<RoleClient>,
     ) {
-        self.progress.lock().unwrap().push(params.progress);
+        self.progress
+            .lock()
+            .unwrap()
+            .entry(params.progress_token)
+            .or_default()
+            .push(params.progress);
     }
 
     async fn on_logging_message(
@@ -92,9 +113,13 @@ fn inversions<T: PartialOrd>(values: &[T]) -> usize {
     values.windows(2).filter(|w| w[1] < w[0]).count()
 }
 
-async fn wait_for_len<T>(values: &Mutex<Vec<T>>, len: u32) -> anyhow::Result<()> {
+fn steps(count: u32) -> Vec<f64> {
+    (0..count).map(f64::from).collect()
+}
+
+async fn wait_until(mut done: impl FnMut() -> bool) -> anyhow::Result<()> {
     tokio::time::timeout(WAIT, async {
-        while values.lock().unwrap().len() < len as usize {
+        while !done() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -102,16 +127,17 @@ async fn wait_for_len<T>(values: &Mutex<Vec<T>>, len: u32) -> anyhow::Result<()>
     Ok(())
 }
 
-async fn call_burst(peer: &Peer<RoleClient>) -> anyhow::Result<()> {
-    peer
+/// Calls `burst` and returns the progress token it reported on.
+async fn call_burst(peer: &Peer<RoleClient>) -> anyhow::Result<ProgressToken> {
+    let handle = peer
         .send_cancellable_request(
             ClientRequest::CallToolRequest(Request::new(CallToolRequestParams::new("burst"))),
             PeerRequestOptions::no_options(),
         )
-        .await?
-        .await_response()
         .await?;
-    Ok(())
+    let token = handle.progress_token.clone();
+    tokio::time::timeout(WAIT, handle.await_response()).await??;
+    Ok(token)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -125,12 +151,17 @@ async fn test_notifications_reach_handler_in_order() -> anyhow::Result<()> {
         });
         let client = RecordingClient::default();
         let service = client.clone().serve(client_io).await?;
-        call_burst(service.peer()).await?;
-        wait_for_len(&client.progress, BURST).await?;
-        wait_for_len(&client.logs, BURST).await?;
-        let progress = client.progress.lock().unwrap().clone();
-        let logs = client.logs.lock().unwrap().clone();
+        let token = call_burst(service.peer()).await?;
+        wait_until(|| {
+            client.progress_of(&token).len() >= BURST as usize
+                && client.logs().len() >= BURST as usize
+        })
+        .await?;
+        let progress = client.progress_of(&token);
+        let logs = client.logs();
         report.push((inversions(&progress), inversions(&logs)));
+        assert_eq!(progress.len(), BURST as usize);
+        assert_eq!(logs.len(), BURST as usize);
         service.cancel().await?;
         let _ = server.await;
     }
@@ -142,9 +173,11 @@ async fn test_notifications_reach_handler_in_order() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Holds every progress notification until the gate is opened.
+/// Holds every progress notification of the first token it sees until the
+/// gate is opened.
 #[derive(Clone)]
 struct GatedClient {
+    gated_token: Arc<Mutex<Option<ProgressToken>>>,
     gate: Arc<tokio::sync::Semaphore>,
     recorder: RecordingClient,
 }
@@ -155,7 +188,17 @@ impl ClientHandler for GatedClient {
         params: ProgressNotificationParam,
         context: NotificationContext<RoleClient>,
     ) {
-        let _permit = self.gate.acquire().await;
+        let gated = self
+            .gated_token
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| params.progress_token.clone())
+            == &params.progress_token;
+        let _permit = if gated {
+            Some(self.gate.acquire().await)
+        } else {
+            None
+        };
         self.recorder.on_progress(params, context).await;
     }
 
@@ -169,29 +212,36 @@ impl ClientHandler for GatedClient {
 }
 
 // A progress consumer that is not keeping up must only hold back its own
-// token, not the other notifications.
+// token, not the progress of another request or the other notifications.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_stalled_progress_handler_does_not_hold_back_other_notifications()
--> anyhow::Result<()> {
+async fn test_stalled_progress_handler_only_holds_back_its_token() -> anyhow::Result<()> {
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     let server = tokio::spawn(async move {
         BurstServer::new().serve(server_io).await?.waiting().await?;
         anyhow::Ok(())
     });
     let client = GatedClient {
+        gated_token: Arc::default(),
         gate: Arc::new(tokio::sync::Semaphore::new(0)),
         recorder: RecordingClient::default(),
     };
     let service = client.clone().serve(client_io).await?;
-    call_burst(service.peer()).await?;
+    let (first, second) = tokio::try_join!(call_burst(service.peer()), call_burst(service.peer()))?;
 
-    wait_for_len(&client.recorder.logs, BURST).await?;
-    assert!(client.recorder.progress.lock().unwrap().is_empty());
-    assert_eq!(inversions(&client.recorder.logs.lock().unwrap()), 0);
+    let gated = client.gated_token.lock().unwrap().clone().expect("no progress arrived");
+    let free = if gated == first { second } else { first };
+    let recorder = &client.recorder;
+    wait_until(|| {
+        recorder.progress_of(&free).len() >= BURST as usize
+            && recorder.logs().len() >= 2 * BURST as usize
+    })
+    .await?;
+    assert_eq!(recorder.progress_of(&free), steps(BURST));
+    assert!(recorder.progress_of(&gated).is_empty());
 
     client.gate.add_permits(BURST as usize);
-    wait_for_len(&client.recorder.progress, BURST).await?;
-    assert_eq!(inversions(&client.recorder.progress.lock().unwrap()), 0);
+    wait_until(|| recorder.progress_of(&gated).len() >= BURST as usize).await?;
+    assert_eq!(recorder.progress_of(&gated), steps(BURST));
 
     service.cancel().await?;
     let _ = server.await;
