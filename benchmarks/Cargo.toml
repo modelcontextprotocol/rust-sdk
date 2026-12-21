@@ -1,0 +1,18 @@
+[package]
+name = "rmcp-benchmarks"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# CI runs this same harness against both revisions, even if the base lacks it.
+[workspace]
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false }
+rmcp = { path = "../crates/rmcp" }
+serde_json = "1"
+
+[[bench]]
+name = "jsonrpc"
+path = "jsonrpc.rs"
+harness = false
