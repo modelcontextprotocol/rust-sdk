@@ -1825,6 +1825,13 @@ where
             futures::stream::FuturesUnordered::<
                 std::pin::Pin<Box<dyn Future<Output = SendTaskResult> + Send>>,
             >::new();
+        // The handler of a peer notification first waits for the handler of the
+        // previous notification in its lane, so that handlers see notifications
+        // in the order they were read, also on a multi-thread runtime. Each
+        // progress token is a lane of its own, so a slow progress consumer only
+        // holds back its own token; all other notifications share one lane.
+        let mut notification_lanes =
+            HashMap::<Option<ProgressToken>, tokio::task::JoinHandle<()>>::new();
         #[derive(Debug)]
         enum SendTaskResult {
             Request {
@@ -2267,6 +2274,9 @@ where
                         peer.notify_progress_timeout_watcher(progress_token).await;
                     }
                     {
+                        let lane = notification.progress_token().cloned();
+                        notification_lanes.retain(|_, handler| !handler.is_finished());
+                        let previous = notification_lanes.remove(&lane);
                         let service = shared_service.clone();
                         let mut extensions = Extensions::new();
                         let mut meta = NotificationMetaObject::new();
@@ -2279,12 +2289,18 @@ where
                             extensions,
                         };
                         let current_span = tracing::Span::current();
-                        spawn_service_task(async move {
+                        let handler = spawn_service_task(async move {
+                            if let Some(previous) = previous {
+                                // Its result does not matter: a panic in the previous
+                                // handler must not stop this one.
+                                let _ = previous.await;
+                            }
                             let result = service.handle_notification(notification, context).await;
                             if let Err(error) = result {
                                 tracing::warn!(%error, "Error sending notification");
                             }
                         }.instrument(current_span));
+                        notification_lanes.insert(lane, handler);
                     }
                 }
                 Event::PeerMessage(JsonRpcMessage::Response(JsonRpcResponse {
