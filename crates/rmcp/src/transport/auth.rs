@@ -10511,11 +10511,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case::set_before_configuration(true)]
-    #[case::set_after_configuration(false)]
+    #[case::set_before_configuration(true, Some("https://auth.example.com"))]
+    #[case::set_after_configuration(false, Some("https://auth.example.com"))]
+    #[case::no_issuer_in_metadata(true, None)]
     #[tokio::test]
     async fn allowing_a_missing_response_issuer_completes_a_callback_from_another_origin(
         #[case] before_configuration: bool,
+        #[case] issuer: Option<&str>,
     ) {
         let client = RecordingOAuthHttpClient::with_responses(vec![token_response()]);
         let mut manager = AuthorizationManager::new_with_oauth_http_client(
@@ -10524,7 +10526,10 @@ mod tests {
         )
         .await
         .unwrap();
-        manager.set_metadata(cross_origin_authorization_metadata());
+        manager.set_metadata(AuthorizationMetadata {
+            issuer: issuer.map(str::to_string),
+            ..cross_origin_authorization_metadata()
+        });
         if before_configuration {
             manager.set_allow_missing_response_issuer(true);
         }
