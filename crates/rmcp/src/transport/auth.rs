@@ -496,7 +496,10 @@ impl std::fmt::Debug for StoredAuthorizationState {
                 "token_endpoint",
                 &self.token_endpoint.as_deref().map(url_for_display),
             )
-            .field("redirect_uri", &self.redirect_uri)
+            .field(
+                "redirect_uri",
+                &self.redirect_uri.as_deref().map(url_for_display),
+            )
             .finish()
     }
 }
@@ -8837,11 +8840,18 @@ mod tests {
     fn test_stored_authorization_state_debug_redacts_secrets() {
         let pkce = PkceCodeVerifier::new("super-secret-verifier".to_string());
         let csrf = CsrfToken::new("super-secret-csrf".to_string());
-        let state = StoredAuthorizationState::new(&pkce, &csrf);
+        let state = StoredAuthorizationState::new(&pkce, &csrf).with_redirect_uri(
+            "http://callback-user:callback-pass@127.0.0.1:41001/callback?ticket=callback-ticket#frag",
+        );
         let debug_output = format!("{:?}", state);
 
         assert!(!debug_output.contains("super-secret-verifier"));
         assert!(!debug_output.contains("super-secret-csrf"));
+        assert!(!debug_output.contains("callback-user"));
+        assert!(!debug_output.contains("callback-pass"));
+        assert!(!debug_output.contains("callback-ticket"));
+        assert!(!debug_output.contains("#frag"));
+        assert!(debug_output.contains("http://127.0.0.1:41001/callback"));
         assert!(debug_output.contains("[REDACTED]"));
         assert!(debug_output.contains("expected_issuer"));
         assert!(debug_output.contains("created_at"));
