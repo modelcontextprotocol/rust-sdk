@@ -291,6 +291,22 @@ For them, `handle_callback` fails with `AuthError::AuthorizationServerMissingIss
 If the metadata names no issuer, the authorization endpoint must be on the
 token endpoint's origin.
 
+**Behaviour change:** earlier releases accepted a callback without `iss` from an
+authorization server whose authorization endpoint is on another origin than its
+issuer. If your authorization server does not send `iss`,
+`AuthorizationManager::set_allow_missing_response_issuer(true)` accepts such a
+callback again. Set it before the authorization URL is created; with
+`OAuthState`, before `start_authorization`:
+
+```rust ignore
+if let OAuthState::Unauthorized(manager) = &mut oauth_state {
+    manager.set_allow_missing_response_issuer(true);
+}
+```
+
+A server that advertises `authorization_response_iss_parameter_supported` must
+still send `iss`, and an `iss` other than the issuer is still refused.
+
 ### 5. Use Authorized Streamable HTTP Transport and create client
 
 ```rust ignore
