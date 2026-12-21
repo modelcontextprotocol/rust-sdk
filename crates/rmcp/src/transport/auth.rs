@@ -1361,11 +1361,12 @@ pub struct AuthorizationManager {
     /// `issuer` of the metadata `oauth_client` was configured from, kept so
     /// later metadata changes don't alter which server the client stands for.
     client_issuer: Option<String>,
-    /// Whether the authorization callback must carry `iss`: the metadata
-    /// `oauth_client` was configured from advertises
-    /// `authorization_response_iss_parameter_supported`, or its authorization
-    /// endpoint is on another origin than its issuer.
-    client_requires_issuer: bool,
+    /// Whether the metadata `oauth_client` was configured from advertises
+    /// `authorization_response_iss_parameter_supported`.
+    client_advertises_response_issuer: bool,
+    /// Whether the authorization endpoint `oauth_client` was configured with
+    /// is on another origin than its issuer.
+    client_authorization_on_other_origin: bool,
     credential_store: Arc<dyn CredentialStore>,
     state_store: Arc<dyn StateStore>,
     base_url: Url,
@@ -1382,6 +1383,7 @@ pub struct AuthorizationManager {
     /// OIDC Dynamic Client Registration `application_type` (SEP-837)
     application_type: Option<String>,
     allow_missing_issuer: bool,
+    allow_missing_response_issuer: bool,
     /// Issuer the caller expects the authorization server metadata to name.
     /// `None` accepts whichever authorization server discovery finds.
     expected_issuer: Option<String>,
@@ -1724,7 +1726,8 @@ impl AuthorizationManager {
             metadata: None,
             oauth_client: None,
             client_issuer: None,
-            client_requires_issuer: false,
+            client_advertises_response_issuer: false,
+            client_authorization_on_other_origin: false,
             credential_store: Arc::new(InMemoryCredentialStore::new()),
             state_store: Arc::new(InMemoryStateStore::new()),
             base_url,
@@ -1737,6 +1740,7 @@ impl AuthorizationManager {
             discovered_resource: RwLock::new(None),
             application_type: Some(DEFAULT_APPLICATION_TYPE.to_string()),
             allow_missing_issuer: false,
+            allow_missing_response_issuer: false,
             expected_issuer: None,
             allow_private_metadata_addresses: false,
             refresh_scopes: None,
@@ -1784,8 +1788,34 @@ impl AuthorizationManager {
     /// Metadata without an `issuer` is still refused once
     /// [`Self::set_expected_issuer`] is set, because there is no issuer to
     /// compare with the expected one.
+    ///
+    /// This covers the `issuer` field of the metadata. For the `iss`
+    /// parameter of the authorization callback, see
+    /// [`Self::set_allow_missing_response_issuer`].
     pub fn set_allow_missing_issuer(&mut self, allow: bool) {
         self.allow_missing_issuer = allow;
+    }
+
+    /// Configure whether an authorization callback without the RFC 9207 `iss`
+    /// parameter is accepted from an authorization server whose authorization
+    /// endpoint is on another origin than its issuer.
+    ///
+    /// The default is `false`: only `iss` ties a code from such an endpoint to
+    /// the issuer, so the callback fails with
+    /// [`AuthError::AuthorizationServerMissingIssuer`]. Set this to `true` only
+    /// for compatibility with an authorization server that serves its
+    /// authorization endpoint on another origin and does not send `iss`.
+    ///
+    /// This covers the `iss` parameter of the authorization callback, not the
+    /// `issuer` field of the metadata, which [`Self::set_allow_missing_issuer`]
+    /// covers. A callback is still refused when its `iss` is not the issuer,
+    /// and when it has none and the metadata advertises
+    /// `authorization_response_iss_parameter_supported`.
+    ///
+    /// Call this before [`Self::get_authorization_url`]. An authorization URL
+    /// created earlier keeps the requirement it was created with.
+    pub fn set_allow_missing_response_issuer(&mut self, allow: bool) {
+        self.allow_missing_response_issuer = allow;
     }
 
     /// Set the issuer of the authorization server this client expects to use.
@@ -2148,12 +2178,11 @@ impl AuthorizationManager {
 
         // A code from an authorization endpoint on another origin than the issuer
         // can only be tied to the issuer by the callback's `iss` (RFC 9207).
-        let requires_issuer = Self::requires_response_issuer(metadata)
-            || !Self::authorization_endpoint_shares_origin(
-                auth_url.url(),
-                metadata.issuer.as_deref(),
-                token_url.url(),
-            );
+        let authorization_on_other_origin = !Self::authorization_endpoint_shares_origin(
+            auth_url.url(),
+            metadata.issuer.as_deref(),
+            token_url.url(),
+        );
 
         let client_id = ClientId::new(config.client_id);
         let redirect_url = RedirectUrl::new(config.redirect_uri.clone())
@@ -2186,7 +2215,8 @@ impl AuthorizationManager {
         }
 
         self.client_issuer = metadata.issuer.clone();
-        self.client_requires_issuer = requires_issuer;
+        self.client_advertises_response_issuer = Self::requires_response_issuer(metadata);
+        self.client_authorization_on_other_origin = authorization_on_other_origin;
         self.oauth_client = Some(client_builder);
         Ok(())
     }
@@ -2352,6 +2382,17 @@ impl AuthorizationManager {
             .unwrap_or(false)
     }
 
+    /// Whether the authorization callback for the configured client must carry
+    /// `iss`: its metadata advertises
+    /// `authorization_response_iss_parameter_supported`, or its authorization
+    /// endpoint is on another origin than its issuer and
+    /// `allow_missing_response_issuer` is not set. The flag is read here, not
+    /// when the client is configured, so it applies whenever it is set.
+    fn client_requires_issuer(&self) -> bool {
+        self.client_advertises_response_issuer
+            || (self.client_authorization_on_other_origin && !self.allow_missing_response_issuer)
+    }
+
     /// generate authorization url
     pub async fn get_authorization_url(&self, scopes: &[&str]) -> Result<String, AuthError> {
         self.get_authorization_url_with_redirect(scopes, None).await
@@ -2399,7 +2440,7 @@ impl AuthorizationManager {
         // token endpoint are those of the client that built the URL, and so is whether the
         // callback must carry `iss`.
         let expected_issuer = self.client_issuer.clone();
-        let require_issuer = self.client_requires_issuer;
+        let require_issuer = self.client_requires_issuer();
         let effective_redirect = redirect_override
             .as_ref()
             .or_else(|| oauth_client.redirect_uri());
@@ -2838,7 +2879,7 @@ impl AuthorizationManager {
         self.validate_authorization_state_server(&stored_state, oauth_client)?;
         // The state belongs to this client, so it is held to this client's
         // requirement even when an earlier version saved it without one.
-        stored_state.require_issuer |= self.client_requires_issuer;
+        stored_state.require_issuer |= self.client_requires_issuer();
         Self::validate_authorization_response_issuer(&stored_state, received_issuer)?;
 
         let redirect_override = stored_state
@@ -4184,6 +4225,13 @@ impl AuthorizationManager {
         // auth_url is required by the type but won't be used for client credentials
         let auth_url = AuthUrl::new(metadata.authorization_endpoint.clone())
             .map_err(|e| AuthError::OAuthError(format!("Invalid authorization URL: {}", e)))?;
+        // recorded as in configure_client, so no requirement is left over from
+        // a client configured earlier
+        let authorization_on_other_origin = !Self::authorization_endpoint_shares_origin(
+            auth_url.url(),
+            metadata.issuer.as_deref(),
+            token_url.url(),
+        );
 
         let client_id = ClientId::new(config.client_id().to_string());
 
@@ -4225,7 +4273,8 @@ impl AuthorizationManager {
         }
 
         self.client_issuer = metadata.issuer.clone();
-        self.client_requires_issuer = Self::requires_response_issuer(metadata);
+        self.client_advertises_response_issuer = Self::requires_response_issuer(metadata);
+        self.client_authorization_on_other_origin = authorization_on_other_origin;
         self.oauth_client = Some(client_builder);
         Ok(())
     }
@@ -10416,6 +10465,100 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(client.requests().len(), 1);
+    }
+
+    #[rstest]
+    #[case::set_before_configuration(true)]
+    #[case::set_after_configuration(false)]
+    #[tokio::test]
+    async fn allowing_a_missing_response_issuer_completes_a_callback_from_another_origin(
+        #[case] before_configuration: bool,
+    ) {
+        let client = RecordingOAuthHttpClient::with_responses(vec![token_response()]);
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client.clone()),
+        )
+        .await
+        .unwrap();
+        manager.set_metadata(cross_origin_authorization_metadata());
+        if before_configuration {
+            manager.set_allow_missing_response_issuer(true);
+        }
+        manager.configure_client_id("test-client-id").unwrap();
+        if !before_configuration {
+            manager.set_allow_missing_response_issuer(true);
+        }
+
+        let state = state_parameter(&manager.get_authorization_url(&[]).await.unwrap());
+        manager
+            .exchange_code_for_token("code", &state)
+            .await
+            .unwrap();
+
+        assert_eq!(client.requests().len(), 1);
+        assert!(manager.state_store.load(&state).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn allowing_a_missing_response_issuer_still_refuses_another_issuer() {
+        let client = RecordingOAuthHttpClient::with_responses(vec![token_response()]);
+        let mut manager = code_exchange_manager(
+            &client,
+            &InMemoryStateStore::new(),
+            &InMemoryCredentialStore::new(),
+            cross_origin_authorization_metadata(),
+        )
+        .await;
+        manager.set_allow_missing_response_issuer(true);
+
+        let state = state_parameter(&manager.get_authorization_url(&[]).await.unwrap());
+        let error = manager
+            .exchange_code_for_token_with_issuer("code", &state, Some("https://login.example.org"))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            AuthError::AuthorizationServerMismatch { expected_issuer, received_issuer }
+                if expected_issuer == "https://auth.example.com"
+                    && received_issuer == "https://login.example.org"
+        ));
+        assert!(client.requests().is_empty());
+    }
+
+    #[rstest]
+    #[case::same_origin("https://auth.example.com/authorize")]
+    #[case::another_origin("https://login.example.org/authorize")]
+    #[tokio::test]
+    async fn allowing_a_missing_response_issuer_does_not_relax_a_server_that_advertises_it(
+        #[case] authorization_endpoint: &str,
+    ) {
+        let client = RecordingOAuthHttpClient::with_responses(vec![token_response()]);
+        let mut manager = code_exchange_manager(
+            &client,
+            &InMemoryStateStore::new(),
+            &InMemoryCredentialStore::new(),
+            AuthorizationMetadata {
+                authorization_endpoint: authorization_endpoint.to_string(),
+                ..metadata_requiring_response_issuer(true)
+            },
+        )
+        .await;
+        manager.set_allow_missing_response_issuer(true);
+
+        let state = state_parameter(&manager.get_authorization_url(&[]).await.unwrap());
+        let error = manager
+            .exchange_code_for_token("code", &state)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            AuthError::AuthorizationServerMissingIssuer { expected_issuer }
+                if expected_issuer == "https://auth.example.com"
+        ));
+        assert!(client.requests().is_empty());
     }
 
     fn code_exchange_response() -> HttpResponse {
