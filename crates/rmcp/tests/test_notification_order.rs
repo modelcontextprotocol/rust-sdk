@@ -232,12 +232,14 @@ async fn test_stalled_progress_handler_only_holds_back_its_token() -> anyhow::Re
     let service = client.clone().serve(client_io).await?;
     let (first, second) = tokio::try_join!(call_burst(service.peer()), call_burst(service.peer()))?;
 
+    // The responses can arrive before any progress handler has run.
+    wait_until(|| client.gated_token.lock().unwrap().is_some()).await?;
     let gated = client
         .gated_token
         .lock()
         .unwrap()
         .clone()
-        .expect("no progress arrived");
+        .expect("checked above");
     let free = if gated == first { second } else { first };
     let recorder = &client.recorder;
     wait_until(|| {
@@ -254,5 +256,63 @@ async fn test_stalled_progress_handler_only_holds_back_its_token() -> anyhow::Re
 
     service.cancel().await?;
     let _ = server.await;
+    Ok(())
+}
+
+/// Holds every resource updated notification until the gate is opened.
+#[derive(Clone)]
+struct GatedUpdatesClient {
+    gate: Arc<tokio::sync::Semaphore>,
+    recorder: RecordingClient,
+    tool_list_changed: Arc<tokio::sync::Notify>,
+}
+
+impl ClientHandler for GatedUpdatesClient {
+    async fn on_resource_updated(
+        &self,
+        params: ResourceUpdatedNotificationParam,
+        context: NotificationContext<RoleClient>,
+    ) {
+        let _permit = self.gate.acquire().await;
+        self.recorder.on_resource_updated(params, context).await;
+    }
+
+    async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        self.tool_list_changed.notify_one();
+    }
+}
+
+// A handler that is not keeping up must only hold back later notifications of
+// its own method.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_stalled_handler_only_holds_back_its_method() -> anyhow::Result<()> {
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let client = GatedUpdatesClient {
+        gate: Arc::new(tokio::sync::Semaphore::new(0)),
+        recorder: RecordingClient::default(),
+        tool_list_changed: Arc::default(),
+    };
+    let server = BurstServer::new().serve(server_io);
+    let service = client.clone().serve(client_io);
+    let (server, service) = tokio::join!(server, service);
+    let (server, service) = (server?, service?);
+
+    for step in 0..BURST {
+        let uri = format!("{URI_PREFIX}{step}");
+        server
+            .notify_resource_updated(ResourceUpdatedNotificationParam::new(uri))
+            .await?;
+    }
+    server.notify_tool_list_changed().await?;
+    tokio::time::timeout(WAIT, client.tool_list_changed.notified()).await?;
+    assert!(client.recorder.updates().is_empty());
+
+    client.gate.add_permits(BURST as usize);
+    let recorder = &client.recorder;
+    wait_until(|| recorder.updates().len() >= BURST as usize).await?;
+    assert_eq!(recorder.updates(), (0..BURST).collect::<Vec<_>>());
+
+    service.cancel().await?;
+    server.cancel().await?;
     Ok(())
 }
