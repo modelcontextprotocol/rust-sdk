@@ -10366,11 +10366,14 @@ mod tests {
         manager.set_metadata(cross_origin_authorization_metadata());
         manager.configure_client_id("test-client-id").unwrap();
 
-        manager
+        let error = manager
             .exchange_code_for_token("code", &state)
             .await
             .unwrap_err();
 
+        assert!(
+            matches!(error, AuthError::AuthorizationFailed(message) if message.contains("Authorization was started for"))
+        );
         assert!(client.requests().is_empty());
         assert!(manager.state_store.load(&state).await.unwrap().is_some());
     }
