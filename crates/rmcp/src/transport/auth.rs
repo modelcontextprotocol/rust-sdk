@@ -462,6 +462,9 @@ pub struct StoredAuthorizationState {
     /// endpoint and issuer, so keep it when persisting authorization state.
     #[serde(default)]
     pub token_endpoint: Option<String>,
+    /// effective redirect URI bound to this authorization round
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
 }
 
 /// `url` without its userinfo, query and fragment, for errors, logs and
@@ -492,6 +495,10 @@ impl std::fmt::Debug for StoredAuthorizationState {
             .field(
                 "token_endpoint",
                 &self.token_endpoint.as_deref().map(url_for_display),
+            )
+            .field(
+                "redirect_uri",
+                &self.redirect_uri.as_deref().map(url_for_display),
             )
             .finish()
     }
@@ -546,6 +553,7 @@ impl StoredAuthorizationState {
                 .unwrap_or(0),
             requested_scopes: Vec::new(),
             token_endpoint: None,
+            redirect_uri: None,
         }
     }
 
@@ -559,6 +567,12 @@ impl StoredAuthorizationState {
     /// URL.
     pub fn with_token_endpoint(mut self, token_endpoint: Option<String>) -> Self {
         self.token_endpoint = token_endpoint;
+        self
+    }
+
+    /// record the effective redirect URI bound to this authorization round
+    pub fn with_redirect_uri(mut self, redirect_uri: impl Into<String>) -> Self {
+        self.redirect_uri = Some(redirect_uri.into());
         self
     }
 
@@ -2329,11 +2343,26 @@ impl AuthorizationManager {
 
     /// generate authorization url
     pub async fn get_authorization_url(&self, scopes: &[&str]) -> Result<String, AuthError> {
+        self.get_authorization_url_with_redirect(scopes, None).await
+    }
+
+    async fn get_authorization_url_with_redirect(
+        &self,
+        scopes: &[&str],
+        redirect_uri: Option<&str>,
+    ) -> Result<String, AuthError> {
         let oauth_client = self
             .oauth_client
             .as_ref()
             .ok_or_else(|| AuthError::InternalError("OAuth client not configured".to_string()))?;
         self.validate_server_metadata("code")?;
+
+        let redirect_override = redirect_uri
+            .map(|uri| {
+                RedirectUrl::new(uri.to_string())
+                    .map_err(|e| AuthError::OAuthError(format!("Invalid redirect URL: {e}")))
+            })
+            .transpose()?;
 
         // generate pkce challenge
         let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
@@ -2343,6 +2372,9 @@ impl AuthorizationManager {
             .authorize_url(CsrfToken::new_random)
             .set_pkce_challenge(pkce_challenge)
             .add_extra_param("resource", self.oauth_resource().await);
+        if let Some(redirect) = &redirect_override {
+            auth_request = auth_request.set_redirect_uri(std::borrow::Cow::Owned(redirect.clone()));
+        }
 
         // add request scopes
         for scope in scopes {
@@ -2357,7 +2389,10 @@ impl AuthorizationManager {
         // callback must carry `iss`.
         let expected_issuer = self.client_issuer.clone();
         let require_issuer = self.client_requires_issuer;
-        let stored_state = StoredAuthorizationState::new_with_expected_issuer(
+        let effective_redirect = redirect_override
+            .as_ref()
+            .or_else(|| oauth_client.redirect_uri());
+        let mut stored_state = StoredAuthorizationState::new_with_expected_issuer(
             &pkce_verifier,
             &csrf_token,
             expected_issuer,
@@ -2365,6 +2400,9 @@ impl AuthorizationManager {
         )
         .with_requested_scopes(scopes.iter().map(|s| s.to_string()).collect())
         .with_token_endpoint(Some(oauth_client.token_uri().to_string()));
+        if let Some(redirect) = effective_redirect {
+            stored_state = stored_state.with_redirect_uri(redirect.as_str());
+        }
         self.state_store
             .save(csrf_token.secret(), stored_state)
             .await?;
@@ -2579,10 +2617,23 @@ impl AuthorizationManager {
     /// attempt to upgrade scopes after receiving a 403 insufficient_scope error.
     /// returns the authorization URL for re-authorization with upgraded scopes.
     pub async fn request_scope_upgrade(&self, required_scope: &str) -> Result<String, AuthError> {
+        self.request_scope_upgrade_with_redirect(required_scope, None)
+            .await
+    }
+
+    async fn request_scope_upgrade_with_redirect(
+        &self,
+        required_scope: &str,
+        redirect_uri: Option<&str>,
+    ) -> Result<String, AuthError> {
         if !self.scope_upgrade_config.auto_upgrade {
             return Err(AuthError::InvalidScope(
                 "Scope upgrade is disabled".to_string(),
             ));
+        }
+        if let Some(uri) = redirect_uri {
+            RedirectUrl::new(uri.to_string())
+                .map_err(|e| AuthError::OAuthError(format!("Invalid redirect URL: {e}")))?;
         }
 
         let mut attempts = self.scope_upgrade_attempts.write().await;
@@ -2606,7 +2657,8 @@ impl AuthorizationManager {
         );
 
         let scope_refs: Vec<&str> = upgraded_scopes.iter().map(|s| s.as_str()).collect();
-        self.get_authorization_url(&scope_refs).await
+        self.get_authorization_url_with_redirect(&scope_refs, redirect_uri)
+            .await
     }
 
     /// reset scope upgrade attempt counter
@@ -2734,6 +2786,17 @@ impl AuthorizationManager {
         csrf_token: &str,
         received_issuer: Option<&str>,
     ) -> Result<OAuthTokenResponse, AuthError> {
+        self.exchange_code_for_token_inner(code, csrf_token, received_issuer, None)
+            .await
+    }
+
+    async fn exchange_code_for_token_inner(
+        &self,
+        code: &str,
+        csrf_token: &str,
+        received_issuer: Option<&str>,
+        session_redirect_uri: Option<&str>,
+    ) -> Result<OAuthTokenResponse, AuthError> {
         debug!("start exchange code for token: {:?}", code);
         let oauth_client = self
             .oauth_client
@@ -2748,6 +2811,16 @@ impl AuthorizationManager {
 
         Self::validate_authorization_response_issuer(&stored_state, received_issuer)?;
         self.validate_authorization_state_server(&stored_state, oauth_client)?;
+
+        let redirect_override = stored_state
+            .redirect_uri
+            .as_deref()
+            .or_else(|| session_redirect_uri.filter(|uri| !uri.is_empty()))
+            .map(|uri| {
+                RedirectUrl::new(uri.to_string())
+                    .map_err(|e| AuthError::OAuthError(format!("Invalid redirect URL: {e}")))
+            })
+            .transpose()?;
 
         // Consume state only after the callback is bound to the expected issuer
         // and this client is confirmed to be configured for the authorization
@@ -2766,10 +2839,15 @@ impl AuthorizationManager {
         debug!("client_id: {:?}", oauth_client.client_id());
 
         // exchange token
-        let token_result = match oauth_client
+        let mut token_request = oauth_client
             .exchange_code(AuthorizationCode::new(code.to_string()))
             .set_pkce_verifier(pkce_verifier)
-            .add_extra_param("resource", self.oauth_resource().await)
+            .add_extra_param("resource", self.oauth_resource().await);
+        if let Some(redirect) = &redirect_override {
+            token_request =
+                token_request.set_redirect_uri(std::borrow::Cow::Owned(redirect.clone()));
+        }
+        let token_result = match token_request
             .request_async(&OAuth2HttpClient {
                 client: self.http_client.as_ref(),
                 redirect_policy: OAuthHttpRedirectPolicy::Stop,
@@ -4607,7 +4685,7 @@ impl AuthorizationSession {
         issuer: Option<&str>,
     ) -> Result<OAuthTokenResponse, AuthError> {
         self.auth_manager
-            .exchange_code_for_token_with_issuer(code, csrf_token, issuer)
+            .exchange_code_for_token_inner(code, csrf_token, issuer, Some(&self.redirect_uri))
             .await
     }
 
@@ -4928,7 +5006,10 @@ impl OAuthState {
                 "Not in authorized state".to_string(),
             ));
         };
-        let auth_url = match manager.request_scope_upgrade(required_scope).await {
+        let auth_url = match manager
+            .request_scope_upgrade_with_redirect(required_scope, Some(redirect_uri))
+            .await
+        {
             Ok(url) => url,
             Err(e) => {
                 *self = OAuthState::Authorized(manager);
@@ -8759,11 +8840,18 @@ mod tests {
     fn test_stored_authorization_state_debug_redacts_secrets() {
         let pkce = PkceCodeVerifier::new("super-secret-verifier".to_string());
         let csrf = CsrfToken::new("super-secret-csrf".to_string());
-        let state = StoredAuthorizationState::new(&pkce, &csrf);
+        let state = StoredAuthorizationState::new(&pkce, &csrf).with_redirect_uri(
+            "http://callback-user:callback-pass@127.0.0.1:41001/callback?ticket=callback-ticket#frag",
+        );
         let debug_output = format!("{:?}", state);
 
         assert!(!debug_output.contains("super-secret-verifier"));
         assert!(!debug_output.contains("super-secret-csrf"));
+        assert!(!debug_output.contains("callback-user"));
+        assert!(!debug_output.contains("callback-pass"));
+        assert!(!debug_output.contains("callback-ticket"));
+        assert!(!debug_output.contains("#frag"));
+        assert!(debug_output.contains("http://127.0.0.1:41001/callback"));
         assert!(debug_output.contains("[REDACTED]"));
         assert!(debug_output.contains("expected_issuer"));
         assert!(debug_output.contains("created_at"));
@@ -13890,5 +13978,267 @@ mod tests {
             "old-refresh"
         );
         assert!(store.lock.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn scope_upgrade_uses_supplied_redirect_uri_in_authorize_and_token_requests() {
+        let initial_callback = "http://127.0.0.1:41001/callback";
+        let upgrade_callback = "http://127.0.0.1:41002/callback";
+        let mut responses = preregistered_discovery_responses();
+        responses.push(http_response(
+            200,
+            serde_json::json!({
+                "access_token": "initial-access-token",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "scope": "read"
+            }),
+        ));
+        responses.push(http_response(
+            200,
+            serde_json::json!({
+                "access_token": "upgraded-access-token",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "scope": "read write"
+            }),
+        ));
+        let client = RecordingOAuthHttpClient::with_responses(responses);
+        let mut oauth_state = super::OAuthState::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client.clone()),
+        )
+        .await
+        .unwrap();
+
+        let request = AuthorizationRequest::new(initial_callback)
+            .with_preregistered_client("preregistered-client")
+            .with_scopes(["read"]);
+        oauth_state.start_authorization(request).await.unwrap();
+        let initial_auth_url = oauth_state.get_authorization_url().await.unwrap();
+        let initial_query = auth_url_query(&initial_auth_url);
+        assert_eq!(
+            initial_query.get("redirect_uri").map(String::as_str),
+            Some(initial_callback)
+        );
+        let initial_csrf = initial_query.get("state").unwrap().clone();
+        oauth_state
+            .handle_callback("initial-code", &initial_csrf)
+            .await
+            .unwrap();
+
+        let upgrade_auth_url = oauth_state
+            .request_scope_upgrade("write", upgrade_callback)
+            .await
+            .unwrap();
+        let upgrade_query = auth_url_query(&upgrade_auth_url);
+        let upgrade_redirects: Vec<String> = Url::parse(&upgrade_auth_url)
+            .unwrap()
+            .query_pairs()
+            .filter_map(|(k, v)| (k == "redirect_uri").then(|| v.into_owned()))
+            .collect();
+        assert_eq!(upgrade_redirects, vec![upgrade_callback]);
+        let upgrade_csrf = upgrade_query.get("state").unwrap().clone();
+        oauth_state
+            .handle_callback("upgrade-code", &upgrade_csrf)
+            .await
+            .unwrap();
+
+        let token_requests: Vec<_> = client
+            .requests()
+            .into_iter()
+            .filter(|req| req.uri == "https://auth.example.com/token")
+            .collect();
+        assert_eq!(token_requests.len(), 2);
+        let upgrade_form: Vec<(String, String)> =
+            url::form_urlencoded::parse(&token_requests[1].body)
+                .into_owned()
+                .collect();
+        let token_redirects: Vec<&str> = upgrade_form
+            .iter()
+            .filter_map(|(k, v)| (k == "redirect_uri").then_some(v.as_str()))
+            .collect();
+        assert_eq!(token_redirects, vec![upgrade_callback]);
+    }
+
+    #[tokio::test]
+    async fn scope_upgrade_persists_redirect_uri_and_rejects_invalid_uri_without_mutation() {
+        let initial_callback = "http://127.0.0.1:41001/callback";
+        let upgrade_callback = "http://127.0.0.1:41002/callback";
+        let mut responses = preregistered_discovery_responses();
+        responses.push(http_response(
+            200,
+            serde_json::json!({
+                "access_token": "initial-access-token",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "scope": "read"
+            }),
+        ));
+        responses.push(http_response(
+            200,
+            serde_json::json!({
+                "access_token": "upgraded-access-token",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "scope": "read write"
+            }),
+        ));
+        let client = RecordingOAuthHttpClient::with_responses(responses);
+        let mut oauth_state = super::OAuthState::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client.clone()),
+        )
+        .await
+        .unwrap();
+
+        let request = AuthorizationRequest::new(initial_callback)
+            .with_preregistered_client("preregistered-client")
+            .with_scopes(["read"]);
+        oauth_state.start_authorization(request).await.unwrap();
+        let initial_auth_url = oauth_state.get_authorization_url().await.unwrap();
+        let initial_csrf = auth_url_query(&initial_auth_url)
+            .get("state")
+            .unwrap()
+            .clone();
+        oauth_state
+            .handle_callback("initial-code", &initial_csrf)
+            .await
+            .unwrap();
+
+        // An invalid redirect URI fails before incrementing upgrade attempts or mutating state.
+        let invalid_err = oauth_state
+            .request_scope_upgrade("write", "not a url")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(invalid_err, AuthError::OAuthError(_)),
+            "{invalid_err:?}"
+        );
+        assert!(matches!(oauth_state, super::OAuthState::Authorized(_)));
+
+        let upgrade_auth_url = oauth_state
+            .request_scope_upgrade("write", upgrade_callback)
+            .await
+            .unwrap();
+        let upgrade_csrf = auth_url_query(&upgrade_auth_url)
+            .get("state")
+            .unwrap()
+            .clone();
+
+        // Simulate completing the callback directly through the manager from stored PKCE state.
+        let manager = match oauth_state {
+            super::OAuthState::Session(session) => session.auth_manager,
+            _ => panic!("expected Session state after request_scope_upgrade"),
+        };
+        assert_eq!(manager.get_scope_upgrade_attempts().await, 1);
+        let stored = manager
+            .state_store
+            .load(&upgrade_csrf)
+            .await
+            .unwrap()
+            .expect("upgrade PKCE state should record redirect_uri");
+        assert_eq!(stored.redirect_uri.as_deref(), Some(upgrade_callback));
+        let roundtrip: StoredAuthorizationState =
+            serde_json::from_str(&serde_json::to_string(&stored).unwrap()).unwrap();
+        assert_eq!(roundtrip.redirect_uri.as_deref(), Some(upgrade_callback));
+
+        manager
+            .exchange_code_for_token("upgrade-code", &upgrade_csrf)
+            .await
+            .unwrap();
+
+        let token_requests: Vec<_> = client
+            .requests()
+            .into_iter()
+            .filter(|req| req.uri == "https://auth.example.com/token")
+            .collect();
+        assert_eq!(token_requests.len(), 2);
+        let token_redirects: Vec<String> = url::form_urlencoded::parse(&token_requests[1].body)
+            .filter_map(|(k, v)| (k == "redirect_uri").then(|| v.into_owned()))
+            .collect();
+        assert_eq!(token_redirects, vec![upgrade_callback]);
+    }
+
+    #[tokio::test]
+    async fn scope_upgrade_without_override_keeps_authorize_redirect_uri() {
+        let configured_callback = "http://127.0.0.1:41001/callback";
+        let mismatched_session_callback = "http://127.0.0.1:41002/callback";
+        let mut responses = preregistered_discovery_responses();
+        responses.push(http_response(
+            200,
+            serde_json::json!({
+                "access_token": "initial-access-token",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "scope": "read"
+            }),
+        ));
+        responses.push(http_response(
+            200,
+            serde_json::json!({
+                "access_token": "upgraded-access-token",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "scope": "read write"
+            }),
+        ));
+        let client = RecordingOAuthHttpClient::with_responses(responses);
+        let mut oauth_state = super::OAuthState::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client.clone()),
+        )
+        .await
+        .unwrap();
+
+        let request = AuthorizationRequest::new(configured_callback)
+            .with_preregistered_client("preregistered-client")
+            .with_scopes(["read"]);
+        oauth_state.start_authorization(request).await.unwrap();
+        let initial_auth_url = oauth_state.get_authorization_url().await.unwrap();
+        let initial_csrf = auth_url_query(&initial_auth_url)
+            .get("state")
+            .unwrap()
+            .clone();
+        oauth_state
+            .handle_callback("initial-code", &initial_csrf)
+            .await
+            .unwrap();
+
+        let manager = match oauth_state {
+            super::OAuthState::Authorized(manager) => manager,
+            _ => panic!("expected Authorized state after initial callback"),
+        };
+
+        // Call manager.request_scope_upgrade directly (uses configured_callback :41001),
+        // then wrap in AuthorizationSession with a different redirect_uri (:41002).
+        let upgrade_auth_url = manager.request_scope_upgrade("write").await.unwrap();
+        let upgrade_query = auth_url_query(&upgrade_auth_url);
+        assert_eq!(
+            upgrade_query.get("redirect_uri").map(String::as_str),
+            Some(configured_callback)
+        );
+        let upgrade_csrf = upgrade_query.get("state").unwrap().clone();
+
+        let session = super::AuthorizationSession::for_scope_upgrade(
+            manager,
+            upgrade_auth_url,
+            mismatched_session_callback,
+        );
+        session
+            .handle_callback("upgrade-code", &upgrade_csrf)
+            .await
+            .unwrap();
+
+        let token_requests: Vec<_> = client
+            .requests()
+            .into_iter()
+            .filter(|req| req.uri == "https://auth.example.com/token")
+            .collect();
+        assert_eq!(token_requests.len(), 2);
+        let token_redirects: Vec<String> = url::form_urlencoded::parse(&token_requests[1].body)
+            .filter_map(|(k, v)| (k == "redirect_uri").then(|| v.into_owned()))
+            .collect();
+        assert_eq!(token_redirects, vec![configured_callback]);
     }
 }
