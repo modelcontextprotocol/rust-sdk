@@ -1798,11 +1798,14 @@ impl AuthorizationManager {
 
     /// Configure whether an authorization callback without the RFC 9207 `iss`
     /// parameter is accepted from an authorization server whose authorization
-    /// endpoint is on another origin than its issuer.
+    /// endpoint is on another origin than its issuer, or than its token
+    /// endpoint when the metadata names no issuer.
     ///
     /// The default is `false`: only `iss` ties a code from such an endpoint to
     /// the issuer, so the callback fails with
-    /// [`AuthError::AuthorizationServerMissingIssuer`]. Set this to `true` only
+    /// [`AuthError::AuthorizationServerMissingIssuer`], or with
+    /// [`AuthError::AuthorizationFailed`] when the metadata names no issuer.
+    /// Set this to `true` only
     /// for compatibility with an authorization server that serves its
     /// authorization endpoint on another origin and does not send `iss`.
     ///
@@ -1812,8 +1815,9 @@ impl AuthorizationManager {
     /// and when it has none and the metadata advertises
     /// `authorization_response_iss_parameter_supported`.
     ///
-    /// Call this before [`Self::get_authorization_url`]. An authorization URL
-    /// created earlier keeps the requirement it was created with.
+    /// Call this before [`Self::get_authorization_url`]. Turning it on does not
+    /// relax an authorization URL created earlier; turning it off applies to
+    /// it too.
     pub fn set_allow_missing_response_issuer(&mut self, allow: bool) {
         self.allow_missing_response_issuer = allow;
     }
@@ -2387,7 +2391,8 @@ impl AuthorizationManager {
     /// `authorization_response_iss_parameter_supported`, or its authorization
     /// endpoint is on another origin than its issuer and
     /// `allow_missing_response_issuer` is not set. The flag is read here, not
-    /// when the client is configured, so it applies whenever it is set.
+    /// when the client is configured, so it applies whether it is set before
+    /// or after the client is configured.
     fn client_requires_issuer(&self) -> bool {
         self.client_advertises_response_issuer
             || (self.client_authorization_on_other_origin && !self.allow_missing_response_issuer)
@@ -2855,8 +2860,9 @@ impl AuthorizationManager {
     /// authorization endpoint is on another origin than its issuer and
     /// [`Self::set_allow_missing_response_issuer`] does not allow that. When
     /// the metadata names no issuer, the token endpoint's origin stands in for
-    /// the issuer's, and the error is [`AuthError::AuthorizationFailed`]. A
-    /// callback whose `iss` is not the issuer is refused with
+    /// the issuer's, and a callback that needs `iss` or carries one is refused
+    /// with [`AuthError::AuthorizationFailed`]. Otherwise a callback whose
+    /// `iss` is not the issuer is refused with
     /// [`AuthError::AuthorizationServerMismatch`].
     ///
     /// The authorization state must record this client's token endpoint and

@@ -289,7 +289,7 @@ callback: those that advertise `authorization_response_iss_parameter_supported`,
 and those whose authorization endpoint is on another origin than their issuer.
 For them, `handle_callback` fails with `AuthError::AuthorizationServerMissingIssuer`.
 If the metadata names no issuer, the authorization endpoint must be on the
-token endpoint's origin.
+token endpoint's origin, unless `set_allow_missing_response_issuer` is set.
 
 **Behaviour change:** earlier releases accepted a callback without `iss` from an
 authorization server whose authorization endpoint is on another origin than its
