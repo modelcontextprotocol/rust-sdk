@@ -278,10 +278,34 @@ let auth_url = oauth_state.get_authorization_url().await?;
 println!("Please open the following URL in your browser for authorization:\n{}", auth_url);
 
 // handle callback - in real applications, this is typically done in a callback server
-let auth_code = "Authorization code (`code` param) obtained from browser after user authorization";
-let csrf_token = "CSRF token (`state` param) obtained from browser after user authorization";
-oauth_state.handle_callback(auth_code, csrf_token).await?;
+let callback_url = "Redirect URL the browser was sent to after user authorization, with its `code`, `state` and `iss` params";
+oauth_state.handle_callback_url(callback_url).await?;
 ```
+
+`handle_callback_url` reads `code`, `state` and the RFC 9207 `iss` parameter
+from the redirect URL and checks `iss` against the issuer. `handle_callback`
+takes only `code` and `state`. Some authorization servers need `iss` in the
+callback: those that advertise `authorization_response_iss_parameter_supported`,
+and those whose authorization endpoint is on another origin than their issuer.
+For them, `handle_callback` fails with `AuthError::AuthorizationServerMissingIssuer`.
+If the metadata names no issuer, the authorization endpoint must be on the
+token endpoint's origin, unless `set_allow_missing_response_issuer` is set.
+
+**Behaviour change:** earlier releases accepted a callback without `iss` from an
+authorization server whose authorization endpoint is on another origin than its
+issuer. If your authorization server does not send `iss`,
+`AuthorizationManager::set_allow_missing_response_issuer(true)` accepts such a
+callback again. Set it before the authorization URL is created; with
+`OAuthState`, before `start_authorization`:
+
+```rust ignore
+if let OAuthState::Unauthorized(manager) = &mut oauth_state {
+    manager.set_allow_missing_response_issuer(true);
+}
+```
+
+A server that advertises `authorization_response_iss_parameter_supported` must
+still send `iss`, and an `iss` other than the issuer is still refused.
 
 ### 5. Use Authorized Streamable HTTP Transport and create client
 
