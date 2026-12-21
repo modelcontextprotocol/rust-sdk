@@ -10268,12 +10268,7 @@ mod tests {
         .unwrap();
         manager.set_metadata(metadata);
         manager.configure_client_id("test-client-id").unwrap();
-        let auth_url = manager.get_authorization_url(&[]).await.unwrap();
-        let state = Url::parse(&auth_url)
-            .unwrap()
-            .query_pairs()
-            .find_map(|(key, value)| (key == "state").then(|| value.into_owned()))
-            .expect("authorization URL should contain state");
+        let state = state_parameter(&manager.get_authorization_url(&[]).await.unwrap());
         (manager, state)
     }
 
