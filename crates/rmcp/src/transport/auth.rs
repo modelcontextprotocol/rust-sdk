@@ -2825,10 +2825,13 @@ impl AuthorizationManager {
         )))
     }
 
-    /// exchange authorization code for access token
+    /// exchange authorization code for access token, for a callback without
+    /// `iss`
     ///
-    /// See [`Self::exchange_code_for_token_with_issuer`] for when the exchange
-    /// is refused.
+    /// This fails with [`AuthError::AuthorizationServerMissingIssuer`] when the
+    /// authorization server requires `iss`; pass it to
+    /// [`Self::exchange_code_for_token_with_issuer`] instead. See there for
+    /// when the exchange is refused.
     pub async fn exchange_code_for_token(
         &self,
         code: &str,
@@ -2838,14 +2841,32 @@ impl AuthorizationManager {
             .await
     }
 
-    /// exchange authorization code for access token, validating the optional
-    /// RFC 9207 authorization response issuer (`iss`) when present.
+    /// exchange authorization code for access token, checking the RFC 9207
+    /// authorization response issuer (`iss`) of the callback
+    ///
+    /// Pass the callback's `iss` as `received_issuer`, or `None` when it has
+    /// none. [`AuthorizationSession::handle_callback_url`] reads it from the
+    /// redirect URL.
+    ///
+    /// A callback without `iss` is refused with
+    /// [`AuthError::AuthorizationServerMissingIssuer`] when the authorization
+    /// server metadata advertises
+    /// `authorization_response_iss_parameter_supported`, or when its
+    /// authorization endpoint is on another origin than its issuer and
+    /// [`Self::set_allow_missing_response_issuer`] does not allow that. When
+    /// the metadata names no issuer, the token endpoint's origin stands in for
+    /// the issuer's, and the error is [`AuthError::AuthorizationFailed`]. A
+    /// callback whose `iss` is not the issuer is refused with
+    /// [`AuthError::AuthorizationServerMismatch`].
     ///
     /// The authorization state must record this client's token endpoint and
     /// issuer, as [`Self::get_authorization_url`] does. Otherwise this returns
-    /// [`AuthError::AuthorizationFailed`], sends nothing, and leaves the
-    /// authorization state in the [`StateStore`], so a manager configured for
-    /// the recorded authorization server can still complete the authorization.
+    /// [`AuthError::AuthorizationFailed`].
+    ///
+    /// A refused callback sends nothing and leaves the authorization state in
+    /// the [`StateStore`], so a forged callback does not discard it, and a
+    /// manager configured for the recorded authorization server can still
+    /// complete the authorization.
     pub async fn exchange_code_for_token_with_issuer(
         &self,
         code: &str,
@@ -4741,7 +4762,13 @@ impl AuthorizationSession {
         &self.auth_url
     }
 
-    /// handle authorization code callback
+    /// handle authorization code callback without its `iss` parameter
+    ///
+    /// This fails with [`AuthError::AuthorizationServerMissingIssuer`] when the
+    /// authorization server requires `iss`, so prefer
+    /// [`Self::handle_callback_url`]. See
+    /// [`AuthorizationManager::exchange_code_for_token_with_issuer`] for when
+    /// the callback is refused.
     pub async fn handle_callback(
         &self,
         code: &str,
@@ -4751,11 +4778,12 @@ impl AuthorizationSession {
             .await
     }
 
-    /// handle authorization code callback, validating the optional RFC 9207
-    /// authorization response issuer (`iss`) when present.
+    /// handle authorization code callback, checking its RFC 9207
+    /// authorization response issuer (`iss`); pass `None` when the callback
+    /// has none
     ///
     /// See [`AuthorizationManager::exchange_code_for_token_with_issuer`] for
-    /// when the callback is refused.
+    /// when the callback is refused, including when it has no `iss`.
     pub async fn handle_callback_with_issuer(
         &self,
         code: &str,
@@ -4767,7 +4795,11 @@ impl AuthorizationSession {
             .await
     }
 
-    /// handle an OAuth redirect URL, including optional RFC 9207 `iss` validation.
+    /// handle an OAuth redirect URL, reading its `code`, `state` and RFC 9207
+    /// `iss` parameters
+    ///
+    /// See [`AuthorizationManager::exchange_code_for_token_with_issuer`] for
+    /// when the callback is refused.
     pub async fn handle_callback_url(
         &self,
         callback_url: &str,
@@ -5116,17 +5148,23 @@ impl OAuthState {
         }
     }
 
-    /// handle authorization callback
+    /// handle authorization callback without its `iss` parameter
+    ///
+    /// This fails with [`AuthError::AuthorizationServerMissingIssuer`] when the
+    /// authorization server requires `iss`, so prefer
+    /// [`Self::handle_callback_url`]. See
+    /// [`AuthorizationManager::exchange_code_for_token_with_issuer`] for when
+    /// the callback is refused.
     pub async fn handle_callback(&mut self, code: &str, csrf_token: &str) -> Result<(), AuthError> {
         self.handle_callback_with_issuer(code, csrf_token, None)
             .await
     }
 
-    /// handle authorization callback, validating the optional RFC 9207
-    /// authorization response issuer (`iss`) when present.
+    /// handle authorization callback, checking its RFC 9207 authorization
+    /// response issuer (`iss`); pass `None` when the callback has none
     ///
     /// See [`AuthorizationManager::exchange_code_for_token_with_issuer`] for
-    /// when the callback is refused.
+    /// when the callback is refused, including when it has no `iss`.
     pub async fn handle_callback_with_issuer(
         &mut self,
         code: &str,
@@ -5152,7 +5190,11 @@ impl OAuthState {
         }
     }
 
-    /// handle an OAuth redirect URL, including optional RFC 9207 `iss` validation.
+    /// handle an OAuth redirect URL, reading its `code`, `state` and RFC 9207
+    /// `iss` parameters
+    ///
+    /// See [`AuthorizationManager::exchange_code_for_token_with_issuer`] for
+    /// when the callback is refused.
     pub async fn handle_callback_url(&mut self, callback_url: &str) -> Result<(), AuthError> {
         let callback = AuthorizationCallback::from_redirect_url(callback_url)?;
         self.handle_callback_with_issuer(
