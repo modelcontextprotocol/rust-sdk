@@ -22,3 +22,6 @@ test:
 
 cov:
     cargo llvm-cov --lcov --output-path {{justfile_directory()}}/target/llvm-cov-target/coverage.lcov
+
+bench:
+    cargo bench -p rmcp --bench jsonrpc

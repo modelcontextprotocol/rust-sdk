@@ -231,6 +231,7 @@ schemars = ["dep:schemars"]
 chrono = ["dep:chrono", "schemars?/chrono04"]
 
 [dev-dependencies]
+criterion = { version = "0.8", default-features = false }
 tokio = { version = "1", features = ["full", "test-util"] }
 schemars = "1.1.0"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
@@ -250,6 +251,11 @@ tempfile = "3"
 # Cargo unifies this feature into rmcp whenever any crate in a build enables it,
 # so the tests run with it on (see tests/test_deserialization.rs).
 serde_json = { version = "1.0", features = ["arbitrary_precision"] }
+
+[[bench]]
+name = "jsonrpc"
+harness = false
+
 [[test]]
 name = "test_tool_macros"
 required-features = ["server", "client"]
