@@ -1,9 +1,7 @@
 #![cfg(not(feature = "local"))]
-// Log notifications are deprecated by SEP-2577 but still supported.
-#![allow(deprecated)]
 //! Notifications from one peer must reach the handler in the order they were
-//! sent, also on a multi-thread runtime: progress must not go backwards and log
-//! lines must not be shuffled.
+//! sent, also on a multi-thread runtime: progress must not go backwards and
+//! resource updates must not be shuffled.
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -14,8 +12,8 @@ use rmcp::{
     ClientHandler, Peer, RoleClient, RoleServer, ServerHandler, ServiceExt,
     handler::server::tool::ToolRouter,
     model::{
-        CallToolRequestParams, ClientRequest, LoggingLevel, LoggingMessageNotificationParam,
-        ProgressNotificationParam, ProgressToken, Request, RequestMetaObject,
+        CallToolRequestParams, ClientRequest, ProgressNotificationParam, ProgressToken, Request,
+        RequestMetaObject, ResourceUpdatedNotificationParam,
     },
     service::{NotificationContext, PeerRequestOptions},
     tool, tool_handler, tool_router,
@@ -24,11 +22,12 @@ use rmcp::{
 const BURST: u32 = 200;
 const ROUNDS: usize = 20;
 const WAIT: Duration = Duration::from_secs(10);
+const URI_PREFIX: &str = "test://burst/";
 
 #[derive(Clone, Default)]
 struct RecordingClient {
     progress: Arc<Mutex<HashMap<ProgressToken, Vec<f64>>>>,
-    logs: Arc<Mutex<Vec<u64>>>,
+    updates: Arc<Mutex<Vec<u32>>>,
 }
 
 impl RecordingClient {
@@ -41,8 +40,8 @@ impl RecordingClient {
             .unwrap_or_default()
     }
 
-    fn logs(&self) -> Vec<u64> {
-        self.logs.lock().unwrap().clone()
+    fn updates(&self) -> Vec<u32> {
+        self.updates.lock().unwrap().clone()
     }
 }
 
@@ -60,13 +59,13 @@ impl ClientHandler for RecordingClient {
             .push(params.progress);
     }
 
-    async fn on_logging_message(
+    async fn on_resource_updated(
         &self,
-        params: LoggingMessageNotificationParam,
+        params: ResourceUpdatedNotificationParam,
         _context: NotificationContext<RoleClient>,
     ) {
-        if let Some(seq) = params.data.as_u64() {
-            self.logs.lock().unwrap().push(seq);
+        if let Some(step) = params.uri.strip_prefix(URI_PREFIX) {
+            self.updates.lock().unwrap().push(step.parse().unwrap());
         }
     }
 }
@@ -84,7 +83,7 @@ impl BurstServer {
         }
     }
 
-    /// Sends `BURST` progress and log notifications back to back.
+    /// Sends `BURST` progress and resource updated notifications back to back.
     #[tool]
     async fn burst(
         meta: RequestMetaObject,
@@ -100,11 +99,9 @@ impl BurstServer {
             let _ = client
                 .notify_progress(ProgressNotificationParam::new(token.clone(), step as f64))
                 .await;
+            let uri = format!("{URI_PREFIX}{step}");
             let _ = client
-                .notify_logging_message(LoggingMessageNotificationParam::new(
-                    LoggingLevel::Info,
-                    serde_json::json!(step),
-                ))
+                .notify_resource_updated(ResourceUpdatedNotificationParam::new(uri))
                 .await;
         }
         Ok(())
@@ -159,22 +156,22 @@ async fn test_notifications_reach_handler_in_order() -> anyhow::Result<()> {
         let token = call_burst(service.peer()).await?;
         wait_until(|| {
             client.progress_of(&token).len() >= BURST as usize
-                && client.logs().len() >= BURST as usize
+                && client.updates().len() >= BURST as usize
         })
         .await?;
         let progress = client.progress_of(&token);
-        let logs = client.logs();
-        report.push((inversions(&progress), inversions(&logs)));
+        let updates = client.updates();
+        report.push((inversions(&progress), inversions(&updates)));
         assert_eq!(progress.len(), BURST as usize);
-        assert_eq!(logs.len(), BURST as usize);
+        assert_eq!(updates.len(), BURST as usize);
         service.cancel().await?;
         let _ = server.await;
     }
-    println!("out-of-order (progress, log) per round of {BURST}: {report:?}");
+    println!("out-of-order (progress, resource updated) per round of {BURST}: {report:?}");
     assert!(
         report
             .iter()
-            .all(|&(progress, logs)| progress == 0 && logs == 0),
+            .all(|&(progress, updates)| progress == 0 && updates == 0),
         "notifications reached the handler out of order: {report:?}"
     );
     Ok(())
@@ -209,17 +206,17 @@ impl ClientHandler for GatedClient {
         self.recorder.on_progress(params, context).await;
     }
 
-    async fn on_logging_message(
+    async fn on_resource_updated(
         &self,
-        params: LoggingMessageNotificationParam,
+        params: ResourceUpdatedNotificationParam,
         context: NotificationContext<RoleClient>,
     ) {
-        self.recorder.on_logging_message(params, context).await;
+        self.recorder.on_resource_updated(params, context).await;
     }
 }
 
 // A progress consumer that is not keeping up must only hold back its own
-// token, not the progress of another request or the other notifications.
+// token, not the progress of another request or other notifications.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_stalled_progress_handler_only_holds_back_its_token() -> anyhow::Result<()> {
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
@@ -245,7 +242,7 @@ async fn test_stalled_progress_handler_only_holds_back_its_token() -> anyhow::Re
     let recorder = &client.recorder;
     wait_until(|| {
         recorder.progress_of(&free).len() >= BURST as usize
-            && recorder.logs().len() >= 2 * BURST as usize
+            && recorder.updates().len() >= 2 * BURST as usize
     })
     .await?;
     assert_eq!(recorder.progress_of(&free), steps(BURST));
