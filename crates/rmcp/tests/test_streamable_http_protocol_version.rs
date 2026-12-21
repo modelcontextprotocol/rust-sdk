@@ -1217,7 +1217,7 @@ async fn stateful_get_with_two_last_event_ids_is_bad_request() -> anyhow::Result
 }
 
 #[tokio::test]
-async fn stateless_get_with_two_last_event_ids_is_bad_request() -> anyhow::Result<()> {
+async fn non_legacy_get_with_two_last_event_ids_is_bad_request() -> anyhow::Result<()> {
     let (client, url, ct) = spawn_server(stateful_config()).await;
 
     for (first, second) in [("0/0", "0/1"), ("0/1", "0/0"), ("0/0", "0/0")] {
