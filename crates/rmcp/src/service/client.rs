@@ -510,6 +510,44 @@ impl ServiceRole for RoleClient {
         ))
     }
 
+    fn validate_peer_request(peer_request: &Self::PeerReq) -> Result<(), ErrorData> {
+        use serde::Deserialize as _;
+
+        #[expect(
+            deprecated,
+            reason = "Sampling is deprecated by SEP-2577 but is still a ServerRequest variant"
+        )]
+        use crate::model::CreateMessageRequestParams;
+        use crate::model::ElicitRequestParams;
+
+        let ServerRequest::CustomRequest(request) = peer_request else {
+            return Ok(());
+        };
+        let params = request.params.as_ref();
+        let detail = match request.method.as_str() {
+            PingRequestMethod::VALUE | ListRootsRequestMethod::VALUE => params.and_then(|params| {
+                (!params.is_object()).then(|| "expected params to be an object".to_string())
+            }),
+            CreateMessageRequestMethod::VALUE => match params {
+                Some(params) => CreateMessageRequestParams::deserialize(params)
+                    .err()
+                    .map(|err| err.to_string()),
+                None => Some(format!("missing params object for {}", request.method)),
+            },
+            ElicitationCreateRequestMethod::VALUE => match params {
+                Some(params) => ElicitRequestParams::deserialize(params)
+                    .err()
+                    .map(|err| err.to_string()),
+                None => Some(format!("missing params object for {}", request.method)),
+            },
+            _ => return Ok(()),
+        };
+        Err(ErrorData::invalid_params(
+            format!("invalid parameters for {}", request.method),
+            detail.map(|message| serde_json::json!({ "detail": message })),
+        ))
+    }
+
     async fn invalidate_response_cache(peer: &Peer<Self>, notification: &Self::PeerNot) {
         match notification {
             ServerNotification::ResourceUpdatedNotification(notification) => {
@@ -3603,6 +3641,56 @@ mod enforce_peer_request_tests {
     #[test]
     fn accepts_sampling_before_peer_info_is_known() {
         assert_eq!(RoleClient::enforce_peer_request(&sampling(), None), Ok(()));
+    }
+
+    #[test]
+    fn rejects_malformed_known_server_methods_with_invalid_params_on_legacy() {
+        let wire_cases = [
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "sampling/createMessage", "params": {}}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "sampling/createMessage"}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "elicitation/create", "params": {"message": 7}}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "elicitation/create"}),
+        ];
+
+        for case in wire_cases {
+            let method = case["method"].as_str().unwrap().to_owned();
+            let msg: crate::model::ServerJsonRpcMessage =
+                serde_json::from_value(case).expect("valid json-rpc");
+            let crate::model::ServerJsonRpcMessage::Request(req) = msg else {
+                panic!("expected server request");
+            };
+            assert!(matches!(req.request, ServerRequest::CustomRequest(_)));
+            // On 2025-11-25, enforce_peer_request passes and validate_peer_request reports -32602.
+            let err = enforce_on(ProtocolVersion::V_2025_11_25, &req.request)
+                .and_then(|()| RoleClient::validate_peer_request(&req.request))
+                .expect_err(&format!("expected INVALID_PARAMS for `{method}`"));
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+
+            // On 2026-07-28, enforce_peer_request runs first and still answers -32601.
+            let err_2026 = enforce_on(ProtocolVersion::V_2026_07_28, &req.request)
+                .and_then(|()| RoleClient::validate_peer_request(&req.request))
+                .expect_err(&format!("expected METHOD_NOT_FOUND for `{method}`"));
+            assert_eq!(err_2026.code, ErrorCode::METHOD_NOT_FOUND);
+        }
+
+        for method in ["ping", "roots/list"] {
+            let request = ServerRequest::CustomRequest(CustomRequest::new(
+                method,
+                Some(serde_json::json!("bad")),
+            ));
+            let err = enforce_on(ProtocolVersion::V_2025_11_25, &request)
+                .and_then(|()| RoleClient::validate_peer_request(&request))
+                .expect_err(&format!("expected INVALID_PARAMS for `{method}`"));
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+
+            let err_2026 = enforce_on(ProtocolVersion::V_2026_07_28, &request)
+                .and_then(|()| RoleClient::validate_peer_request(&request))
+                .expect_err(&format!("expected METHOD_NOT_FOUND for `{method}`"));
+            assert_eq!(err_2026.code, ErrorCode::METHOD_NOT_FOUND);
+        }
+
+        let custom = ServerRequest::CustomRequest(CustomRequest::new("x/custom", None));
+        assert_eq!(RoleClient::validate_peer_request(&custom), Ok(()));
     }
 }
 
