@@ -1,4 +1,6 @@
 #![cfg(not(feature = "local"))]
+// Log notifications are deprecated by SEP-2577 but still supported.
+#![allow(deprecated)]
 //! Notifications from one peer must reach the handler in the order they were
 //! sent, also on a multi-thread runtime: progress must not go backwards and log
 //! lines must not be shuffled.
@@ -90,7 +92,10 @@ impl BurstServer {
     ) -> Result<(), rmcp::ErrorData> {
         let token = meta
             .get_progress_token()
-            .ok_or(rmcp::ErrorData::invalid_params("progress token required", None))?;
+            .ok_or(rmcp::ErrorData::invalid_params(
+                "progress token required",
+                None,
+            ))?;
         for step in 0..BURST {
             let _ = client
                 .notify_progress(ProgressNotificationParam::new(token.clone(), step as f64))
@@ -167,7 +172,9 @@ async fn test_notifications_reach_handler_in_order() -> anyhow::Result<()> {
     }
     println!("out-of-order (progress, log) per round of {BURST}: {report:?}");
     assert!(
-        report.iter().all(|&(progress, logs)| progress == 0 && logs == 0),
+        report
+            .iter()
+            .all(|&(progress, logs)| progress == 0 && logs == 0),
         "notifications reached the handler out of order: {report:?}"
     );
     Ok(())
@@ -228,7 +235,12 @@ async fn test_stalled_progress_handler_only_holds_back_its_token() -> anyhow::Re
     let service = client.clone().serve(client_io).await?;
     let (first, second) = tokio::try_join!(call_burst(service.peer()), call_burst(service.peer()))?;
 
-    let gated = client.gated_token.lock().unwrap().clone().expect("no progress arrived");
+    let gated = client
+        .gated_token
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("no progress arrived");
     let free = if gated == first { second } else { first };
     let recorder = &client.recorder;
     wait_until(|| {
