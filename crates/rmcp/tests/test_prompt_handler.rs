@@ -3,7 +3,11 @@
 // the ServerHandler trait implementation methods.
 #![allow(dead_code)]
 
-use rmcp::{ServerHandler, handler::server::router::prompt::PromptRouter, prompt_handler};
+use rmcp::{
+    ServerHandler,
+    handler::server::router::{prompt::PromptRouter, tool::ToolRouter},
+    prompt_handler, tool_handler,
+};
 
 #[derive(Debug, Clone)]
 pub struct TestPromptServer {
@@ -159,4 +163,45 @@ fn prompt_handler_should_default_server_name_to_the_callers_crate() {
     let info = TestPromptServer::new().get_info();
 
     assert_eq!(info.server_info.name, env!("CARGO_CRATE_NAME"));
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolHandlerAbove {
+    tool_router: ToolRouter<Self>,
+    prompt_router: PromptRouter<Self>,
+}
+
+#[tool_handler(router = self.tool_router)]
+#[prompt_handler(router = self.prompt_router)]
+impl ServerHandler for ToolHandlerAbove {}
+
+#[derive(Debug, Clone)]
+pub struct PromptHandlerAbove {
+    tool_router: ToolRouter<Self>,
+    prompt_router: PromptRouter<Self>,
+}
+
+#[prompt_handler(router = self.prompt_router)]
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for PromptHandlerAbove {}
+
+#[test]
+fn stacked_handlers_should_advertise_tools_and_prompts_in_either_order() {
+    let tool_handler_above = ToolHandlerAbove {
+        tool_router: ToolRouter::new(),
+        prompt_router: PromptRouter::new(),
+    }
+    .get_info()
+    .capabilities;
+    let prompt_handler_above = PromptHandlerAbove {
+        tool_router: ToolRouter::new(),
+        prompt_router: PromptRouter::new(),
+    }
+    .get_info()
+    .capabilities;
+
+    for capabilities in [tool_handler_above, prompt_handler_above] {
+        assert!(capabilities.tools.is_some(), "{capabilities:?}");
+        assert!(capabilities.prompts.is_some(), "{capabilities:?}");
+    }
 }

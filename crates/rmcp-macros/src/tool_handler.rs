@@ -131,8 +131,11 @@ pub(crate) fn build_get_info(
 ) -> syn::Result<ImplItem> {
     let has_tools =
         caller == CallerCapability::Tools || has_sibling_handler(item_impl, "tool_handler");
-    let has_prompts =
-        caller == CallerCapability::Prompts || has_sibling_handler(item_impl, "prompt_handler");
+    // A `#[prompt_handler]` stacked above `#[tool_handler]` expands first and leaves
+    // `list_prompts` behind instead of its attribute, so look for either.
+    let has_prompts = caller == CallerCapability::Prompts
+        || has_sibling_handler(item_impl, "prompt_handler")
+        || has_method("list_prompts", item_impl);
 
     let mut capability_calls = Vec::new();
     if has_tools {
