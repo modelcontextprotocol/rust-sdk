@@ -10,10 +10,10 @@ def mean(directory):
 
 
 def status(change):
+    if change <= -10:
+        return "🟢 ↓"
     if change >= 10:
-        return "🔴"
-    if change >= 5:
-        return "🟡"
+        return "🔴 ↑"
     return "⚪"
 
 
@@ -36,4 +36,4 @@ for result in results:
     print(f"| `{name}` | {before:,.1f} ns | {now:,.1f} ns | {change:+.1f}% | {status(change)} |")
 
 print()
-print("⚪ Faster or <5% slower · 🟡 5% to <10% slower · 🔴 10% or more slower")
+print("🟢 ↓ At least 10% faster · ⚪ Less than 10% change · 🔴 ↑ At least 10% slower")
