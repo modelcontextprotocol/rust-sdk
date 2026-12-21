@@ -2834,11 +2834,12 @@ impl AuthorizationManager {
                 AuthError::InternalError("Authorization state not found".to_string())
             })?;
 
-        // State saved by an earlier version may not record that this client
-        // requires the callback issuer.
-        stored_state.require_issuer |= self.client_requires_issuer;
         Self::validate_authorization_response_issuer(&stored_state, received_issuer)?;
         self.validate_authorization_state_server(&stored_state, oauth_client)?;
+        // The state belongs to this client, so it is held to this client's
+        // requirement even when an earlier version saved it without one.
+        stored_state.require_issuer |= self.client_requires_issuer;
+        Self::validate_authorization_response_issuer(&stored_state, received_issuer)?;
 
         let redirect_override = stored_state
             .redirect_uri
