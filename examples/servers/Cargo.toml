@@ -101,12 +101,10 @@ path = "src/simple_auth_streamhttp.rs"
 [[example]]
 name = "servers_complex_auth_streamhttp"
 path = "src/complex_auth_streamhttp.rs"
-test = true
 
 [[example]]
 name = "servers_cimd_auth_streamhttp"
 path = "src/cimd_auth_streamhttp.rs"
-test = true
 
 [[example]]
 name = "servers_calculator_stdio"

@@ -113,13 +113,13 @@ A server demonstrating simple token-based authentication with streamable HTTP tr
 
 ### Complex Auth Streamable HTTP Server (`complex_auth_streamhttp.rs`)
 
-A full OAuth 2.0 authorization server implementation with streamable HTTP MCP transport.
+A demo OAuth 2.0 authorization server with streamable HTTP MCP transport.
 
 - Complete OAuth 2.0 authorization code flow
 - Client registration endpoint
 - Authorization server metadata discovery
 - Protected MCP endpoint with token validation
-- Demonstrates the pieces of an OAuth server for learning. It is a demo, not a production server (see the note below)
+- Demonstrates the pieces of an OAuth server. It is a demo, not a production server
 
 ## How to Run
 

@@ -2,10 +2,10 @@
 //!
 //! This example is for learning and local testing only. It is not meant to run
 //! as a real authorization server. The login is a single fixed user and
-//! password, everything is kept in memory, there are no refresh tokens, and
-//! the client metadata document is fetched without a timeout, size limit or
-//! block on private addresses. Read it to see how a client metadata document
-//! is used, then use a maintained OAuth server.
+//! password, shown on the login page. Everything is kept in memory, there are
+//! no refresh tokens, and the client metadata document is fetched without a
+//! timeout, size limit or block on private addresses. Read it to see how a
+//! client metadata document is used, then use a maintained OAuth server.
 //!
 //! It does check what an authorization code flow needs: the redirect URI
 //! against the client metadata, PKCE (`S256`), and a code that works once and
@@ -82,6 +82,15 @@ fn issuer() -> String {
 
 /// Where clients find the protected resource metadata (RFC 9728).
 const RESOURCE_METADATA_PATH: &str = "/.well-known/oauth-protected-resource/mcp";
+
+/// A PKCE code verifier is 43 to 128 characters from the unreserved set
+/// (RFC 7636 section 4.1).
+fn is_valid_code_verifier(verifier: &str) -> bool {
+    (43..=128).contains(&verifier.len())
+        && verifier
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
 
 /// The PKCE S256 challenge for a verifier (RFC 7636 section 4.2).
 fn pkce_s256_challenge(verifier: &str) -> String {
@@ -601,9 +610,7 @@ async fn token(State(state): State<AppState>, Form(form): Form<TokenRequest>) ->
     // PKCE (RFC 7636 section 4.6): the verifier must match the challenge from
     // the authorization request.
     let verifier = form.code_verifier.as_deref().unwrap_or_default();
-    if !(43..=128).contains(&verifier.len())
-        || pkce_s256_challenge(verifier) != record.code_challenge
-    {
+    if !is_valid_code_verifier(verifier) || pkce_s256_challenge(verifier) != record.code_challenge {
         return invalid_grant("code_verifier does not match the code_challenge");
     }
 
@@ -696,6 +703,16 @@ mod tests {
     #[test]
     fn pkce_challenge_matches_rfc_7636_example() {
         assert_eq!(pkce_s256_challenge(VERIFIER), CHALLENGE);
+    }
+
+    #[test]
+    fn code_verifier_must_use_the_rfc_7636_length_and_characters() {
+        assert!(is_valid_code_verifier(VERIFIER));
+        assert!(!is_valid_code_verifier(&"a".repeat(42)));
+        assert!(is_valid_code_verifier(&"a".repeat(128)));
+        assert!(!is_valid_code_verifier(&"a".repeat(129)));
+        assert!(!is_valid_code_verifier(&format!("{}!", "a".repeat(50))));
+        assert!(!is_valid_code_verifier(&format!("{} ", "a".repeat(50))));
     }
 
     #[test]

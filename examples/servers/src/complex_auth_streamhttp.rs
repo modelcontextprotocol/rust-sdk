@@ -2,14 +2,17 @@
 //!
 //! This example is for learning and local testing only. It is not meant to run
 //! as a real authorization server. It keeps everything in memory, does not
-//! check client secrets, does not expire access tokens, and has no refresh
-//! tokens. Read it to see how the pieces fit, then use a maintained OAuth
+//! check client secrets, does not enforce access token expiry, and has no
+//! refresh grant (it returns a refresh token value but rejects the refresh
+//! grant). Read it to see how the pieces fit, then use a maintained OAuth
 //! server.
 //!
-//! It does check what an authorization code flow needs: the redirect URI and
-//! client on every request, PKCE (`S256`), and a code that works once and only
-//! for the client it was issued to. The approval form carries a one-time
-//! request id, so a form posted from another site is refused.
+//! It does check what an authorization code flow needs: the client and
+//! redirect URI, PKCE (`S256`), and a code that works once and only for the
+//! client and redirect URI of the authorization request. The server keeps the
+//! authorization request and the consent form carries only a one-time request
+//! id, so the form cannot change the client, redirect URI or challenge. The
+//! demo has no login, so the form is not tied to a browser session.
 
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
@@ -264,6 +267,15 @@ struct TokenRequest {
     refresh_token: String,
 }
 
+/// A PKCE code verifier is 43 to 128 characters from the unreserved set
+/// (RFC 7636 section 4.1).
+fn is_valid_code_verifier(verifier: &str) -> bool {
+    (43..=128).contains(&verifier.len())
+        && verifier
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
 /// The PKCE S256 challenge for a verifier (RFC 7636 section 4.2).
 fn pkce_s256_challenge(verifier: &str) -> String {
     BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
@@ -393,9 +405,10 @@ async fn oauth_approve(
     State(state): State<Arc<McpOAuthStore>>,
     Form(form): Form<ApprovalForm>,
 ) -> impl IntoResponse {
-    // The request id comes from our own consent form and works once. Nothing
-    // else on the form is trusted, so a form posted from another site, or
-    // with a changed client or redirect URI, is refused.
+    // The request id comes from our own consent form and works once. The
+    // client, redirect URI and challenge come from the stored request, never
+    // from the form. This does not tie the form to a browser session: the demo
+    // has no login.
     let Some(pending) = state.take_pending_approval(&form.request_id).await else {
         return oauth_error(
             "invalid_request",
@@ -575,7 +588,7 @@ async fn oauth_token(
             // PKCE (RFC 7636 section 4.6): the verifier must match the
             // challenge from the authorization request.
             let verifier = token_req.code_verifier.as_deref().unwrap_or_default();
-            if !(43..=128).contains(&verifier.len())
+            if !is_valid_code_verifier(verifier)
                 || pkce_s256_challenge(verifier) != session.code_challenge
             {
                 info!("code_verifier missing or does not match");
@@ -894,6 +907,16 @@ mod tests {
     #[test]
     fn pkce_challenge_matches_rfc_7636_example() {
         assert_eq!(pkce_s256_challenge(VERIFIER), CHALLENGE);
+    }
+
+    #[test]
+    fn code_verifier_must_use_the_rfc_7636_length_and_characters() {
+        assert!(is_valid_code_verifier(VERIFIER));
+        assert!(!is_valid_code_verifier(&"a".repeat(42)));
+        assert!(is_valid_code_verifier(&"a".repeat(128)));
+        assert!(!is_valid_code_verifier(&"a".repeat(129)));
+        assert!(!is_valid_code_verifier(&format!("{}!", "a".repeat(50))));
+        assert!(!is_valid_code_verifier(&format!("{} ", "a".repeat(50))));
     }
 
     fn authorize_query(challenge: Option<&str>, method: Option<&str>) -> AuthorizeQuery {
