@@ -145,6 +145,7 @@ async fn call_burst(peer: &Peer<RoleClient>) -> anyhow::Result<ProgressToken> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_notifications_reach_handler_in_order() -> anyhow::Result<()> {
     let mut report = Vec::new();
+    let mut rounds = Vec::new();
     for _ in 0..ROUNDS {
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
@@ -162,18 +163,23 @@ async fn test_notifications_reach_handler_in_order() -> anyhow::Result<()> {
         let progress = client.progress_of(&token);
         let updates = client.updates();
         report.push((inversions(&progress), inversions(&updates)));
-        assert_eq!(progress.len(), BURST as usize);
-        assert_eq!(updates.len(), BURST as usize);
+        rounds.push((progress, updates));
         service.cancel().await?;
         let _ = server.await;
     }
     println!("out-of-order (progress, resource updated) per round of {BURST}: {report:?}");
-    assert!(
-        report
-            .iter()
-            .all(|&(progress, updates)| progress == 0 && updates == 0),
-        "notifications reached the handler out of order: {report:?}"
-    );
+    for (round, (progress, updates)) in rounds.into_iter().enumerate() {
+        assert_eq!(
+            progress,
+            steps(BURST),
+            "progress in round {round}, out-of-order per round: {report:?}"
+        );
+        assert_eq!(
+            updates,
+            (0..BURST).collect::<Vec<_>>(),
+            "resource updates in round {round}, out-of-order per round: {report:?}"
+        );
+    }
     Ok(())
 }
 

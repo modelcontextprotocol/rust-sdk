@@ -2277,6 +2277,9 @@ where
                         peer.notify_progress_timeout_watcher(progress_token).await;
                     }
                     {
+                        // Notifications with no method and no progress token share the
+                        // `(None, None)` lane, so they are handled one at a time in arrival
+                        // order. That is intended (both roles report a method anyway).
                         let lane = (
                             R::peer_notification_method(&notification).map(str::to_owned),
                             notification.progress_token().cloned(),
