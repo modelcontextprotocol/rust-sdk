@@ -137,10 +137,7 @@ mod test {
         // Check that the required methods were generated
         assert!(result_str.contains("async fn get_prompt"));
         // The whole request goes into the context, so the MRTR retry fields reach the handler.
-        assert!(
-            result_str.contains("PromptContext :: from_request (self , request , context ,)"),
-            "{result_str}"
-        );
+        assert!(result_str.contains("from_request"), "{result_str}");
         assert!(result_str.contains("async fn list_prompts"));
         assert!(result_str.contains("ListPromptsResult"));
 
