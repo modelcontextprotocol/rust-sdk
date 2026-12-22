@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.17.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-macros-v3.16.0...rmcp-macros-v3.17.0) - 2026-12-22
+
+### Fixed
+
+- *(macros)* default server info to the caller's crate ([#1711](https://github.com/modelcontextprotocol/rust-sdk/pull/1711))
+- *(macros)* honor cfg on tool and prompt routes ([#1607](https://github.com/modelcontextprotocol/rust-sdk/pull/1607))
+
+### Other
+
+- move the contribution guide to the repository root ([#1718](https://github.com/modelcontextprotocol/rust-sdk/pull/1718))
+
 ## [3.15.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-macros-v3.14.0...rmcp-macros-v3.15.0) - 2026-12-15
 
 ### Other
