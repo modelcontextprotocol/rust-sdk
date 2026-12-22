@@ -36,10 +36,9 @@ pub fn prompt_handler(attr: TokenStream, input: TokenStream) -> syn::Result<Toke
             request: rmcp::model::GetPromptRequestParams,
             context: rmcp::service::RequestContext<rmcp::RoleServer>,
         ) -> Result<rmcp::model::GetPromptResponse, rmcp::ErrorData> {
-            let prompt_context = rmcp::handler::server::prompt::PromptContext::new(
+            let prompt_context = rmcp::handler::server::prompt::PromptContext::from_request(
                 self,
-                request.name,
-                request.arguments,
+                request,
                 context,
             );
             #router_expr.get_prompt(prompt_context).await
@@ -137,7 +136,11 @@ mod test {
 
         // Check that the required methods were generated
         assert!(result_str.contains("async fn get_prompt"));
-        assert!(result_str.contains("PromptContext") && result_str.contains("new"));
+        // The whole request goes into the context, so the MRTR retry fields reach the handler.
+        assert!(
+            result_str.contains("PromptContext :: from_request (self , request , context ,)"),
+            "{result_str}"
+        );
         assert!(result_str.contains("async fn list_prompts"));
         assert!(result_str.contains("ListPromptsResult"));
 
