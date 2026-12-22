@@ -3380,14 +3380,12 @@ impl AuthorizationManager {
         } else if let Some(suffix) = path.strip_prefix(&format!("{oidc_prefix}/")) {
             // MCP-required OpenID Connect path-insertion compatibility form
             suffix
-        } else if let Some(prefix) = appended_path
-            .strip_suffix(oidc_prefix)
-            .or_else(|| appended_path.strip_suffix(oauth_prefix))
-        {
-            // Path-appended form, as served by OpenID Connect providers, Okta and Keycloak
-            prefix.trim_start_matches('/')
         } else {
-            return None;
+            // Path-appended form, as served by OpenID Connect providers, Okta and Keycloak
+            let prefix = appended_path
+                .strip_suffix(oidc_prefix)
+                .or_else(|| appended_path.strip_suffix(oauth_prefix))?;
+            prefix.trim_start_matches('/')
         };
 
         let mut issuer = discovery_url.clone();
@@ -4626,6 +4624,8 @@ impl AuthorizationSession {
     ///
     /// On failure, the manager is returned alongside the error so callers can
     /// retry without losing the original configuration and stores.
+    // Boxing the error would break the public API.
+    #[allow(clippy::result_large_err)]
     pub async fn new(
         mut auth_manager: AuthorizationManager,
         mut request: AuthorizationRequest,
