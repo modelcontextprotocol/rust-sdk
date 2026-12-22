@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.17.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.16.0...rmcp-v3.17.0) - 2026-12-22
+
+### Added
+
+- *(auth)* require the callback issuer when authorization is on another origin ([#1717](https://github.com/modelcontextprotocol/rust-sdk/pull/1717))
+- *(auth)* complete a code exchange only for the server the authorization started with ([#1703](https://github.com/modelcontextprotocol/rust-sdk/pull/1703))
+
+### Fixed
+
+- *(auth)* honor redirect_uri in OAuthState::request_scope_upgrade ([#1652](https://github.com/modelcontextprotocol/rust-sdk/pull/1652))
+- *(auth)* stop a token endpoint from matching a recorded issuer ([#1709](https://github.com/modelcontextprotocol/rust-sdk/pull/1709))
+- *(macros)* default server info to the caller's crate ([#1711](https://github.com/modelcontextprotocol/rust-sdk/pull/1711))
+- *(macros)* honor cfg on tool and prompt routes ([#1607](https://github.com/modelcontextprotocol/rust-sdk/pull/1607))
+
+### Other
+
+- bump Rust toolchain to 1.99 ([#1730](https://github.com/modelcontextprotocol/rust-sdk/pull/1730))
+- maintain a top-level SDK changelog with release-plz ([#1719](https://github.com/modelcontextprotocol/rust-sdk/pull/1719))
+- move the contribution guide to the repository root ([#1718](https://github.com/modelcontextprotocol/rust-sdk/pull/1718))
+
 ## [3.16.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.15.0...rmcp-v3.16.0) - 2026-12-17
 
 ### Added
