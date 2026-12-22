@@ -29,7 +29,7 @@ jobs:
         with:
           toolchain: "1.99"
       - name: Install release-plz
-        run: cargo install --locked release-plz --version 0.5.0
+        run: cargo +1.99 install --locked release-plz --version 0.5.0
       - name: Run release-plz release
         run: release-plz release
         env:
@@ -61,7 +61,7 @@ jobs:
         with:
           tool: cargo-semver-checks@0.52.0
       - name: Install release-plz
-        run: cargo install --locked release-plz --version 0.5.0
+        run: cargo +1.99 install --locked release-plz --version 0.5.0
       - name: Run release-plz release-pr
         run: release-plz release-pr
         env:
