@@ -91,6 +91,31 @@ jobs:
               -o conformance-extension-results
           done
 
+      # Temporary pin until modelcontextprotocol/conformance#605 is released.
+      - name: Check out the Server Card conformance runner
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: modelcontextprotocol/conformance
+          ref: 057e2a560ca3a0086e458983bef9be5f013a3d04
+          path: .conformance-server-card
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "22"
+
+      - name: Run SEP-2127 Server Card scenario
+        run: |
+          npm --prefix .conformance-server-card ci
+          node .conformance-server-card/dist/index.js server \
+            --url http://127.0.0.1:8001/mcp \
+            --scenario sep-2127-server-card \
+            -o conformance-extension-results/server-card
+          # Hosting is optional in the runner; this fixture must actually exercise it.
+          jq -e 'map(select(.id | startswith("sep-2127-"))) |
+            length == 17 and all(.status == "SUCCESS")' \
+            conformance-extension-results/server-card/*/checks.json
+
       - name: Stop conformance server
         if: always()
         run: kill "$(cat server.pid)" 2>/dev/null || true

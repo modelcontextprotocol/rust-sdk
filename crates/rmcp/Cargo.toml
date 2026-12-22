@@ -32,6 +32,8 @@ features = [
   "reqwest-tls-no-provider",
   "schemars",
   "server",
+  "server-card-client",
+  "server-card-server",
   "server-side-http",
   "skill-digest",
   "tower",
@@ -150,6 +152,11 @@ request-state = ["dep:hmac", "dep:sha2", "dep:zeroize", "base64"]
 # Compute and verify SEP-2640 file digests independently of the filesystem catalog.
 skill-digest = ["dep:sha2"]
 skills-fs = ["server", "base64", "skill-digest", "dep:cap-std", "dep:cap-fs-ext", "dep:yaml_serde", "dep:windows-sys"]
+
+# Experimental SEP-2127 discovery, independent of the live MCP connection.
+server-card = ["dep:url", "url/serde"]
+server-card-client = ["server-card", "reqwest"]
+server-card-server = ["server-card", "tower", "dep:bytes", "dep:http", "dep:http-body-util", "dep:sha2"]
 
 # reqwest http client
 __reqwest = ["dep:reqwest"]
