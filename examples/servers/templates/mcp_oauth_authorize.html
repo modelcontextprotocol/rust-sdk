@@ -91,10 +91,7 @@
         </div>
         
         <form action="/oauth/approve" method="post">
-            <input type="hidden" name="client_id" value="{{ client_id }}">
-            <input type="hidden" name="redirect_uri" value="{{ redirect_uri }}">
-            <input type="hidden" name="scope" value="{{ scope }}">
-            <input type="hidden" name="state" value="{{ state }}">
+            <input type="hidden" name="request_id" value="{{ request_id }}">
             
             <div class="btn-group">
                 <button type="submit" name="approved" value="true" class="btn btn-primary">Approve</button>

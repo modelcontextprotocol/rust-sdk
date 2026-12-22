@@ -107,6 +107,10 @@ A server demonstrating simple token-based authentication with streamable HTTP tr
 - Protected MCP endpoint at `/mcp`
 - Shows how to add auth middleware to streamable HTTP services
 
+> **Demo only.** The auth examples (`simple_auth_streamhttp.rs`, `complex_auth_streamhttp.rs`
+> and `cimd_auth_streamhttp.rs`) show how the pieces fit. They keep state in memory and skip
+> checks a real authorization server needs. Do not run a copy of them as a real server.
+
 ### Complex Auth Streamable HTTP Server (`complex_auth_streamhttp.rs`)
 
 A full OAuth 2.0 authorization server implementation with streamable HTTP MCP transport.
@@ -115,7 +119,7 @@ A full OAuth 2.0 authorization server implementation with streamable HTTP MCP tr
 - Client registration endpoint
 - Authorization server metadata discovery
 - Protected MCP endpoint with token validation
-- Demonstrates building a production-like auth server
+- Demonstrates the pieces of an OAuth server for learning. It is a demo, not a production server (see the note below)
 
 ## How to Run
 

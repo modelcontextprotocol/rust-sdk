@@ -1,3 +1,17 @@
+//! Demo authorization server for MCP, using Client ID Metadata Documents.
+//!
+//! This example is for learning and local testing only. It is not meant to run
+//! as a real authorization server. The login is a single fixed user and
+//! password, everything is kept in memory, there are no refresh tokens, and
+//! the client metadata document is fetched without a timeout, size limit or
+//! block on private addresses. Read it to see how a client metadata document
+//! is used, then use a maintained OAuth server.
+//!
+//! It does check what an authorization code flow needs: the redirect URI
+//! against the client metadata, PKCE (`S256`), and a code that works once and
+//! only for the client and redirect URI it was issued for. `/mcp` needs a
+//! bearer token issued by this server.
+
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -8,11 +22,14 @@ use std::{
 use anyhow::Result;
 use axum::{
     Json, Router,
+    body::Body,
     extract::{Form, Query, State},
-    http::StatusCode,
+    http::{Request, StatusCode, header},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
+use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use rand::{RngExt, distr::Alphanumeric};
 use rmcp::transport::{
     StreamableHttpServerConfig,
@@ -20,6 +37,7 @@ use rmcp::transport::{
 };
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{error, info};
@@ -35,22 +53,48 @@ const BIND_ADDRESS: &str = "127.0.0.1:3000";
 /// In-memory authorization code record
 #[derive(Clone, Debug)]
 struct AuthCodeRecord {
-    _client_id: String,
-    _redirect_uri: String,
+    client_id: String,
+    redirect_uri: String,
+    // PKCE challenge (S256) from the authorization request
+    code_challenge: String,
     expires_at: SystemTime,
 }
 
 #[derive(Clone)]
 struct AppState {
     auth_codes: Arc<RwLock<HashMap<String, AuthCodeRecord>>>,
+    // issued access tokens and when they expire
+    access_tokens: Arc<RwLock<HashMap<String, SystemTime>>>,
 }
 
 impl AppState {
     fn new() -> Self {
         Self {
             auth_codes: Arc::new(RwLock::new(HashMap::new())),
+            access_tokens: Arc::new(RwLock::new(HashMap::new())),
         }
     }
+}
+
+fn issuer() -> String {
+    std::env::var("CIMD_ISSUER").unwrap_or_else(|_| format!("http://{}", BIND_ADDRESS))
+}
+
+/// Where clients find the protected resource metadata (RFC 9728).
+const RESOURCE_METADATA_PATH: &str = "/.well-known/oauth-protected-resource/mcp";
+
+/// The PKCE S256 challenge for a verifier (RFC 7636 section 4.2).
+fn pkce_s256_challenge(verifier: &str) -> String {
+    BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+/// Escape text that goes into an HTML page or attribute.
+fn html_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 fn generate_authorization_code() -> String {
@@ -205,17 +249,64 @@ fn validate_redirect_uri(requested_redirect_uri: &str, metadata: &Value) -> Resu
 
 /// Minimal Authorization Server Metadata with CIMD support.
 async fn oauth_metadata() -> impl IntoResponse {
-    let issuer =
-        std::env::var("CIMD_ISSUER").unwrap_or_else(|_| format!("http://{}", BIND_ADDRESS));
+    let issuer = issuer();
 
     let body = serde_json::json!({
         "issuer": issuer,
         "authorization_endpoint": format!("{}/authorize", issuer),
         "token_endpoint": format!("{}/token", issuer),
+        "response_types_supported": ["code"],
+        "code_challenge_methods_supported": ["S256"],
         "client_id_metadata_document_supported": true,
     });
 
     Json(body)
+}
+
+/// Protected resource metadata (RFC 9728), so a client that gets a 401 from
+/// `/mcp` can find this authorization server.
+async fn oauth_protected_resource() -> impl IntoResponse {
+    let issuer = issuer();
+    Json(serde_json::json!({
+        "resource": format!("{}/mcp", issuer),
+        "authorization_servers": [issuer],
+        "bearer_methods_supported": ["header"],
+    }))
+}
+
+/// Require a bearer token that this server issued and that has not expired.
+async fn require_token(
+    State(state): State<AppState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let token = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+
+    let valid = match token {
+        Some(token) => {
+            let tokens = state.access_tokens.read().await;
+            matches!(tokens.get(token), Some(expires_at) if SystemTime::now() <= *expires_at)
+        }
+        None => false,
+    };
+    if valid {
+        return next.run(request).await;
+    }
+
+    let challenge = format!(
+        r#"Bearer resource_metadata="{}{}""#,
+        issuer(),
+        RESOURCE_METADATA_PATH
+    );
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, challenge)],
+    )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -225,6 +316,8 @@ struct AuthorizeQuery {
     response_type: Option<String>,
     state: Option<String>,
     scope: Option<String>,
+    code_challenge: Option<String>,
+    code_challenge_method: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -237,6 +330,8 @@ struct LoginForm {
     response_type: Option<String>,
     state: Option<String>,
     scope: Option<String>,
+    code_challenge: Option<String>,
+    code_challenge_method: Option<String>,
 }
 
 fn render_login_form(params: &AuthorizeQuery, error: Option<&str>) -> Html<String> {
@@ -252,14 +347,27 @@ fn render_login_form(params: &AuthorizeQuery, error: Option<&str>) -> Html<Strin
         ),
         ("state", params.state.as_deref().unwrap_or_default()),
         ("scope", params.scope.as_deref().unwrap_or_default()),
+        (
+            "code_challenge",
+            params.code_challenge.as_deref().unwrap_or_default(),
+        ),
+        (
+            "code_challenge_method",
+            params.code_challenge_method.as_deref().unwrap_or_default(),
+        ),
     ]
     .iter()
-    .map(|(k, v)| format!(r#"<input type="hidden" name="{k}" value="{v}">"#))
+    .map(|(k, v)| {
+        format!(
+            r#"<input type="hidden" name="{k}" value="{}">"#,
+            html_escape(v)
+        )
+    })
     .collect::<Vec<_>>()
     .join("\n      ");
 
     let error_html = error
-        .map(|e| format!(r#"<div class="error">{}</div>"#, e))
+        .map(|e| format!(r#"<div class="error">{}</div>"#, html_escape(e)))
         .unwrap_or_default();
 
     let html = format!(
@@ -314,6 +422,8 @@ async fn authorize_post(
         response_type: form.response_type.clone(),
         state: form.state.clone(),
         scope: form.scope.clone(),
+        code_challenge: form.code_challenge.clone(),
+        code_challenge_method: form.code_challenge_method.clone(),
     };
 
     match handle_authorize(&state, &params, &form).await {
@@ -347,47 +457,68 @@ async fn handle_authorize(
     }
 
     let client_id_url = validate_client_id_url(client_id_raw).map_err(|e| bad_request(&e))?;
+
+    // Without credentials, show the login form. Check the login before
+    // fetching the client's metadata document, so an unauthenticated request
+    // cannot make this server fetch a URL.
+    let (Some(username), Some(password)) = (&form.username, &form.password) else {
+        return Err(render_login_form(params, None).into_response());
+    };
+    if username != "admin" || password != "admin" {
+        let html = render_login_form(params, Some("Invalid username or password"));
+        return Err(html.into_response());
+    }
+
     let metadata = fetch_and_validate_client_metadata(&client_id_url)
         .await
         .map_err(|e| bad_request(&e))?;
     validate_redirect_uri(redirect_uri, &metadata).map_err(|e| bad_request(&e))?;
 
-    // If this is a login POST, validate credentials
-    if let (Some(username), Some(password)) = (&form.username, &form.password) {
-        if username != "admin" || password != "admin" {
-            let html = render_login_form(params, Some("Invalid username or password"));
-            return Err(html.into_response());
-        }
+    let mut url = Url::parse(redirect_uri)
+        .map_err(|_| bad_request("invalid_request: redirect_uri is invalid"))?;
 
-        // Login successful - generate authorization code and redirect
-        let code = generate_authorization_code();
-        let expires_at = SystemTime::now() + Duration::from_secs(10 * 60);
-
+    // PKCE is required, and only S256 is supported (see the server metadata).
+    // The redirect URI is valid here, so the error goes back to the client
+    // (RFC 7636 section 4.4.1).
+    let code_challenge = params.code_challenge.clone().unwrap_or_default();
+    if code_challenge.is_empty() || params.code_challenge_method.as_deref() != Some("S256") {
         {
-            let mut codes = state.auth_codes.write().await;
-            codes.insert(
-                code.clone(),
-                AuthCodeRecord {
-                    _client_id: client_id_url,
-                    _redirect_uri: redirect_uri.to_string(),
-                    expires_at,
-                },
+            let mut query = url.query_pairs_mut();
+            query.append_pair("error", "invalid_request");
+            query.append_pair(
+                "error_description",
+                "code_challenge with code_challenge_method=S256 is required",
             );
+            if let Some(state_param) = &params.state {
+                query.append_pair("state", state_param);
+            }
         }
-
-        let mut url = Url::parse(redirect_uri)
-            .map_err(|_| bad_request("invalid_request: redirect_uri is invalid"))?;
-        url.query_pairs_mut().append_pair("code", &code);
-        if let Some(state_param) = &params.state {
-            url.query_pairs_mut().append_pair("state", state_param);
-        }
-
-        Ok(Redirect::to(url.as_str()).into_response())
-    } else {
-        // GET request without credentials: show login form
-        let html = render_login_form(params, None);
-        Err(html.into_response())
+        return Ok(Redirect::to(url.as_str()).into_response());
     }
+
+    // Login successful - generate authorization code and redirect
+    let code = generate_authorization_code();
+    let expires_at = SystemTime::now() + Duration::from_secs(10 * 60);
+
+    {
+        let mut codes = state.auth_codes.write().await;
+        codes.insert(
+            code.clone(),
+            AuthCodeRecord {
+                client_id: client_id_url,
+                redirect_uri: redirect_uri.to_string(),
+                code_challenge,
+                expires_at,
+            },
+        );
+    }
+
+    url.query_pairs_mut().append_pair("code", &code);
+    if let Some(state_param) = &params.state {
+        url.query_pairs_mut().append_pair("state", state_param);
+    }
+
+    Ok(Redirect::to(url.as_str()).into_response())
 }
 
 fn bad_request(message: &str) -> Response {
@@ -402,6 +533,17 @@ fn bad_request(message: &str) -> Response {
 struct TokenRequest {
     grant_type: Option<String>,
     code: Option<String>,
+    client_id: Option<String>,
+    redirect_uri: Option<String>,
+    code_verifier: Option<String>,
+}
+
+fn invalid_grant(message: &str) -> Response {
+    let body = serde_json::json!({
+        "error": "invalid_grant",
+        "error_description": message,
+    });
+    (StatusCode::BAD_REQUEST, Json(body)).into_response()
 }
 
 async fn token(State(state): State<AppState>, Form(form): Form<TokenRequest>) -> impl IntoResponse {
@@ -448,7 +590,28 @@ async fn token(State(state): State<AppState>, Form(form): Form<TokenRequest>) ->
         return (StatusCode::BAD_REQUEST, Json(body)).into_response();
     }
 
+    // The code must be redeemed by the client it was issued to, with the
+    // redirect URI of the authorization request.
+    if form.client_id.as_deref() != Some(record.client_id.as_str())
+        || form.redirect_uri.as_deref() != Some(record.redirect_uri.as_str())
+    {
+        return invalid_grant("Authorization code was not issued to this client and redirect_uri");
+    }
+
+    // PKCE (RFC 7636 section 4.6): the verifier must match the challenge from
+    // the authorization request.
+    let verifier = form.code_verifier.as_deref().unwrap_or_default();
+    if !(43..=128).contains(&verifier.len())
+        || pkce_s256_challenge(verifier) != record.code_challenge
+    {
+        return invalid_grant("code_verifier does not match the code_challenge");
+    }
+
     let access_token = generate_access_token();
+    state.access_tokens.write().await.insert(
+        access_token.clone(),
+        SystemTime::now() + Duration::from_secs(3600),
+    );
     let body = serde_json::json!({
         "access_token": access_token,
         "token_type": "Bearer",
@@ -485,6 +648,12 @@ async fn main() -> Result<()> {
             StreamableHttpServerConfig::default(),
         );
 
+    // `/mcp` needs a bearer token. `route_layer` keeps the check off unmatched
+    // paths, which should 404 instead of 401.
+    let protected_mcp_router = Router::new()
+        .route_service("/mcp", mcp_service)
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
+
     let addr = BIND_ADDRESS.parse::<SocketAddr>()?;
 
     let cors_layer = CorsLayer::new()
@@ -500,7 +669,8 @@ async fn main() -> Result<()> {
         )
         .route("/authorize", get(authorize_get).post(authorize_post))
         .route("/token", post(token).layer(cors_layer.clone()))
-        .route_service("/mcp", mcp_service)
+        .route(RESOURCE_METADATA_PATH, get(oauth_protected_resource))
+        .merge(protected_mcp_router)
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -511,4 +681,113 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REDIRECT: &str = "http://localhost:8080/callback";
+    const CLIENT: &str = "https://app.example.com/client.json";
+    // RFC 7636 appendix B
+    const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+    #[test]
+    fn pkce_challenge_matches_rfc_7636_example() {
+        assert_eq!(pkce_s256_challenge(VERIFIER), CHALLENGE);
+    }
+
+    #[test]
+    fn login_page_escapes_what_the_client_sends() {
+        let attack = r#""><script>x</script>"#;
+        let params = AuthorizeQuery {
+            client_id: Some(attack.into()),
+            redirect_uri: Some(attack.into()),
+            response_type: Some(attack.into()),
+            state: Some(attack.into()),
+            scope: Some(attack.into()),
+            code_challenge: Some(attack.into()),
+            code_challenge_method: Some(attack.into()),
+        };
+        let page = render_login_form(&params, Some(attack)).0;
+        assert!(!page.contains("<script>x"));
+        assert!(page.contains("&quot;&gt;&lt;script&gt;x&lt;/script&gt;"));
+    }
+
+    async fn state_with_code() -> AppState {
+        let state = AppState::new();
+        state.auth_codes.write().await.insert(
+            "code-1".to_string(),
+            AuthCodeRecord {
+                client_id: CLIENT.to_string(),
+                redirect_uri: REDIRECT.to_string(),
+                code_challenge: CHALLENGE.to_string(),
+                expires_at: SystemTime::now() + Duration::from_secs(60),
+            },
+        );
+        state
+    }
+
+    async fn redeem(
+        state: &AppState,
+        client_id: &str,
+        redirect_uri: &str,
+        verifier: Option<&str>,
+    ) -> StatusCode {
+        let form = TokenRequest {
+            grant_type: Some("authorization_code".into()),
+            code: Some("code-1".into()),
+            client_id: Some(client_id.into()),
+            redirect_uri: Some(redirect_uri.into()),
+            code_verifier: verifier.map(Into::into),
+        };
+        token(State(state.clone()), Form(form))
+            .await
+            .into_response()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn code_is_redeemed_once_and_the_token_is_stored() {
+        let state = state_with_code().await;
+        assert_eq!(
+            redeem(&state, CLIENT, REDIRECT, Some(VERIFIER)).await,
+            StatusCode::OK
+        );
+        assert_eq!(state.access_tokens.read().await.len(), 1);
+        assert_eq!(
+            redeem(&state, CLIENT, REDIRECT, Some(VERIFIER)).await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_verifier_client_or_redirect_is_refused() {
+        let wrong_verifier = "a".repeat(60);
+        let cases = [
+            (CLIENT, REDIRECT, None),
+            (CLIENT, REDIRECT, Some("too-short")),
+            (CLIENT, REDIRECT, Some(wrong_verifier.as_str())),
+            (
+                "https://evil.example.com/client.json",
+                REDIRECT,
+                Some(VERIFIER),
+            ),
+            (CLIENT, "http://localhost:8080/other", Some(VERIFIER)),
+        ];
+        for (client_id, redirect_uri, verifier) in cases {
+            let state = state_with_code().await;
+            assert_eq!(
+                redeem(&state, client_id, redirect_uri, verifier).await,
+                StatusCode::BAD_REQUEST
+            );
+            assert!(state.access_tokens.read().await.is_empty());
+            // the failed attempt used the code up
+            assert_eq!(
+                redeem(&state, CLIENT, REDIRECT, Some(VERIFIER)).await,
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
 }
