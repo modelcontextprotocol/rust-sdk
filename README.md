@@ -1665,6 +1665,8 @@ let client = ClientConfig::default().serve(transport).await?;
 describe remote MCP endpoints before connecting. Enable `server-card-server` to
 build and serve cards, `server-card-client` to discover them over HTTP, or
 `server-card` for just the document types. None are enabled by default.
+`server-card-client` does not choose a TLS backend; for `https` discovery, also
+enable `reqwest`, `reqwest-native-tls` or `reqwest-tls-no-provider`.
 
 On the server, create a `ServerCard` with its public `remotes` and a matching
 `AiCatalog` entry. With Axum, mount the read-only discovery services next to
