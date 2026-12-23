@@ -360,6 +360,42 @@ jobs:
           cargo test -p rmcp --test test_streamable_http_response_limits \
             --features client,transport-streamable-http-client-reqwest,reqwest/charset
 
+  benchmarks:
+    name: Benchmarks
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || (github.ref_type == 'branch' && !github.event.created)
+    env:
+      BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+
+      - name: Prepare baseline worktree
+        run: |
+          base="$RUNNER_TEMP/before"
+          git worktree add --detach "$base" "$BEFORE"
+          # Use the same benchmark definitions on both sides, including new benchmarks.
+          git -C "$base" restore --source="$GITHUB_SHA" -- benchmarks
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            benchmarks
+            ${{ runner.temp }}/before/benchmarks
+
+      - name: Compare both revisions on the same runner
+        env:
+          CRITERION_HOME: ${{ runner.temp }}/criterion
+        run: |
+          cargo bench --manifest-path "$RUNNER_TEMP/before/benchmarks/Cargo.toml" -- --save-baseline before
+          cargo bench --manifest-path benchmarks/Cargo.toml -- --baseline before
+          python3 benchmarks/summary.py "$CRITERION_HOME" >> "$GITHUB_STEP_SUMMARY"
+
   coverage:
     name: Code Coverage
     runs-on: ubuntu-latest
