@@ -4923,6 +4923,9 @@ impl OAuthState {
     }
 
     /// Get client_id and OAuth credentials
+    ///
+    /// The authorization server the tokens came from is not included; use
+    /// [`Self::get_stored_credentials`] to keep it.
     pub async fn get_credentials(&self) -> Result<Credentials, AuthError> {
         // return client_id and credentials
         match self {
@@ -4934,9 +4937,22 @@ impl OAuthState {
         }
     }
 
+    /// Get the stored credentials, including the authorization server they
+    /// were recorded for. Pass them to [`Self::set_stored_credentials`] to
+    /// reuse them.
+    pub async fn get_stored_credentials(&self) -> Result<Option<StoredCredentials>, AuthError> {
+        let manager = match self {
+            OAuthState::Unauthorized(manager) | OAuthState::Authorized(manager) => manager,
+            OAuthState::Session(session) => &session.auth_manager,
+            OAuthState::AuthorizedHttpClient(client) => &client.auth_manager,
+        };
+        manager.credential_store.load().await
+    }
+
     /// Set the issuer of the authorization server this client expects to use.
     ///
-    /// [`Self::start_authorization`], [`Self::set_credentials`] and
+    /// [`Self::start_authorization`], [`Self::set_credentials`],
+    /// [`Self::set_stored_credentials`] and
     /// [`Self::authenticate_client_credentials`] then fail with
     /// [`AuthError::AuthorizationServerMismatch`] or
     /// [`AuthError::AuthorizationServerMissingIssuer`] unless the discovered
@@ -4982,6 +4998,11 @@ impl OAuthState {
     /// Manually set credentials and move into authorized state
     /// Useful if you're caching credentials externally and wish to reuse them
     ///
+    /// The tokens are recorded for the authorization server discovery finds
+    /// now. To use them only with the server they came from, use
+    /// [`Self::set_stored_credentials`], or call [`Self::set_expected_issuer`]
+    /// first.
+    ///
     /// Metadata is read from the well-known locations first. The resource
     /// endpoint is asked for a challenge only when they publish nothing.
     pub async fn set_credentials(
@@ -5015,6 +5036,57 @@ impl OAuthState {
         manager.credential_store.save(stored).await?;
 
         manager.configure_client_id(client_id)?;
+        *manager.current_scopes.write().await = granted_scopes;
+
+        let placeholder = self.placeholder_state().await?;
+        if let OAuthState::Unauthorized(manager) = std::mem::replace(self, placeholder) {
+            *self = OAuthState::Authorized(manager);
+        }
+        Ok(())
+    }
+
+    /// Set credentials from [`Self::get_stored_credentials`] and move into
+    /// authorized state, only if discovery finds the authorization server
+    /// recorded in [`StoredCredentials::issuer`].
+    ///
+    /// Returns [`AuthError::AuthorizationRequired`] when no server is recorded
+    /// or there is no token, and [`AuthError::AuthorizationServerMismatch`]
+    /// when discovery finds another server. The state stays `Unauthorized`.
+    pub async fn set_stored_credentials(
+        &mut self,
+        credentials: StoredCredentials,
+    ) -> Result<(), AuthError> {
+        let OAuthState::Unauthorized(manager) = self else {
+            return Err(AuthError::InternalError(
+                "Cannot set credentials in this state".to_string(),
+            ));
+        };
+        let Some(recorded_server) = credentials.issuer.clone() else {
+            return Err(AuthError::AuthorizationRequired);
+        };
+        if credentials.token_response.is_none() {
+            return Err(AuthError::AuthorizationRequired);
+        }
+
+        let metadata = manager
+            .resolve_metadata_with(None, ResourceProbe::LastResort)
+            .await?
+            .metadata;
+        if credentials.recorded_for(metadata.issuer.as_deref(), &metadata.token_endpoint)
+            != Some(true)
+        {
+            return Err(AuthError::AuthorizationServerMismatch {
+                expected_issuer: recorded_server,
+                received_issuer: metadata.issuer.unwrap_or(metadata.token_endpoint),
+            });
+        }
+        manager.metadata = Some(metadata);
+
+        let client_id = credentials.client_id.clone();
+        let granted_scopes = credentials.granted_scopes.clone();
+        manager.credential_store.save(credentials).await?;
+
+        manager.configure_client_id(&client_id)?;
         *manager.current_scopes.write().await = granted_scopes;
 
         let placeholder = self.placeholder_state().await?;
@@ -12779,6 +12851,125 @@ mod tests {
             manager.credential_store.load().await.unwrap().is_none(),
             "set_credentials must not store credentials for an issuer it did not expect"
         );
+    }
+
+    async fn oauth_state_with_published_metadata(
+        client: &RecordingOAuthHttpClient,
+    ) -> super::OAuthState {
+        super::OAuthState::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client.clone()),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn stored_credentials_round_trip_keeps_the_authorization_server() {
+        let client = RecordingOAuthHttpClient::with_responses(published_metadata_responses());
+        let mut exporting = oauth_state_with_published_metadata(&client).await;
+        exporting
+            .set_credentials(
+                "saved-client",
+                make_token_response("saved-token", Some(3600)),
+            )
+            .await
+            .unwrap();
+        let stored = exporting.get_stored_credentials().await.unwrap().unwrap();
+        assert_eq!(stored.issuer.as_deref(), Some("https://auth.example.com"));
+
+        let client = RecordingOAuthHttpClient::with_responses(published_metadata_responses());
+        let mut importing = oauth_state_with_published_metadata(&client).await;
+        importing.set_stored_credentials(stored).await.unwrap();
+
+        let manager = importing.into_authorization_manager().unwrap();
+        assert_eq!(manager.get_access_token().await.unwrap(), "saved-token");
+    }
+
+    async fn assert_nothing_set(state: &super::OAuthState) {
+        let super::OAuthState::Unauthorized(manager) = state else {
+            panic!("state should remain Unauthorized");
+        };
+        assert!(manager.credential_store.load().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn set_stored_credentials_refuses_credentials_recorded_for_another_server() {
+        let client = RecordingOAuthHttpClient::with_responses(published_metadata_responses());
+        let mut state = oauth_state_with_published_metadata(&client).await;
+        let credentials = StoredCredentials::new(
+            "saved-client".to_string(),
+            Some(make_token_response("saved-token", Some(3600))),
+            vec![],
+            None,
+        )
+        .with_issuer(Some("https://login.example.com".to_string()));
+
+        let error = state.set_stored_credentials(credentials).await.unwrap_err();
+
+        assert!(
+            matches!(
+                &error,
+                AuthError::AuthorizationServerMismatch { expected_issuer, received_issuer }
+                    if expected_issuer == "https://login.example.com"
+                        && received_issuer == "https://auth.example.com"
+            ),
+            "got {error:?}"
+        );
+        assert_nothing_set(&state).await;
+    }
+
+    #[tokio::test]
+    async fn set_stored_credentials_refuses_a_discovered_server_that_is_not_expected() {
+        let client = RecordingOAuthHttpClient::with_responses(published_metadata_responses());
+        let mut state = oauth_state_expecting_issuer(&client, "https://login.example.com").await;
+        let credentials = StoredCredentials::new(
+            "saved-client".to_string(),
+            Some(make_token_response("saved-token", Some(3600))),
+            vec![],
+            None,
+        )
+        .with_issuer(Some("https://auth.example.com".to_string()));
+
+        let error = state.set_stored_credentials(credentials).await.unwrap_err();
+
+        assert!(
+            matches!(
+                &error,
+                AuthError::AuthorizationServerMismatch { expected_issuer, .. }
+                    if expected_issuer == "https://login.example.com"
+            ),
+            "got {error:?}"
+        );
+        assert_nothing_set(&state).await;
+    }
+
+    #[rstest]
+    #[case::no_recorded_server(None, true)]
+    #[case::no_token(Some("https://auth.example.com"), false)]
+    #[tokio::test]
+    async fn set_stored_credentials_refuses_incomplete_credentials_before_discovery(
+        #[case] recorded_server: Option<&str>,
+        #[case] with_token: bool,
+    ) {
+        let client = RecordingOAuthHttpClient::with_responses(published_metadata_responses());
+        let mut state = oauth_state_with_published_metadata(&client).await;
+        let credentials = StoredCredentials::new(
+            "saved-client".to_string(),
+            with_token.then(|| make_token_response("saved-token", Some(3600))),
+            vec![],
+            None,
+        )
+        .with_issuer(recorded_server.map(str::to_string));
+
+        let error = state.set_stored_credentials(credentials).await.unwrap_err();
+
+        assert!(
+            matches!(error, AuthError::AuthorizationRequired),
+            "got {error:?}"
+        );
+        assert!(requested_uris(&client).is_empty());
+        assert_nothing_set(&state).await;
     }
 
     #[tokio::test]
