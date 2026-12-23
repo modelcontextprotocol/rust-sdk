@@ -1727,6 +1727,29 @@ Configure this wait and the separate
 reinitialization timeout with `session_recovery_timeout`. Callers still decide
 which tools may run at the same time and which need approval.
 
+#### Observing HTTP exchanges
+
+`ObservedHttpClient` sends like the default client and reports each exchange as
+it happens: the request, the response's status and headers, and the body as the
+transport reads it. Use it to log, trace or display what the typed results leave
+out. A body the transport has no use for, such as that of a 429, isn't read and
+so isn't reported.
+
+```rust,ignore
+use rmcp::transport::{HttpExchangeEvent, ObservedHttpClient};
+
+let client = ObservedHttpClient::new(|id, event| match event {
+    HttpExchangeEvent::Response { status, .. } => println!("{id}: {status}"),
+    HttpExchangeEvent::Body { chunk, .. } => println!("{id}: {} bytes", chunk.len()),
+    _ => {}
+});
+let config = StreamableHttpClientTransportConfig::with_uri("http://localhost:8000/mcp");
+let transport = StreamableHttpClientTransport::with_client(client, config);
+```
+
+URLs, headers and bodies are passed on unredacted, credentials included, so
+filter them before you store them.
+
 #### Server-Sent Events (SSE)
 
 Streamable HTTP responses arrive as either a single `application/json` body or a

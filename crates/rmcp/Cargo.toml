@@ -588,6 +588,17 @@ path = "tests/test_streamable_http_response_limits.rs"
 required-features = ["transport-streamable-http-client-reqwest"]
 
 [[test]]
+name = "test_streamable_http_observed_client"
+path = "tests/test_streamable_http_observed_client.rs"
+required-features = [
+  "server",
+  "client",
+  "transport-streamable-http-server",
+  "transport-streamable-http-client",
+  "transport-streamable-http-client-reqwest"
+]
+
+[[test]]
 name = "test_unix_socket_response_limits"
 path = "tests/test_unix_socket_response_limits.rs"
 required-features = ["transport-streamable-http-client-unix-socket"]
