@@ -283,6 +283,15 @@ async fn oauth_protected_resource() -> impl IntoResponse {
     }))
 }
 
+/// Require a bearer token on every route of `router`. `route_layer` keeps the
+/// check off unmatched paths, which should 404 instead of 401.
+fn protect<S>(router: Router<S>, state: AppState) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    router.route_layer(middleware::from_fn_with_state(state, require_token))
+}
+
 /// Require a bearer token that this server issued and that has not expired.
 async fn require_token(
     State(state): State<AppState>,
@@ -655,11 +664,11 @@ async fn main() -> Result<()> {
             StreamableHttpServerConfig::default(),
         );
 
-    // `/mcp` needs a bearer token. `route_layer` keeps the check off unmatched
-    // paths, which should 404 instead of 401.
-    let protected_mcp_router = Router::new()
-        .route_service("/mcp", mcp_service)
-        .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
+    // `/mcp` needs a bearer token.
+    let protected_mcp_router = protect(
+        Router::new().route_service("/mcp", mcp_service),
+        state.clone(),
+    );
 
     let addr = BIND_ADDRESS.parse::<SocketAddr>()?;
 
@@ -730,6 +739,57 @@ mod tests {
         let page = render_login_form(&params, Some(attack)).0;
         assert!(!page.contains("<script>x"));
         assert!(page.contains("&quot;&gt;&lt;script&gt;x&lt;/script&gt;"));
+    }
+
+    // Serve a stand-in `/mcp` behind the same token check, on a free local port.
+    async fn serve_protected(state: AppState) -> String {
+        let app = protect(Router::new().route("/mcp", post(|| async { "ok" })), state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn mcp_needs_a_valid_unexpired_token() {
+        let state = AppState::new();
+        state.access_tokens.write().await.insert(
+            "good".to_string(),
+            SystemTime::now() + Duration::from_secs(60),
+        );
+        state.access_tokens.write().await.insert(
+            "old".to_string(),
+            SystemTime::now() - Duration::from_secs(1),
+        );
+        let base = serve_protected(state).await;
+        let client = reqwest::Client::new();
+        let post_mcp = |authorization: Option<&'static str>| {
+            let mut request = client.post(format!("{base}/mcp"));
+            if let Some(value) = authorization {
+                request = request.header("authorization", value);
+            }
+            request.send()
+        };
+
+        let response = post_mcp(None).await.unwrap();
+        assert_eq!(response.status().as_u16(), 401);
+        let challenge = response
+            .headers()
+            .get("www-authenticate")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(challenge.contains(RESOURCE_METADATA_PATH));
+
+        for bad in ["Bearer nope", "Bearer old", "Basic Z29vZDo=", "good"] {
+            assert_eq!(post_mcp(Some(bad)).await.unwrap().status().as_u16(), 401);
+        }
+        let response = post_mcp(Some("Bearer good")).await.unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+
+        // an unmatched path is a 404, not a 401
+        let response = client.get(format!("{base}/other")).send().await.unwrap();
+        assert_eq!(response.status().as_u16(), 404);
     }
 
     async fn state_with_code() -> AppState {

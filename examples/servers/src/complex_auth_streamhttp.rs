@@ -8,8 +8,9 @@
 //! server.
 //!
 //! It does check what an authorization code flow needs: the client and
-//! redirect URI, PKCE (`S256`), and a code that works once and only for the
-//! client and redirect URI of the authorization request. The server keeps the
+//! redirect URI, PKCE (`S256`), and a code that works once, for ten minutes, and
+//! only for the client and redirect URI of the authorization request. A consent
+//! request also expires after ten minutes. The server keeps the
 //! authorization request and the consent form carries only a one-time request
 //! id, so the form cannot change the client, redirect URI or challenge. The
 //! demo has no login, so the form is not tied to a browser session.
@@ -53,6 +54,9 @@ const BIND_ADDRESS: &str = "127.0.0.1:3000";
 // RFC 9728 path-suffixed location for the protected resource at `/mcp`.
 const RESOURCE_METADATA_PATH: &str = "/.well-known/oauth-protected-resource/mcp";
 const INDEX_HTML: &str = include_str!("html/mcp_oauth_index.html");
+// How long an authorization request and an authorization code stay valid
+// (RFC 6749 section 4.1.2 recommends at most 10 minutes for a code).
+const REQUEST_LIFETIME_MINUTES: i64 = 10;
 
 // Local registration request - only uses fields needed for this demo
 #[derive(Debug, Deserialize)]
@@ -115,7 +119,9 @@ impl McpOAuthStore {
     }
 
     async fn take_pending_approval(&self, request_id: &str) -> Option<PendingApproval> {
-        self.pending_approvals.write().await.remove(request_id)
+        let pending = self.pending_approvals.write().await.remove(request_id)?;
+        let age = chrono::Utc::now() - pending.created_at;
+        (age <= chrono::Duration::minutes(REQUEST_LIFETIME_MINUTES)).then_some(pending)
     }
 
     async fn create_auth_session(
@@ -133,7 +139,7 @@ impl McpOAuthStore {
             code_challenge,
             scope,
             _state: state,
-            _created_at: chrono::Utc::now(),
+            created_at: chrono::Utc::now(),
             auth_token: None,
         };
 
@@ -200,13 +206,14 @@ struct AuthSession {
     code_challenge: String,
     scope: Option<String>,
     _state: Option<String>,
-    _created_at: chrono::DateTime<chrono::Utc>,
+    created_at: chrono::DateTime<chrono::Utc>,
     auth_token: Option<AuthToken>,
 }
 
 // an authorization request waiting for the user's answer on the consent form
 #[derive(Clone, Debug)]
 struct PendingApproval {
+    created_at: chrono::DateTime<chrono::Utc>,
     client_id: String,
     redirect_uri: String,
     scope: String,
@@ -368,6 +375,7 @@ async fn oauth_authorize(
             .unwrap_or_else(|| "Basic scope".to_string());
         let request_id = state
             .create_pending_approval(PendingApproval {
+                created_at: chrono::Utc::now(),
                 client_id: params.client_id.clone(),
                 redirect_uri: params.redirect_uri,
                 scope: params.scope.unwrap_or_default(),
@@ -574,6 +582,13 @@ async fn oauth_token(
                 info!("unknown or already used authorization code");
                 return oauth_error("invalid_grant", "invalid authorization code");
             };
+
+            if chrono::Utc::now() - session.created_at
+                > chrono::Duration::minutes(REQUEST_LIFETIME_MINUTES)
+            {
+                info!("authorization code expired");
+                return oauth_error("invalid_grant", "authorization code expired");
+            }
 
             // The code must be redeemed by the client it was issued to, with
             // the redirect URI of the authorization request.
@@ -931,8 +946,8 @@ mod tests {
         }
     }
 
-    // Run the authorize and approve steps and return the authorization code.
-    async fn issue_code(store: &Arc<McpOAuthStore>) -> String {
+    // Run the authorize step and return the request id from the consent page.
+    async fn start_request(store: &Arc<McpOAuthStore>) -> String {
         let response = oauth_authorize(
             Query(authorize_query(Some(CHALLENGE), Some("S256"))),
             State(store.clone()),
@@ -949,7 +964,12 @@ mod tests {
         .unwrap();
         let marker = r#"name="request_id" value=""#;
         let start = page.find(marker).unwrap() + marker.len();
-        let request_id = page[start..start + page[start..].find('"').unwrap()].to_string();
+        page[start..start + page[start..].find('"').unwrap()].to_string()
+    }
+
+    // Run the authorize and approve steps and return the authorization code.
+    async fn issue_code(store: &Arc<McpOAuthStore>) -> String {
+        let request_id = start_request(store).await;
 
         let response = oauth_approve(
             State(store.clone()),
@@ -1035,6 +1055,48 @@ mod tests {
                 StatusCode::BAD_REQUEST
             );
         }
+    }
+
+    #[tokio::test]
+    async fn expired_code_is_refused() {
+        let store = Arc::new(McpOAuthStore::new());
+        let code = issue_code(&store).await;
+        let session_id = code.replacen("mcp-code-", "", 1);
+        store
+            .auth_sessions
+            .write()
+            .await
+            .get_mut(&session_id)
+            .unwrap()
+            .created_at = chrono::Utc::now() - chrono::Duration::minutes(11);
+        assert_eq!(
+            redeem(&store, &code, "mcp-client", Some(VERIFIER)).await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_consent_request_is_refused() {
+        let store = Arc::new(McpOAuthStore::new());
+        let request_id = start_request(&store).await;
+        store
+            .pending_approvals
+            .write()
+            .await
+            .get_mut(&request_id)
+            .unwrap()
+            .created_at = chrono::Utc::now() - chrono::Duration::minutes(11);
+        let response = oauth_approve(
+            State(store),
+            Form(ApprovalForm {
+                request_id,
+                approved: "true".into(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(response.headers().get(header::LOCATION).is_none());
     }
 
     #[tokio::test]
