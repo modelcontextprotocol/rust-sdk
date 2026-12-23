@@ -283,6 +283,14 @@ async fn oauth_protected_resource() -> impl IntoResponse {
     }))
 }
 
+/// The token of an `Authorization: Bearer <token>` header. The scheme name is
+/// case-insensitive (RFC 9110 section 11.1). The token itself is not.
+fn bearer_token(authorization: &str) -> Option<&str> {
+    let (scheme, token) = authorization.split_once(' ')?;
+    let token = token.trim_start();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
 /// Require a bearer token on every route of `router`. `route_layer` keeps the
 /// check off unmatched paths, which should 404 instead of 401.
 fn protect<S>(router: Router<S>, state: AppState) -> Router<S>
@@ -302,7 +310,7 @@ async fn require_token(
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
+        .and_then(bearer_token);
 
     let valid = match token {
         Some(token) => {
@@ -717,6 +725,19 @@ mod tests {
     }
 
     #[test]
+    fn bearer_scheme_is_case_insensitive_and_needs_a_token() {
+        assert_eq!(bearer_token("Bearer abc"), Some("abc"));
+        assert_eq!(bearer_token("bearer abc"), Some("abc"));
+        assert_eq!(bearer_token("BEARER abc"), Some("abc"));
+        assert_eq!(bearer_token("Bearer   abc"), Some("abc"));
+        // the token keeps its case
+        assert_eq!(bearer_token("bearer AbC"), Some("AbC"));
+        for bad in ["Bearer", "Bearer ", "Basic abc", "Bearerx abc", "abc", ""] {
+            assert_eq!(bearer_token(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
     fn code_verifier_must_use_the_rfc_7636_length_and_characters() {
         assert!(is_valid_code_verifier(VERIFIER));
         assert!(!is_valid_code_verifier(&"a".repeat(42)));
@@ -793,20 +814,23 @@ mod tests {
         for bad in ["Bearer nope", "Bearer old", "Basic Z29vZDo=", "good"] {
             assert_eq!(post_mcp(Some(bad)).await.unwrap().status().as_u16(), 401);
         }
-        // a valid token reaches the MCP service: an initialize request works
-        let response = client
-            .post(format!("{base}/mcp"))
-            .header("authorization", "Bearer good")
-            .header("accept", "application/json, text/event-stream")
-            .header("content-type", "application/json")
-            .body(
-                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#,
-            )
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status().as_u16(), 200);
-        assert!(response.headers().contains_key("mcp-session-id"));
+        // a valid token reaches the MCP service: an initialize request works,
+        // whatever the case of the scheme name
+        for authorization in ["Bearer good", "bearer good", "BEARER good"] {
+            let response = client
+                .post(format!("{base}/mcp"))
+                .header("authorization", authorization)
+                .header("accept", "application/json, text/event-stream")
+                .header("content-type", "application/json")
+                .body(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#,
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 200, "{authorization}");
+            assert!(response.headers().contains_key("mcp-session-id"));
+        }
 
         // the metadata the challenge points to is served, without a token
         let response = client

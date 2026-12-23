@@ -668,6 +668,14 @@ fn basic_auth_client_id(headers: &HeaderMap) -> Option<String> {
     Some(client_id.to_string())
 }
 
+/// The token of an `Authorization: Bearer <token>` header. The scheme name is
+/// case-insensitive (RFC 9110 section 11.1). The token itself is not.
+fn bearer_token(authorization: &str) -> Option<&str> {
+    let (scheme, token) = authorization.split_once(' ')?;
+    let token = token.trim_start();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
 // Auth middleware for MCP connections
 async fn validate_token_middleware(
     State(token_store): State<Arc<McpOAuthStore>>,
@@ -680,7 +688,7 @@ async fn validate_token_middleware(
     let token = match auth_header {
         Some(header) => {
             let header_str = header.to_str().unwrap_or("");
-            if let Some(stripped) = header_str.strip_prefix("Bearer ") {
+            if let Some(stripped) = bearer_token(header_str) {
                 stripped.to_string()
             } else {
                 return unauthorized();
@@ -922,6 +930,19 @@ mod tests {
     #[test]
     fn pkce_challenge_matches_rfc_7636_example() {
         assert_eq!(pkce_s256_challenge(VERIFIER), CHALLENGE);
+    }
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive_and_needs_a_token() {
+        assert_eq!(bearer_token("Bearer abc"), Some("abc"));
+        assert_eq!(bearer_token("bearer abc"), Some("abc"));
+        assert_eq!(bearer_token("BEARER abc"), Some("abc"));
+        assert_eq!(bearer_token("Bearer   abc"), Some("abc"));
+        // the token keeps its case
+        assert_eq!(bearer_token("bearer AbC"), Some("AbC"));
+        for bad in ["Bearer", "Bearer ", "Basic abc", "Bearerx abc", "abc", ""] {
+            assert_eq!(bearer_token(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
