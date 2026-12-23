@@ -448,7 +448,14 @@ fn declared_struct_fields<T: DeserializeOwned>() -> Option<&'static [&'static st
     }
 
     let mut fields = None;
-    let _ = T::deserialize(FieldProbe(&mut fields));
+    // User `Deserialize` impls may panic on the probe error (for example by
+    // unwrapping). Treat that like a missing field list and keep schema order.
+    let probe = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = T::deserialize(FieldProbe(&mut fields));
+    }));
+    if probe.is_err() {
+        return None;
+    }
     fields
 }
 
@@ -516,6 +523,25 @@ mod tests {
     #[derive(Deserialize, JsonSchema)]
     #[allow(dead_code)]
     struct EmptyArgs {}
+
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct PanickingArgs {
+        zebra: String,
+        apple: String,
+    }
+
+    impl<'de> Deserialize<'de> for PanickingArgs {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            // FieldProbe is not real input, so this fails; unwrap turns the
+            // error into a panic that must not abort argument listing.
+            let _ = String::deserialize(deserializer).unwrap();
+            unreachable!()
+        }
+    }
 
     #[test]
     fn cached_arguments_from_schema_keeps_schema_property_order() {
@@ -587,5 +613,25 @@ mod tests {
         assert_eq!(cached_arguments_from_schema_ordered::<EmptyArgs>(), None);
         assert_eq!(cached_arguments_from_schema_ordered::<String>(), None);
         assert_eq!(cached_arguments_from_schema::<String>(), None);
+    }
+
+    #[test]
+    fn ordered_arguments_keep_schema_order_when_deserialize_panics() {
+        // A custom Deserialize impl that unwraps on the probe error panics.
+        // Listing must still succeed and keep the schema property order.
+        assert_eq!(
+            argument_names(cached_arguments_from_schema_ordered::<PanickingArgs>()),
+            ["apple", "zebra"]
+        );
+        assert_eq!(
+            argument_names(cached_arguments_from_schema_ordered::<
+                Parameters<PanickingArgs>,
+            >()),
+            ["apple", "zebra"]
+        );
+        assert_eq!(
+            argument_names(cached_arguments_from_schema_ordered::<PanickingArgs>()),
+            argument_names(cached_arguments_from_schema::<PanickingArgs>())
+        );
     }
 }
