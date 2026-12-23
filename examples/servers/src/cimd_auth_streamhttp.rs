@@ -643,19 +643,8 @@ async fn index() -> Html<&'static str> {
     )
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    // Initialize logging
-    tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "debug".to_string().into()),
-        )
-        .with(tracing_subscriber::fmt::layer())
-        .init();
-
-    let state = AppState::new();
-
+/// The whole server: the OAuth endpoints, and `/mcp` behind the token check.
+fn build_app(state: AppState) -> Router {
     // Create streamable HTTP service for MCP
     let mcp_service: StreamableHttpService<Counter, LocalSessionManager> =
         StreamableHttpService::new(
@@ -670,14 +659,12 @@ async fn main() -> Result<()> {
         state.clone(),
     );
 
-    let addr = BIND_ADDRESS.parse::<SocketAddr>()?;
-
     let cors_layer = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
         .allow_headers(Any);
 
-    let app = Router::new()
+    Router::new()
         .route("/", get(index))
         .route(
             "/.well-known/oauth-authorization-server",
@@ -687,8 +674,23 @@ async fn main() -> Result<()> {
         .route("/token", post(token).layer(cors_layer.clone()))
         .route(RESOURCE_METADATA_PATH, get(oauth_protected_resource))
         .merge(protected_mcp_router)
-        .with_state(state);
+        .with_state(state)
+}
 
+#[tokio::main]
+async fn main() -> Result<()> {
+    // Initialize logging
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "debug".to_string().into()),
+        )
+        .with(tracing_subscriber::fmt::layer())
+        .init();
+
+    let app = build_app(AppState::new());
+
+    let addr = BIND_ADDRESS.parse::<SocketAddr>()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!("CIMD OAuth server listening on http://{}", addr);
 
@@ -741,11 +743,11 @@ mod tests {
         assert!(page.contains("&quot;&gt;&lt;script&gt;x&lt;/script&gt;"));
     }
 
-    // Serve a stand-in `/mcp` behind the same token check, on a free local port.
-    async fn serve_protected(state: AppState) -> String {
-        let app = protect(Router::new().route("/mcp", post(|| async { "ok" })), state);
+    // Serve the real app (as `main` builds it) on a free local port.
+    async fn serve_app(state: AppState) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let app = build_app(state);
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         format!("http://{addr}")
     }
@@ -761,7 +763,7 @@ mod tests {
             "old".to_string(),
             SystemTime::now() - Duration::from_secs(1),
         );
-        let base = serve_protected(state).await;
+        let base = serve_app(state).await;
         let client = reqwest::Client::new();
         let post_mcp = |authorization: Option<&'static str>| {
             let mut request = client.post(format!("{base}/mcp"));
@@ -771,6 +773,7 @@ mod tests {
             request.send()
         };
 
+        // The challenge points to the protected resource metadata (RFC 9728).
         let response = post_mcp(None).await.unwrap();
         assert_eq!(response.status().as_u16(), 401);
         let challenge = response
@@ -779,16 +782,31 @@ mod tests {
             .unwrap()
             .to_str()
             .unwrap();
-        assert!(challenge.contains(RESOURCE_METADATA_PATH));
+        assert_eq!(
+            challenge,
+            format!(
+                r#"Bearer resource_metadata="{}/.well-known/oauth-protected-resource/mcp""#,
+                issuer()
+            )
+        );
 
         for bad in ["Bearer nope", "Bearer old", "Basic Z29vZDo=", "good"] {
             assert_eq!(post_mcp(Some(bad)).await.unwrap().status().as_u16(), 401);
         }
+        // a valid token reaches the MCP service, whatever it answers
         let response = post_mcp(Some("Bearer good")).await.unwrap();
+        assert_ne!(response.status().as_u16(), 401);
+
+        // the metadata the challenge points to is served, without a token
+        let response = client
+            .get(format!("{base}/.well-known/oauth-protected-resource/mcp"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status().as_u16(), 200);
 
         // an unmatched path is a 404, not a 401
-        let response = client.get(format!("{base}/other")).send().await.unwrap();
+        let response = client.get(format!("{base}/nope")).send().await.unwrap();
         assert_eq!(response.status().as_u16(), 404);
     }
 

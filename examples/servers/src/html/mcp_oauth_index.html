@@ -26,7 +26,7 @@
             <li><code>redirect_uri</code> - URI to redirect after authorization</li>
             <li><code>scope</code> - Optional requested scope</li>
             <li><code>state</code> - Optional state value for CSRF prevention</li>
-            <li><code>code_challenge</code> - Required PKCE challenge, the S256 hash of your code verifier</li>
+            <li><code>code_challenge</code> - Required PKCE challenge, the SHA-256 digest of your code verifier encoded as Base64url without padding</li>
             <li><code>code_challenge_method</code> - Must be "S256"</li>
         </ul>
     </div>
