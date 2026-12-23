@@ -793,9 +793,20 @@ mod tests {
         for bad in ["Bearer nope", "Bearer old", "Basic Z29vZDo=", "good"] {
             assert_eq!(post_mcp(Some(bad)).await.unwrap().status().as_u16(), 401);
         }
-        // a valid token reaches the MCP service, whatever it answers
-        let response = post_mcp(Some("Bearer good")).await.unwrap();
-        assert_ne!(response.status().as_u16(), 401);
+        // a valid token reaches the MCP service: an initialize request works
+        let response = client
+            .post(format!("{base}/mcp"))
+            .header("authorization", "Bearer good")
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .body(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#,
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        assert!(response.headers().contains_key("mcp-session-id"));
 
         // the metadata the challenge points to is served, without a token
         let response = client
