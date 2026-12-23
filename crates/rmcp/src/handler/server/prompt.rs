@@ -418,45 +418,57 @@ fn sort_arguments_by_declared_fields<T: DeserializeOwned>(
 ///
 /// Structs that deserialize through a map, including those with `#[serde(flatten)]`,
 /// do not report a field list.
+///
+/// `panic = "abort"` builds skip the probe: `catch_unwind` cannot recover a
+/// panicking `Deserialize` impl, so schema order is kept instead.
 fn declared_struct_fields<T: DeserializeOwned>() -> Option<&'static [&'static str]> {
-    use serde::de::{Deserializer, Error as _, Visitor, value::Error};
-
-    struct FieldProbe<'a>(&'a mut Option<&'static [&'static str]>);
-
-    impl<'de> Deserializer<'de> for FieldProbe<'_> {
-        type Error = Error;
-
-        fn deserialize_any<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Error> {
-            Err(Error::custom("not a struct"))
-        }
-
-        fn deserialize_struct<V: Visitor<'de>>(
-            self,
-            _name: &'static str,
-            fields: &'static [&'static str],
-            _visitor: V,
-        ) -> Result<V::Value, Error> {
-            *self.0 = Some(fields);
-            Err(Error::custom("field probe"))
-        }
-
-        serde::forward_to_deserialize_any! {
-            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-            bytes byte_buf option unit unit_struct newtype_struct seq tuple
-            tuple_struct map enum identifier ignored_any
-        }
+    #[cfg(not(panic = "unwind"))]
+    {
+        let _ = std::marker::PhantomData::<T>;
+        None
     }
 
-    let mut fields = None;
-    // User `Deserialize` impls may panic on the probe error (for example by
-    // unwrapping). Treat that like a missing field list and keep schema order.
-    let probe = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = T::deserialize(FieldProbe(&mut fields));
-    }));
-    if probe.is_err() {
-        return None;
+    #[cfg(panic = "unwind")]
+    {
+        use serde::de::{Deserializer, Error as _, Visitor, value::Error};
+
+        struct FieldProbe<'a>(&'a mut Option<&'static [&'static str]>);
+
+        impl<'de> Deserializer<'de> for FieldProbe<'_> {
+            type Error = Error;
+
+            fn deserialize_any<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Error> {
+                Err(Error::custom("not a struct"))
+            }
+
+            fn deserialize_struct<V: Visitor<'de>>(
+                self,
+                _name: &'static str,
+                fields: &'static [&'static str],
+                _visitor: V,
+            ) -> Result<V::Value, Error> {
+                *self.0 = Some(fields);
+                Err(Error::custom("field probe"))
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map enum identifier ignored_any
+            }
+        }
+
+        let mut fields = None;
+        // User `Deserialize` impls may panic on the probe error (for example by
+        // unwrapping). Treat that like a missing field list and keep schema order.
+        let probe = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = T::deserialize(FieldProbe(&mut fields));
+        }));
+        if probe.is_err() {
+            return None;
+        }
+        fields
     }
-    fields
 }
 
 #[cfg(test)]
