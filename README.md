@@ -1663,10 +1663,8 @@ let client = ClientConfig::default().serve(transport).await?;
 
 [SEP-2127 Server Cards](https://github.com/modelcontextprotocol/ext-server-card)
 describe remote MCP endpoints before connecting. Enable `server-card-server` to
-build and serve cards, `server-card-client` to discover them over HTTP, or
-`server-card` for just the document types. None are enabled by default.
-`server-card-client` does not choose a TLS backend; for `https` discovery, also
-enable `reqwest`, `reqwest-native-tls` or `reqwest-tls-no-provider`.
+build and serve cards, or `server-card` for just the document types. Neither is
+enabled by default. Client-side discovery is planned as a follow-up.
 
 On the server, create a `ServerCard` with its public `remotes` and a matching
 `AiCatalog` entry. With Axum, mount the read-only discovery services next to
@@ -1684,15 +1682,6 @@ let app = axum::Router::new()
 Advertise the exact hosted card URL in the catalog, and serve both documents
 over HTTPS in production. The discovery routes handle CORS and conditional GET
 independently of the live MCP endpoint and its origin policy.
-
-On the client, `DiscoveryClient::fetch_catalog` reads the well-known catalog.
-Use its inline cards directly as advisory metadata, or pass a hosted entry's
-URL to `fetch_card`. Keep the returned `Fetched` document, respect its
-`Cache-Control`, and pass it back on the next fetch to revalidate its `ETag`.
-Only `trusted_extensions_info` exposes a hosted card's security-relevant
-extension metadata: it requires an HTTPS fetch without cross-origin redirects
-and an origin match with the actual remote URL after template substitution.
-Use the live connection to confirm endpoint capabilities and identity.
 
 ## Transports
 

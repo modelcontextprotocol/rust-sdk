@@ -1,4 +1,4 @@
-//! Experimental SEP-2127 Server Cards and AI Catalog discovery.
+//! Experimental SEP-2127 Server Cards and AI Catalogs.
 //!
 //! Cards only describe remote endpoints. Treat their contents as advisory and
 //! prefer the live MCP connection when information disagrees.
@@ -11,8 +11,6 @@ use url::Url;
 
 use crate::model::{Icon, JsonObject};
 
-#[cfg(feature = "server-card-client")]
-pub mod client;
 #[cfg(feature = "server-card-server")]
 pub mod server;
 
@@ -186,7 +184,7 @@ pub struct Remote {
     pub variables: Option<BTreeMap<String, Input>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supported_protocol_versions: Option<Vec<String>>,
-    /// Advisory metadata. Use the discovery client's trust check for security decisions.
+    /// Advisory metadata. Clients trust it only from a same-origin HTTPS card fetch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extensions_info: Option<BTreeMap<String, JsonObject>>,
 }
