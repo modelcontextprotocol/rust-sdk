@@ -962,7 +962,7 @@ impl WWWAuthenticateParams {
 }
 
 /// oauth2 client config
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct OAuthClientConfig {
     pub client_id: String,
@@ -970,6 +970,21 @@ pub struct OAuthClientConfig {
     pub scopes: Vec<String>,
     pub redirect_uri: String,
     pub application_type: Option<String>,
+}
+
+impl std::fmt::Debug for OAuthClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthClientConfig")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("scopes", &self.scopes)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("application_type", &self.application_type)
+            .finish()
+    }
 }
 
 impl OAuthClientConfig {
@@ -1429,7 +1444,7 @@ pub(crate) struct ClientRegistrationRequest {
 
 /// An authorization server's answer to a Dynamic Client Registration request
 /// (RFC 7591), as parsed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ClientRegistrationResponse {
     pub client_id: String,
@@ -1439,6 +1454,26 @@ pub struct ClientRegistrationResponse {
     // allow additional fields
     #[serde(flatten)]
     pub additional_fields: HashMap<String, serde_json::Value>,
+}
+
+impl std::fmt::Debug for ClientRegistrationResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Other members can be credentials too, such as `registration_access_token`,
+        // so only their names are printed.
+        let mut additional_field_names: Vec<&String> = self.additional_fields.keys().collect();
+        additional_field_names.sort();
+
+        f.debug_struct("ClientRegistrationResponse")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("client_name", &self.client_name)
+            .field("redirect_uris", &self.redirect_uris)
+            .field("additional_fields", &additional_field_names)
+            .finish()
+    }
 }
 
 impl ClientRegistrationResponse {
@@ -2341,7 +2376,8 @@ impl AuthorizationManager {
     /// `token_endpoint_auth_method`, are the server's and can differ from what
     /// was asked for, so check them before relying on them.
     /// [`ClientRegistrationResponse::client_secret`] is returned as sent, an
-    /// empty string included, and the type's `Debug` output prints it.
+    /// empty string included. The type's `Debug` output hides it, along with
+    /// the values in `additional_fields`.
     ///
     /// # Errors
     ///
@@ -5383,12 +5419,12 @@ mod tests {
     use super::{
         AuthError, AuthorizationCallback, AuthorizationManager, AuthorizationMetadata,
         AuthorizationMetadataSource, AuthorizationRequest, AuthorizationSession,
-        CredentialRefreshGuard, CredentialStore, DiscoveredProtectedResource,
-        InMemoryCredentialStore, InMemoryStateStore, InitialScopeState, OAuthClientConfig,
-        OAuthHttpClient, OAuthHttpClientError, OAuthHttpClientFuture, OAuthHttpRedirectPolicy,
-        OAuthHttpRequest, ProtectedResourceMetadataInvalidReason, ResourceMetadataUrlOrigin,
-        ScopeUpgradeConfig, StateStore, StoredAuthorizationState, is_client_id_metadata_url,
-        is_https_url,
+        ClientRegistrationResponse, CredentialRefreshGuard, CredentialStore,
+        DiscoveredProtectedResource, InMemoryCredentialStore, InMemoryStateStore,
+        InitialScopeState, OAuthClientConfig, OAuthHttpClient, OAuthHttpClientError,
+        OAuthHttpClientFuture, OAuthHttpRedirectPolicy, OAuthHttpRequest,
+        ProtectedResourceMetadataInvalidReason, ResourceMetadataUrlOrigin, ScopeUpgradeConfig,
+        StateStore, StoredAuthorizationState, is_client_id_metadata_url, is_https_url,
     };
     use crate::transport::auth::VendorExtraTokenFields;
 
@@ -12603,6 +12639,42 @@ mod tests {
         mgr.configure_client_credentials(&config).unwrap();
         let oauth_client = mgr.oauth_client.as_ref().unwrap();
         assert!(matches!(oauth_client.auth_type(), AuthType::RequestBody));
+    }
+
+    #[test]
+    fn oauth_client_config_debug_redacts_client_secret() {
+        let config = OAuthClientConfig::new("client-id", "http://localhost:8080/callback")
+            .with_client_secret("client-secret-value");
+
+        let rendered = format!("{config:?}");
+
+        assert!(!rendered.contains("client-secret-value"), "{rendered}");
+        assert!(rendered.contains("client-id"), "{rendered}");
+    }
+
+    #[test]
+    fn client_registration_response_debug_redacts_client_secret() {
+        let mut response = ClientRegistrationResponse::new("client-id", vec![]);
+        response.client_secret = Some("client-secret-value".to_string());
+
+        let rendered = format!("{response:?}");
+
+        assert!(!rendered.contains("client-secret-value"), "{rendered}");
+        assert!(rendered.contains("client-id"), "{rendered}");
+    }
+
+    #[test]
+    fn client_registration_response_debug_prints_additional_field_names_only() {
+        let mut response = ClientRegistrationResponse::new("client-id", vec![]);
+        response.additional_fields.insert(
+            "registration_access_token".to_string(),
+            serde_json::json!("registration-token-value"),
+        );
+
+        let rendered = format!("{response:?}");
+
+        assert!(!rendered.contains("registration-token-value"), "{rendered}");
+        assert!(rendered.contains("registration_access_token"), "{rendered}");
     }
 
     #[test]
