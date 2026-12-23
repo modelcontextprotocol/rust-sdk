@@ -1,4 +1,17 @@
 //! Public, read-only HTTP services to mount alongside Streamable HTTP.
+//!
+//! Advertise the exact hosted card URL in the catalog and serve both documents
+//! over HTTPS in production. These services handle CORS and conditional GET
+//! independently of the MCP endpoint's origin policy.
+//!
+//! ```rust,ignore
+//! use rmcp::server_card::{AI_CATALOG_PATH, server::DiscoveryDocument};
+//!
+//! let app = axum::Router::new()
+//!     .route_service("/mcp", mcp_service)
+//!     .route_service("/mcp/server-card", DiscoveryDocument::card(&card)?)
+//!     .route_service(AI_CATALOG_PATH, DiscoveryDocument::catalog(&catalog)?);
+//! ```
 
 use std::{
     convert::Infallible,

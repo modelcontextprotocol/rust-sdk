@@ -1663,25 +1663,10 @@ let client = ClientConfig::default().serve(transport).await?;
 
 [SEP-2127 Server Cards](https://github.com/modelcontextprotocol/ext-server-card)
 describe remote MCP endpoints before connecting. Enable `server-card-server` to
-build and serve cards, or `server-card` for just the document types. Neither is
-enabled by default. Client-side discovery is planned as a follow-up.
-
-On the server, create a `ServerCard` with its public `remotes` and a matching
-`AiCatalog` entry. With Axum, mount the read-only discovery services next to
-your existing Streamable HTTP service:
-
-```rust,ignore
-use rmcp::server_card::{AI_CATALOG_PATH, server::DiscoveryDocument};
-
-let app = axum::Router::new()
-    .route_service("/mcp", mcp_service)
-    .route_service("/mcp/server-card", DiscoveryDocument::card(&card)?)
-    .route_service(AI_CATALOG_PATH, DiscoveryDocument::catalog(&catalog)?);
-```
-
-Advertise the exact hosted card URL in the catalog, and serve both documents
-over HTTPS in production. The discovery routes handle CORS and conditional GET
-independently of the live MCP endpoint and its origin policy.
+build, validate and serve a card and its AI Catalog as Tower services next to
+Streamable HTTP, or `server-card` for just the document types. See the
+[`server_card`](https://docs.rs/rmcp/latest/rmcp/server_card/) docs. Client-side
+discovery is planned as a follow-up.
 
 ## Transports
 
