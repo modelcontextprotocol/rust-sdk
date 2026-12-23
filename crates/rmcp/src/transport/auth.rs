@@ -875,6 +875,28 @@ impl AuthorizationMetadataSource {
 pub struct AuthorizationMetadataResolution {
     pub metadata: AuthorizationMetadata,
     pub source: AuthorizationMetadataSource,
+    /// What this resolution read from RFC 9728 protected resource metadata.
+    /// `None` when the resource published no such document.
+    pub protected_resource: Option<DiscoveredProtectedResource>,
+}
+
+/// The facts one resolution read from a resource's RFC 9728 protected resource
+/// metadata document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DiscoveredProtectedResource {
+    /// The document's `resource` identifier, as written. It can differ from the
+    /// URL the manager was created with, and it is the value the manager sends
+    /// as the RFC 8707 `resource` parameter.
+    pub resource: String,
+    /// The document's `scopes_supported`, before any scope selection. `None`
+    /// when the document omits the member.
+    pub scopes_supported: Option<Vec<String>>,
+    /// The authorization server the document names whose metadata this
+    /// resolution returned, as written, or resolved against the document's URL
+    /// when written as a relative reference. `None` when the document names no
+    /// authorization server, so the metadata came from somewhere else.
+    pub authorization_server: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1405,6 +1427,8 @@ pub(crate) struct ClientRegistrationRequest {
     pub application_type: Option<String>,
 }
 
+/// An authorization server's answer to a Dynamic Client Registration request
+/// (RFC 7591), as parsed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ClientRegistrationResponse {
@@ -2060,6 +2084,8 @@ impl AuthorizationManager {
     ) -> Result<AuthorizationMetadataResolution, AuthError> {
         *self.initial_scopes.write().await = InitialScopeState::default();
 
+        let mut protected_resource = None;
+
         if let Some(www_authenticate) = www_authenticate {
             let params = Self::extract_www_authenticate_params(
                 www_authenticate,
@@ -2070,31 +2096,40 @@ impl AuthorizationManager {
             self.record_challenge_scope(&params).await;
 
             if let Some(resource_metadata_url) = &params.resource_metadata_url
-                && let Some(metadata) = self
+                && let Some((resource, metadata)) = self
                     .discover_oauth_server_from_resource_metadata_url(resource_metadata_url)
                     .await?
             {
-                return Ok(AuthorizationMetadataResolution {
-                    metadata,
-                    source: AuthorizationMetadataSource::ProtectedResourceMetadata,
-                });
+                protected_resource = Some(resource);
+                if let Some(metadata) = metadata {
+                    return Ok(AuthorizationMetadataResolution {
+                        metadata,
+                        source: AuthorizationMetadataSource::ProtectedResourceMetadata,
+                        protected_resource,
+                    });
+                }
             }
         }
 
-        if let Some(metadata) = self
+        if let Some((resource, metadata)) = self
             .discover_oauth_server_via_resource_metadata(probe)
             .await?
         {
-            return Ok(AuthorizationMetadataResolution {
-                metadata,
-                source: AuthorizationMetadataSource::ProtectedResourceMetadata,
-            });
+            protected_resource = Some(resource);
+            if let Some(metadata) = metadata {
+                return Ok(AuthorizationMetadataResolution {
+                    metadata,
+                    source: AuthorizationMetadataSource::ProtectedResourceMetadata,
+                    protected_resource,
+                });
+            }
         }
 
         if let Some(metadata) = self.try_discover_oauth_server(&self.base_url, None).await? {
             return Ok(AuthorizationMetadataResolution {
                 metadata,
                 source: AuthorizationMetadataSource::AuthorizationServerMetadata,
+                protected_resource,
             });
         }
 
@@ -2102,6 +2137,7 @@ impl AuthorizationManager {
         Ok(AuthorizationMetadataResolution {
             metadata: Self::legacy_authorization_metadata(&self.base_url),
             source: AuthorizationMetadataSource::LegacyEndpointFallback,
+            protected_resource,
         })
     }
 
@@ -2257,18 +2293,90 @@ impl AuthorizationManager {
 
         Ok(())
     }
-    /// dynamic register oauth2 client
+    /// Register a client through OAuth 2.0 Dynamic Client Registration (RFC 7591)
+    /// and configure this manager with it.
+    ///
+    /// To read the server's whole response, or to keep this manager unconfigured,
+    /// use [`Self::request_client_registration`].
     pub async fn register_client(
         &mut self,
         name: &str,
         redirect_uri: &str,
         scopes: &[&str],
     ) -> Result<OAuthClientConfig, AuthError> {
-        if self.metadata.is_none() {
-            return Err(AuthError::NoAuthorizationSupport);
-        }
+        let response = self
+            .request_client_registration(name, redirect_uri, scopes)
+            .await?;
 
-        let metadata = self.metadata.as_ref().unwrap();
+        let config = OAuthClientConfig {
+            client_id: response.client_id,
+            // Some IdP returns a response where the field 'client_secret' is present but with empty string value.
+            // In that case, the interpretation is that the client is a public client and does not have a secret during the
+            // registration phase here, e.g. dynamic client registrations.
+            //
+            // Even though whether or not the empty string is valid is outside of the scope of Oauth2 spec,
+            // we should treat it as no secret since otherwise we end up authenticating with a valid client_id with an empty client_secret
+            // as a password, which is not a goal of the client secret.
+            client_secret: response.client_secret.filter(|s| !s.is_empty()),
+            redirect_uri: redirect_uri.to_string(),
+            scopes: scopes.iter().map(|s| s.to_string()).collect(),
+            application_type: self.application_type.clone(),
+        };
+
+        self.configure_client(config.clone())?;
+        Ok(config)
+    }
+
+    /// Register a client through OAuth 2.0 Dynamic Client Registration (RFC 7591)
+    /// and return the server's response, leaving this manager as it was.
+    ///
+    /// This sends the request [`Self::register_client`] sends, for a public
+    /// client with one redirect URI, and needs metadata set through
+    /// [`Self::set_metadata`]. It is for callers that store the registration and
+    /// drive the rest of the flow themselves.
+    ///
+    /// The response is what the server sent, parsed and nothing more. The
+    /// redirect URIs, the client name and the members in
+    /// [`ClientRegistrationResponse::additional_fields`], such as
+    /// `token_endpoint_auth_method`, are the server's and can differ from what
+    /// was asked for, so check them before relying on them.
+    /// [`ClientRegistrationResponse::client_secret`] is returned as sent, an
+    /// empty string included, and the type's `Debug` output prints it.
+    ///
+    /// # Errors
+    ///
+    /// - [`AuthError::NoAuthorizationSupport`] when no metadata is set.
+    /// - [`AuthError::RegistrationFailed`] when the metadata has no
+    ///   `registration_endpoint`, the request fails, the server answers with an
+    ///   error status, or the body is not a registration response.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use rmcp::transport::auth::AuthorizationManager;
+    ///
+    /// # async fn register() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut manager = AuthorizationManager::new("https://mcp.example.com").await?;
+    /// let resolution = manager.resolve_metadata().await?;
+    /// manager.set_metadata(resolution.metadata);
+    ///
+    /// let registration = manager
+    ///     .request_client_registration("My MCP Client", "http://localhost:8080/callback", &[])
+    ///     .await?;
+    ///
+    /// println!("registered {} for {:?}", registration.client_id, registration.redirect_uris);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn request_client_registration(
+        &self,
+        name: &str,
+        redirect_uri: &str,
+        scopes: &[&str],
+    ) -> Result<ClientRegistrationResponse, AuthError> {
+        let Some(metadata) = self.metadata.as_ref() else {
+            return Err(AuthError::NoAuthorizationSupport);
+        };
         self.check_expected_issuer(metadata)?;
         let Some(registration_url) = metadata.registration_endpoint.as_ref() else {
             return Err(AuthError::RegistrationFailed(
@@ -2277,7 +2385,6 @@ impl AuthorizationManager {
         };
         self.validate_server_metadata("code")?;
 
-        let application_type = self.application_type.clone();
         let registration_request = ClientRegistrationRequest {
             client_name: name.to_string(),
             redirect_uris: vec![redirect_uri.to_string()],
@@ -2292,7 +2399,7 @@ impl AuthorizationManager {
             } else {
                 Some(scopes.join(" "))
             },
-            application_type: application_type.clone(),
+            application_type: self.application_type.clone(),
         };
 
         let request = oauth2::http::Request::builder()
@@ -2304,22 +2411,14 @@ impl AuthorizationManager {
                     .map_err(|error| AuthError::RegistrationFailed(error.to_string()))?,
             )
             .map_err(|error| AuthError::RegistrationFailed(error.to_string()))?;
-        let response = match self
+        let response = self
             .http_client
             .execute(OAuthHttpRequest::new(
                 request,
                 OAuthHttpRedirectPolicy::Follow,
             ))
             .await
-        {
-            Ok(response) => response,
-            Err(e) => {
-                return Err(AuthError::RegistrationFailed(format!(
-                    "HTTP request error: {}",
-                    e
-                )));
-            }
-        };
+            .map_err(|e| AuthError::RegistrationFailed(format!("HTTP request error: {}", e)))?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -2332,34 +2431,8 @@ impl AuthorizationManager {
         }
 
         debug!("registration response status: {:?}", response.status());
-        let reg_response =
-            match serde_json::from_slice::<ClientRegistrationResponse>(response.body()) {
-                Ok(response) => response,
-                Err(e) => {
-                    return Err(AuthError::RegistrationFailed(format!(
-                        "analyze response error: {}",
-                        e
-                    )));
-                }
-            };
-
-        let config = OAuthClientConfig {
-            client_id: reg_response.client_id,
-            // Some IdP returns a response where the field 'client_secret' is present but with empty string value.
-            // In that case, the interpretation is that the client is a public client and does not have a secret during the
-            // registration phase here, e.g. dynamic client registrations.
-            //
-            // Even though whether or not the empty string is valid is outside of the scope of Oauth2 spec,
-            // we should treat it as no secret since otherwise we end up authenticating with a valid client_id with an empty client_secret
-            // as a password, which is not a goal of the client secret.
-            client_secret: reg_response.client_secret.filter(|s| !s.is_empty()),
-            redirect_uri: redirect_uri.to_string(),
-            scopes: scopes.iter().map(|s| s.to_string()).collect(),
-            application_type,
-        };
-
-        self.configure_client(config.clone())?;
-        Ok(config)
+        serde_json::from_slice::<ClientRegistrationResponse>(response.body())
+            .map_err(|e| AuthError::RegistrationFailed(format!("analyze response error: {}", e)))
     }
 
     /// use provided client id to configure oauth2 client instead of dynamic registration
@@ -3485,7 +3558,8 @@ impl AuthorizationManager {
     async fn discover_oauth_server_via_resource_metadata(
         &self,
         probe: ResourceProbe,
-    ) -> Result<Option<AuthorizationMetadata>, AuthError> {
+    ) -> Result<Option<(DiscoveredProtectedResource, Option<AuthorizationMetadata>)>, AuthError>
+    {
         let Some((resource_metadata_url, resource_metadata)) =
             self.discover_resource_metadata(probe).await?
         else {
@@ -3496,6 +3570,7 @@ impl AuthorizationManager {
             resource_metadata,
         )
         .await
+        .map(Some)
     }
 
     /// Read protected resource metadata from the url a `WWW-Authenticate`
@@ -3503,7 +3578,8 @@ impl AuthorizationManager {
     async fn discover_oauth_server_from_resource_metadata_url(
         &self,
         resource_metadata_url: &Url,
-    ) -> Result<Option<AuthorizationMetadata>, AuthError> {
+    ) -> Result<Option<(DiscoveredProtectedResource, Option<AuthorizationMetadata>)>, AuthError>
+    {
         let Some(resource_metadata) = self
             .fetch_resource_metadata_from_url(
                 resource_metadata_url,
@@ -3516,12 +3592,13 @@ impl AuthorizationManager {
 
         self.authorization_metadata_from_resource_metadata(resource_metadata_url, resource_metadata)
             .await
+            .map(Some)
     }
 
     /// Walk the authorization servers a protected resource metadata document
     /// names, keeping the first one that answers with usable metadata. A document
     /// that names servers and none of them answers is an error, not a reason to
-    /// go looking elsewhere; a document that names none returns `Ok(None)`.
+    /// go looking elsewhere; a document that names none returns no metadata.
     ///
     /// The document arrives here through `read_resource_metadata`, which is where
     /// it is decided to be this resource's metadata at all.
@@ -3529,21 +3606,27 @@ impl AuthorizationManager {
         &self,
         resource_metadata_url: &Url,
         resource_metadata: ResourceServerMetadata,
-    ) -> Result<Option<AuthorizationMetadata>, AuthError> {
+    ) -> Result<(DiscoveredProtectedResource, Option<AuthorizationMetadata>), AuthError> {
+        let mut protected_resource = DiscoveredProtectedResource {
+            resource: resource_metadata.resource.unwrap_or_default(),
+            scopes_supported: resource_metadata.scopes_supported,
+            authorization_server: None,
+        };
+
         self.discovered_resource
             .write()
             .await
-            .replace(resource_metadata.resource.clone().unwrap_or_default());
+            .replace(protected_resource.resource.clone());
 
-        self.initial_scopes.write().await.resource_scopes = resource_metadata
+        self.initial_scopes.write().await.resource_scopes = protected_resource
             .scopes_supported
             .clone()
             .unwrap_or_default();
         // store scopes_supported from protected resource metadata for select_scopes()
-        if let Some(scopes) = resource_metadata.scopes_supported
+        if let Some(scopes) = &protected_resource.scopes_supported
             && !scopes.is_empty()
         {
-            *self.resource_scopes.write().await = scopes;
+            *self.resource_scopes.write().await = scopes.clone();
         }
 
         // A server naming the same authorization server in both the singular draft
@@ -3568,7 +3651,7 @@ impl AuthorizationManager {
             debug!(
                 "protected resource metadata at {resource_metadata_url} names no authorization server"
             );
-            return Ok(None);
+            return Ok((protected_resource, None));
         }
 
         for candidate in &candidates {
@@ -3595,7 +3678,8 @@ impl AuthorizationManager {
                 continue;
             }
 
-            if candidate_url.path().contains("/.well-known/") {
+            let authorization_server = advertised_issuer.unwrap_or(candidate_url.as_str());
+            let metadata = if candidate_url.path().contains("/.well-known/") {
                 let Some(derived_issuer) =
                     Self::expected_issuer_for_authorization_metadata_url(&candidate_url)
                 else {
@@ -3612,25 +3696,18 @@ impl AuthorizationManager {
                         )
                     })
                     .unwrap_or(derived_issuer);
-                if let Some(metadata) = self
-                    .fetch_authorization_metadata(&candidate_url, &expected_issuer)
+                self.fetch_authorization_metadata(&candidate_url, &expected_issuer)
                     .await?
-                {
-                    return Ok(Some(metadata));
-                }
-                continue;
-            }
+            } else {
+                // Discovery URL construction removes a non-root trailing slash. Keep the issuer
+                // advertised by protected resource metadata for the exact RFC 8414 comparison.
+                self.try_discover_oauth_server(&candidate_url, Some(authorization_server))
+                    .await?
+            };
 
-            // Discovery URL construction removes a non-root trailing slash. Keep the issuer
-            // advertised by protected resource metadata for the exact RFC 8414 comparison.
-            if let Some(metadata) = self
-                .try_discover_oauth_server(
-                    &candidate_url,
-                    Some(advertised_issuer.unwrap_or(candidate_url.as_str())),
-                )
-                .await?
-            {
-                return Ok(Some(metadata));
+            if let Some(metadata) = metadata {
+                protected_resource.authorization_server = Some(authorization_server.to_string());
+                return Ok((protected_resource, Some(metadata)));
             }
         }
 
@@ -5306,11 +5383,12 @@ mod tests {
     use super::{
         AuthError, AuthorizationCallback, AuthorizationManager, AuthorizationMetadata,
         AuthorizationMetadataSource, AuthorizationRequest, AuthorizationSession,
-        CredentialRefreshGuard, CredentialStore, InMemoryCredentialStore, InMemoryStateStore,
-        InitialScopeState, OAuthClientConfig, OAuthHttpClient, OAuthHttpClientError,
-        OAuthHttpClientFuture, OAuthHttpRedirectPolicy, OAuthHttpRequest,
-        ProtectedResourceMetadataInvalidReason, ResourceMetadataUrlOrigin, ScopeUpgradeConfig,
-        StateStore, StoredAuthorizationState, is_client_id_metadata_url, is_https_url,
+        CredentialRefreshGuard, CredentialStore, DiscoveredProtectedResource,
+        InMemoryCredentialStore, InMemoryStateStore, InitialScopeState, OAuthClientConfig,
+        OAuthHttpClient, OAuthHttpClientError, OAuthHttpClientFuture, OAuthHttpRedirectPolicy,
+        OAuthHttpRequest, ProtectedResourceMetadataInvalidReason, ResourceMetadataUrlOrigin,
+        ScopeUpgradeConfig, StateStore, StoredAuthorizationState, is_client_id_metadata_url,
+        is_https_url,
     };
     use crate::transport::auth::VendorExtraTokenFields;
 
@@ -6413,6 +6491,239 @@ mod tests {
                 // discovery starts at the challenge's pointer: no probing
                 Some("https://mcp.example.com/custom/prm.json".to_string()),
             )
+        );
+    }
+
+    fn authorization_server_metadata(issuer: &str) -> HttpResponse {
+        http_response(
+            200,
+            serde_json::json!({
+                "issuer": issuer,
+                "authorization_endpoint": format!("{issuer}/authorize"),
+                "token_endpoint": format!("{issuer}/token")
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn resolve_metadata_reports_the_protected_resource_it_read() {
+        let client = RecordingOAuthHttpClient::with_responses(vec![
+            challenge_response(
+                r#"Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp""#,
+            ),
+            http_response(
+                200,
+                serde_json::json!({
+                    "resource": "https://mcp.example.com/mcp",
+                    "authorization_servers": ["https://auth.example.com"],
+                    "scopes_supported": ["mcp:read", "mcp:write"]
+                }),
+            ),
+            authorization_server_metadata("https://auth.example.com"),
+        ]);
+        let manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp/v1",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+
+        let resolution = manager.resolve_metadata().await.unwrap();
+
+        assert_eq!(
+            resolution.protected_resource,
+            Some(DiscoveredProtectedResource {
+                resource: "https://mcp.example.com/mcp".to_string(),
+                scopes_supported: Some(vec!["mcp:read".to_string(), "mcp:write".to_string()]),
+                authorization_server: Some("https://auth.example.com".to_string()),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_metadata_from_challenge_reports_the_protected_resource_it_read() {
+        let client = RecordingOAuthHttpClient::with_responses(vec![
+            http_response(
+                200,
+                serde_json::json!({
+                    "resource": "https://mcp.example.com/mcp",
+                    "authorization_servers": ["https://auth.example.com"]
+                }),
+            ),
+            authorization_server_metadata("https://auth.example.com"),
+        ]);
+        let manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+
+        let resolution = manager
+            .resolve_metadata_from_challenge(Some(
+                r#"Bearer resource_metadata="https://mcp.example.com/custom/prm.json", scope="mcp:read""#,
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            resolution.protected_resource,
+            Some(DiscoveredProtectedResource {
+                resource: "https://mcp.example.com/mcp".to_string(),
+                // the challenge's scope is not the document's
+                scopes_supported: None,
+                authorization_server: Some("https://auth.example.com".to_string()),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_metadata_reports_the_authorization_server_that_answered() {
+        let client = RecordingOAuthHttpClient::with_responses(vec![
+            challenge_response(
+                r#"Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp""#,
+            ),
+            http_response(
+                200,
+                serde_json::json!({
+                    "resource": "https://mcp.example.com/mcp",
+                    "authorization_servers": [
+                        "https://down.example.com",
+                        "https://auth.example.com"
+                    ]
+                }),
+            ),
+            // neither well-known form of the first server answers
+            empty_response(404),
+            empty_response(404),
+            authorization_server_metadata("https://auth.example.com"),
+        ]);
+        let manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+
+        let resolution = manager.resolve_metadata().await.unwrap();
+
+        assert_eq!(
+            resolution
+                .protected_resource
+                .and_then(|resource| resource.authorization_server),
+            Some("https://auth.example.com".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_metadata_reports_a_protected_resource_that_names_no_authorization_server() {
+        let mut responses = vec![
+            http_response(
+                200,
+                serde_json::json!({"status": "healthy", "message": "MCP server is running"}),
+            ),
+            http_response(
+                200,
+                serde_json::json!({"resource": "https://mcp.example.com/"}),
+            ),
+        ];
+        responses.extend(std::iter::repeat_with(|| empty_response(404)).take(10));
+        let manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/",
+            Arc::new(RecordingOAuthHttpClient::with_responses(responses)),
+        )
+        .await
+        .unwrap();
+
+        let resolution = manager.resolve_metadata().await.unwrap();
+
+        assert_eq!(
+            resolution.protected_resource,
+            Some(DiscoveredProtectedResource {
+                resource: "https://mcp.example.com/".to_string(),
+                scopes_supported: None,
+                authorization_server: None,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_metadata_reports_no_protected_resource_for_authorization_server_metadata() {
+        let client = RecordingOAuthHttpClient::with_responses(vec![
+            empty_response(404),
+            empty_response(404),
+            empty_response(404),
+            authorization_server_metadata("https://mcp.example.com"),
+        ]);
+        let manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+
+        let resolution = manager.resolve_metadata().await.unwrap();
+
+        assert_eq!(
+            (resolution.source, resolution.protected_resource),
+            (
+                AuthorizationMetadataSource::AuthorizationServerMetadata,
+                None
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_metadata_reports_no_protected_resource_for_the_legacy_fallback() {
+        let responses = std::iter::repeat_with(|| empty_response(404))
+            .take(4)
+            .collect();
+        let manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://legacy.example.com/",
+            Arc::new(RecordingOAuthHttpClient::with_responses(responses)),
+        )
+        .await
+        .unwrap();
+
+        let resolution = manager.resolve_metadata().await.unwrap();
+
+        assert_eq!(
+            (resolution.source, resolution.protected_resource),
+            (AuthorizationMetadataSource::LegacyEndpointFallback, None)
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_metadata_does_not_report_the_protected_resource_of_an_earlier_resolution() {
+        let mut responses = vec![
+            challenge_response(
+                r#"Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp""#,
+            ),
+            http_response(
+                200,
+                serde_json::json!({
+                    "resource": "https://mcp.example.com/mcp",
+                    "authorization_servers": ["https://auth.example.com"],
+                    "scopes_supported": ["mcp:read"]
+                }),
+            ),
+            authorization_server_metadata("https://auth.example.com"),
+        ];
+        // the second resolution finds nothing published anywhere
+        responses.extend(std::iter::repeat_with(|| empty_response(404)).take(10));
+        let manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(RecordingOAuthHttpClient::with_responses(responses)),
+        )
+        .await
+        .unwrap();
+        manager.resolve_metadata().await.unwrap();
+
+        let resolution = manager.resolve_metadata().await.unwrap();
+
+        assert_eq!(
+            (resolution.source, resolution.protected_resource),
+            (AuthorizationMetadataSource::LegacyEndpointFallback, None)
         );
     }
 
@@ -9169,6 +9480,119 @@ mod tests {
 
         let mut manager = AuthorizationManager::new("http://localhost").await.unwrap();
         manager.set_state_store(TrackingStateStore::default());
+    }
+
+    async fn manager_with_registration_response(body: serde_json::Value) -> AuthorizationManager {
+        let client = RecordingOAuthHttpClient::with_responses(vec![http_response(201, body)]);
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+        manager.set_metadata(AuthorizationMetadata {
+            authorization_endpoint: "https://auth.example.com/authorize".to_string(),
+            token_endpoint: "https://auth.example.com/token".to_string(),
+            registration_endpoint: Some("https://auth.example.com/register".to_string()),
+            ..Default::default()
+        });
+        manager
+    }
+
+    #[tokio::test]
+    async fn request_client_registration_returns_what_the_server_registered() {
+        let manager = manager_with_registration_response(serde_json::json!({
+            "client_id": "client-1",
+            "client_secret": "secret-1",
+            "client_name": "Renamed By Server",
+            "redirect_uris": ["http://localhost/callback", "http://localhost/other"],
+            "token_endpoint_auth_method": "client_secret_basic"
+        }))
+        .await;
+
+        let registration = manager
+            .request_client_registration("My MCP Client", "http://localhost/callback", &[])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            (
+                registration.client_id.as_str(),
+                registration.client_secret.as_deref(),
+                registration.client_name.as_deref(),
+                registration.redirect_uris,
+                registration
+                    .additional_fields
+                    .get("token_endpoint_auth_method"),
+            ),
+            (
+                "client-1",
+                Some("secret-1"),
+                Some("Renamed By Server"),
+                vec![
+                    "http://localhost/callback".to_string(),
+                    "http://localhost/other".to_string(),
+                ],
+                Some(&serde_json::json!("client_secret_basic")),
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn request_client_registration_returns_an_empty_client_secret_as_sent() {
+        let manager = manager_with_registration_response(serde_json::json!({
+            "client_id": "client-1",
+            "client_secret": "",
+            "redirect_uris": ["http://localhost/callback"]
+        }))
+        .await;
+
+        let registration = manager
+            .request_client_registration("My MCP Client", "http://localhost/callback", &[])
+            .await
+            .unwrap();
+
+        assert_eq!(registration.client_secret.as_deref(), Some(""));
+    }
+
+    #[tokio::test]
+    async fn request_client_registration_leaves_the_manager_unconfigured() {
+        let manager = manager_with_registration_response(serde_json::json!({
+            "client_id": "client-1",
+            "redirect_uris": ["http://localhost/callback"]
+        }))
+        .await;
+        manager
+            .request_client_registration("My MCP Client", "http://localhost/callback", &[])
+            .await
+            .unwrap();
+
+        let error = manager.get_authorization_url(&[]).await.unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Internal error: OAuth client not configured"
+        );
+    }
+
+    #[tokio::test]
+    async fn request_client_registration_fails_without_metadata() {
+        let manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(RecordingOAuthHttpClient::default()),
+        )
+        .await
+        .unwrap();
+
+        let error = manager
+            .request_client_registration("My MCP Client", "http://localhost/callback", &[])
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(error, AuthError::NoAuthorizationSupport),
+            "expected NoAuthorizationSupport, found {error}"
+        );
     }
 
     /// Helper: create an AuthorizationManager with minimal metadata so
