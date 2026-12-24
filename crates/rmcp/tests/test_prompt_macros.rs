@@ -4,12 +4,14 @@
 use std::sync::Arc;
 
 use rmcp::{
-    ClientHandler, ServerHandler, ServiceExt,
+    ClientHandler, ErrorData, RoleServer, ServerHandler, ServiceExt,
     handler::server::{router::prompt::PromptRouter, wrapper::Parameters},
     model::{
-        ClientConfig, ContentBlock, GetPromptRequestParams, GetPromptResult, PromptMessage, Role,
+        ClientConfig, ContentBlock, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
+        ListPromptsResult, PaginatedRequestParams, Prompt, PromptMessage, Role,
     },
     prompt, prompt_handler, prompt_router,
+    service::RequestContext,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -452,4 +454,121 @@ async fn test_async_prompt_with_buffered_stream() {
 
     let router = BufferedStreamPromptServer::prompt_router();
     assert!(router.has_route("buffered_stream"));
+}
+
+#[derive(Debug, Clone)]
+struct HandWrittenListServer;
+
+#[prompt_router]
+impl HandWrittenListServer {
+    #[prompt(name = "routed", description = "Served by the router")]
+    async fn routed(&self) -> Vec<PromptMessage> {
+        vec![PromptMessage::new_text(Role::User, "from the router")]
+    }
+}
+
+#[prompt_handler]
+impl ServerHandler for HandWrittenListServer {
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, ErrorData> {
+        Ok(ListPromptsResult::with_all_items(vec![Prompt::new(
+            "listed_by_hand",
+            None::<String>,
+            None,
+        )]))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HandWrittenGetServer;
+
+#[prompt_router]
+impl HandWrittenGetServer {
+    #[prompt(name = "routed", description = "Served by the router")]
+    async fn routed(&self) -> Vec<PromptMessage> {
+        vec![PromptMessage::new_text(Role::User, "from the router")]
+    }
+}
+
+#[prompt_handler]
+impl ServerHandler for HandWrittenGetServer {
+    async fn get_prompt(
+        &self,
+        _request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, ErrorData> {
+        Ok(GetPromptResult::new(vec![PromptMessage::new_text(
+            Role::User,
+            "from the hand-written get_prompt",
+        )])
+        .into())
+    }
+}
+
+fn message_text(result: &GetPromptResult) -> &str {
+    match &result.messages.first().expect("one message").content {
+        ContentBlock::Text(text) => &text.text,
+        other => panic!("expected text content, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_prompt_handler_keeps_hand_written_list_prompts() -> anyhow::Result<()> {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server_handle = tokio::spawn(async move {
+        HandWrittenListServer
+            .serve(server_transport)
+            .await?
+            .waiting()
+            .await?;
+        anyhow::Ok(())
+    });
+    let client = DummyClientHandler::default()
+        .serve(client_transport)
+        .await?;
+
+    let prompts = client.list_all_prompts().await?;
+    let names: Vec<_> = prompts.iter().map(|prompt| prompt.name.as_str()).collect();
+    assert_eq!(names, ["listed_by_hand"]);
+
+    let result = client
+        .get_prompt(GetPromptRequestParams::new("routed"))
+        .await?;
+    assert_eq!(message_text(&result), "from the router");
+
+    client.cancel().await?;
+    server_handle.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_prompt_handler_keeps_hand_written_get_prompt() -> anyhow::Result<()> {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server_handle = tokio::spawn(async move {
+        HandWrittenGetServer
+            .serve(server_transport)
+            .await?
+            .waiting()
+            .await?;
+        anyhow::Ok(())
+    });
+    let client = DummyClientHandler::default()
+        .serve(client_transport)
+        .await?;
+
+    let result = client
+        .get_prompt(GetPromptRequestParams::new("routed"))
+        .await?;
+    assert_eq!(message_text(&result), "from the hand-written get_prompt");
+
+    let prompts = client.list_all_prompts().await?;
+    let names: Vec<_> = prompts.iter().map(|prompt| prompt.name.as_str()).collect();
+    assert_eq!(names, ["routed"]);
+
+    client.cancel().await?;
+    server_handle.await??;
+    Ok(())
 }

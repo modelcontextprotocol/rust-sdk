@@ -76,31 +76,10 @@ pub fn prompt_handler(attr: TokenStream, input: TokenStream) -> syn::Result<Toke
         }
     };
 
-    // Check if methods already exist and replace them if they do
-    let mut has_get_prompt = false;
-    let mut has_list_prompts = false;
-
-    for item in &mut impl_block.items {
-        if let ImplItem::Fn(fn_item) = item {
-            match fn_item.sig.ident.to_string().as_str() {
-                "get_prompt" => {
-                    *item = get_prompt_impl.clone();
-                    has_get_prompt = true;
-                }
-                "list_prompts" => {
-                    *item = list_prompts_impl.clone();
-                    has_list_prompts = true;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // Add methods if they don't exist
-    if !has_get_prompt {
+    if !has_method("get_prompt", &impl_block) {
         impl_block.items.push(get_prompt_impl);
     }
-    if !has_list_prompts {
+    if !has_method("list_prompts", &impl_block) {
         impl_block.items.push(list_prompts_impl);
     }
 
@@ -140,6 +119,36 @@ mod test {
         assert!(result_str.contains("PromptContext") && result_str.contains("new"));
         assert!(result_str.contains("async fn list_prompts"));
         assert!(result_str.contains("ListPromptsResult"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_prompt_handler_keeps_hand_written_methods() -> syn::Result<()> {
+        let input = quote! {
+            impl ServerHandler for MyPromptHandler {
+                async fn list_prompts(
+                    &self,
+                    request: Option<PaginatedRequestParams>,
+                    context: RequestContext<RoleServer>,
+                ) -> Result<ListPromptsResult, ErrorData> {
+                    hand_written_list_prompts()
+                }
+            }
+        };
+
+        let result_str = prompt_handler(TokenStream::new(), input)?.to_string();
+
+        assert!(
+            result_str.contains("hand_written_list_prompts"),
+            "{result_str}"
+        );
+        assert_eq!(
+            result_str.matches("fn list_prompts").count(),
+            1,
+            "{result_str}"
+        );
+        assert!(result_str.contains("async fn get_prompt"), "{result_str}");
 
         Ok(())
     }
