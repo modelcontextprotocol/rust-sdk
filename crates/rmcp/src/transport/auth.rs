@@ -2343,6 +2343,15 @@ impl AuthorizationManager {
                 }
             };
 
+        // A successful registration must answer with a client identifier
+        // (RFC 7591 section 3.2.1). An empty one surfaces only later, when
+        // the client tries to authorize, so fail the registration right here.
+        if reg_response.client_id.is_empty() {
+            return Err(AuthError::RegistrationFailed(
+                "the registration response has an empty client_id; RFC 7591 section 3.2.1 requires a client identifier".to_string(),
+            ));
+        }
+
         let config = OAuthClientConfig {
             client_id: reg_response.client_id,
             // Some IdP returns a response where the field 'client_secret' is present but with empty string value.
@@ -8466,6 +8475,44 @@ mod tests {
                 OAuthHttpRedirectPolicy::Stop,
                 OAuthHttpRedirectPolicy::Stop,
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn register_client_rejects_empty_client_id() {
+        let client = RecordingOAuthHttpClient::with_responses(vec![http_response(
+            201,
+            serde_json::json!({
+                "client_id": "",
+                "redirect_uris": ["http://localhost/callback"]
+            }),
+        )]);
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+        manager.set_metadata(AuthorizationMetadata {
+            authorization_endpoint: "https://auth.example.com/authorize".to_string(),
+            token_endpoint: "https://auth.example.com/token".to_string(),
+            registration_endpoint: Some("https://auth.example.com/register".to_string()),
+            response_types_supported: Some(vec!["code".to_string()]),
+            ..Default::default()
+        });
+
+        let error = manager
+            .register_client("Codex", "http://localhost/callback", &[])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Registration failed: the registration response has an empty client_id; \
+             RFC 7591 section 3.2.1 requires a client identifier"
+        );
+        assert!(
+            manager.oauth_client.is_none(),
+            "an empty client_id must not configure an OAuth client"
         );
     }
 
