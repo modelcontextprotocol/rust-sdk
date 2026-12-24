@@ -1373,7 +1373,8 @@ fn validate_dns_rebinding_headers(
     Ok(())
 }
 
-/// Rejects a request that carries `Mcp-Session-Id` or `MCP-Protocol-Version`
+/// Rejects a request that carries `Mcp-Session-Id`, `MCP-Protocol-Version`,
+/// or `Last-Event-Id`
 /// more than once, even with identical values.
 ///
 /// Each carries a single value, and the handlers read the first field line. An
@@ -1404,6 +1405,13 @@ fn reject_duplicate_singleton_headers(
         tracing::warn!("rejected request with duplicate {HEADER_SESSION_ID} header");
         return Err(bad_request_response(&format!(
             "Bad Request: duplicate {HEADER_SESSION_ID} header"
+        ))
+        .into());
+    }
+    if is_duplicated(HEADER_LAST_EVENT_ID) {
+        tracing::warn!("rejected request with duplicate {HEADER_LAST_EVENT_ID} header");
+        return Err(bad_request_response(&format!(
+            "Bad Request: duplicate {HEADER_LAST_EVENT_ID} header"
         ))
         .into());
     }

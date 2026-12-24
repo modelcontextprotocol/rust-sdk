@@ -1187,3 +1187,56 @@ async fn disallowed_origin_with_duplicate_headers_is_forbidden() -> anyhow::Resu
     ct.cancel();
     Ok(())
 }
+
+#[tokio::test]
+async fn stateful_get_with_two_last_event_ids_is_bad_request() -> anyhow::Result<()> {
+    let (client, url, ct) = spawn_server(stateful_config()).await;
+    let session_id = open_session(&client, &url).await?;
+
+    // Conflicting values in both orders, then the same value repeated twice.
+    for (first, second) in [("0/0", "0/1"), ("0/1", "0/0"), ("0/0", "0/0")] {
+        let response = client
+            .get(&url)
+            .header("Accept", "text/event-stream")
+            .header("MCP-Protocol-Version", "2025-11-25")
+            .header("Mcp-Session-Id", &session_id)
+            .header("Last-Event-Id", first)
+            .header("Last-Event-Id", second)
+            .send()
+            .await?;
+        assert_eq!(response.status(), 400, "({first}, {second})");
+        assert_eq!(
+            response.text().await?,
+            "Bad Request: duplicate Last-Event-Id header",
+            "({first}, {second})"
+        );
+    }
+
+    ct.cancel();
+    Ok(())
+}
+
+#[tokio::test]
+async fn non_legacy_get_with_two_last_event_ids_is_bad_request() -> anyhow::Result<()> {
+    let (client, url, ct) = spawn_server(stateful_config()).await;
+
+    for (first, second) in [("0/0", "0/1"), ("0/1", "0/0"), ("0/0", "0/0")] {
+        let response = client
+            .get(&url)
+            .header("Accept", "text/event-stream")
+            .header("MCP-Protocol-Version", "2026-07-28")
+            .header("Last-Event-Id", first)
+            .header("Last-Event-Id", second)
+            .send()
+            .await?;
+        assert_eq!(response.status(), 400, "({first}, {second})");
+        assert_eq!(
+            response.text().await?,
+            "Bad Request: duplicate Last-Event-Id header",
+            "({first}, {second})"
+        );
+    }
+
+    ct.cancel();
+    Ok(())
+}
