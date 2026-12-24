@@ -269,3 +269,56 @@ async fn timeout_cancels_a_request_that_is_still_pending() {
         );
     }
 }
+
+
+#[tokio::test]
+async fn cancel_after_stringified_numeric_response_id_sends_nothing() {
+    for as_error in [false, true] {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        let sent_request = Arc::new(Notify::new());
+        let sent_cancel = Arc::new(Notify::new());
+        let read_response = Arc::new(Notify::new());
+
+        let service = serve_directly::<RoleClient, _, _, _, _>(
+            TestClient,
+            RecordingTransport {
+                rx,
+                trace: trace.clone(),
+                sent_request: sent_request.clone(),
+                sent_cancel: sent_cancel.clone(),
+                read_response: read_response.clone(),
+            },
+            None,
+        );
+
+        let handle = service
+            .send_cancellable_request(
+                ClientRequest::PingRequest(Default::default()),
+                PeerRequestOptions::no_options(),
+            )
+            .await
+            .unwrap();
+        let req_id = handle.id.clone();
+
+        sent_request.notified().await;
+        let string_id = RequestId::String(req_id.to_string().into());
+        tx.send(make_reply(string_id, as_error)).unwrap();
+        read_response.notified().await;
+        tokio::task::yield_now().await;
+
+        handle
+            .cancel(Some("too late".to_owned()))
+            .await
+            .expect("cancel should succeed without sending");
+
+        drop(tx);
+        let _ = service.cancel().await;
+
+        let events = trace.lock().unwrap();
+        assert!(
+            !events.contains(&TraceEvent::SentCancel(req_id)),
+            "as_error={as_error}: sent cancellation after stringified numeric response ID was read: {events:?}"
+        );
+    }
+}
