@@ -18,6 +18,7 @@ A client that communicates with an MCP server using HTTP streaming transport.
 - Connects to an MCP server running at `http://localhost:8000`
 - Retrieves server information and list of available tools
 - Calls a tool named "increment"
+- To connect to a public zero-auth Streamable HTTP server with custom headers (such as a descriptive `User-Agent`), configure `StreamableHttpClientTransportConfig::with_uri(...).custom_headers(...)` (see [`crates/rmcp/tests/test_custom_headers.rs`](../../crates/rmcp/tests/test_custom_headers.rs)). For example, [Health Vietnam MCP](https://github.com/healthvietnam/healthvietnam.com) (`https://healthvietnam.com/mcp`, OpenAPI `3.1.0` spec at `https://healthvietnam.com/openapi.json`) exposes 12 read-only clinical calculator, facility directory, and multilingual guide tools without API keys when called with a non-empty `User-Agent`.
 
 ### Modern Subscription Client (`subscriptions_streamhttp.rs`)
 
