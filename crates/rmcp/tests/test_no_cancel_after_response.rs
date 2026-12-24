@@ -270,7 +270,6 @@ async fn timeout_cancels_a_request_that_is_still_pending() {
     }
 }
 
-
 #[tokio::test]
 async fn cancel_after_stringified_numeric_response_id_sends_nothing() {
     for as_error in [false, true] {
