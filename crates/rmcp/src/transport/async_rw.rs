@@ -766,7 +766,7 @@ where
             // (borrowing `line_buf`), then clear the buffer, keeping up to
             // `MAX_RETAINED_BUFFER_CAPACITY` for the next read, before handling
             // the parse result.
-            let parsed = {
+            let (parsed, is_notification) = {
                 let line = without_carriage_return(
                     self.line_buf.strip_suffix(b"\n").unwrap_or(&self.line_buf),
                 );
@@ -774,7 +774,23 @@ where
                     self.line_buf.clear();
                     continue;
                 }
-                try_parse_with_compatibility::<RxJsonRpcMessage<Role>>(line, "receive")
+                let parsed =
+                    try_parse_with_compatibility::<RxJsonRpcMessage<Role>>(line, "receive");
+                // A notification is a JSON object with a string `method` and no `id`.
+                // Recover that shape from the raw JSON so a notification whose shape
+                // fails to parse is still recognized as one.
+                let is_notification = parsed.is_err()
+                    && serde_json::from_slice::<serde_json::Value>(
+                        line.strip_prefix(UTF8_BOM.as_slice()).unwrap_or(line),
+                    )
+                    .ok()
+                    .is_some_and(|value| {
+                        value.get("id").is_none()
+                            && value
+                                .get("method")
+                                .is_some_and(serde_json::Value::is_string)
+                    });
+                (parsed, is_notification)
             };
             self.line_buf.clear();
             self.line_buf.shrink_to(MAX_RETAINED_BUFFER_CAPACITY);
@@ -792,6 +808,12 @@ where
                             tracing::debug!("Ignoring unparsable incoming message: {e}");
                         }
                         serde_json::error::Category::Data | serde_json::error::Category::Io => {
+                            if is_notification {
+                                // Per MCP, the receiver of a notification MUST NOT send a
+                                // response, even if the notification fails to parse.
+                                tracing::debug!("Ignoring protocol error on notification: {e}");
+                                continue;
+                            }
                             // Well-formed JSON that doesn't match the expected message shape is a
                             // real protocol error rather than unparsable input, so surface it with
                             // an Invalid Request response instead of silently dropping it.
@@ -1460,6 +1482,52 @@ mod test {
         assert!(
             reply_buf.is_empty(),
             "expected no response to an unparsable message, got: {}",
+            String::from_utf8_lossy(&reply_buf),
+        );
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn receive_ignores_notification_protocol_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use crate::{RoleServer, transport::Transport};
+
+        let (server_io, client_io) = tokio::io::duplex(4096);
+        let (server_r, server_w) = tokio::io::split(server_io);
+        let (mut client_r, mut client_w) = tokio::io::split(client_io);
+
+        let mut transport = AsyncRwTransport::<RoleServer, _, _>::new(server_r, server_w);
+
+        // Well-formed JSON notifications whose params have the wrong shape, followed by a
+        // valid notification. Notifications must never receive a response (MCP basic spec),
+        // so the invalid notifications are dropped and the next valid message is yielded.
+        client_w
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":[]}\n\
+                  {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":5}\n\
+                  {\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            )
+            .await
+            .unwrap();
+
+        let received = transport
+            .receive()
+            .await
+            .expect("transport should drop invalid notifications and yield the next valid message");
+        assert_eq!(
+            serde_json::to_value(&received).unwrap()["method"],
+            "notifications/initialized",
+        );
+
+        // No response is sent back for a notification with a protocol error. Dropping the
+        // transport closes its write side, so the peer reads to EOF and should see no bytes.
+        drop(transport);
+        let mut reply_buf = Vec::new();
+        client_r.read_to_end(&mut reply_buf).await.unwrap();
+        assert!(
+            reply_buf.is_empty(),
+            "expected no response to an invalid notification, got: {}",
             String::from_utf8_lossy(&reply_buf),
         );
     }
