@@ -678,6 +678,10 @@ impl<T, N> PeerState<T, N> {
         remove_in_flight_request(&mut self.lock_in_flight(), response_id)
     }
 
+    fn remove_in_flight_exact(&self, request_id: &RequestId) -> bool {
+        self.lock_in_flight().remove(request_id)
+    }
+
     fn clear_in_flight(&self) {
         self.lock_in_flight().clear();
     }
@@ -704,6 +708,7 @@ pub(crate) struct RequestRegistration<T, N> {
     id: RequestId,
     timed_out: AtomicBool,
     cancel_dropped: AtomicBool,
+    retargeted_timeout: AtomicBool,
     // Follow the original peer without extending its subscriptions' lifetime
     // when the public handle is retargeted and the original peer shuts down.
     state: Weak<PeerState<T, N>>,
@@ -991,8 +996,19 @@ impl<R: ServiceRole> RequestHandle<R> {
         self.rx.close();
         // The request may still be queued. Publish expiration before removing
         // its responder, so the service loop cannot register a closed waiter later.
+        let orig_state = self.registration.state.upgrade();
+        let retargeted = self.id != self.registration.id
+            || !orig_state
+                .as_ref()
+                .is_some_and(|orig| Arc::ptr_eq(orig, &self.peer.state));
+        if retargeted {
+            self.registration
+                .retargeted_timeout
+                .store(true, Ordering::Release);
+        }
         self.registration.timed_out.store(true, Ordering::Release);
-        if let Some(state) = self.registration.state.upgrade() {
+        let mut original_closed_waiter = false;
+        if let Some(state) = orig_state.as_ref() {
             let mut responses = state.lock();
             // The public receiver may have been moved to another waiter.
             if responses
@@ -1000,18 +1016,24 @@ impl<R: ServiceRole> RequestHandle<R> {
                 .is_some_and(|response| response.responder.is_closed())
             {
                 responses.remove(&self.registration.id);
+                original_closed_waiter = true;
             }
         }
-        if !self
+        let cancel_queued = self
             .peer
-            .try_timeout_cancel_request(self.id.clone(), Some(reason.to_owned()))
-        {
+            .try_timeout_cancel_request(self.id.clone(), Some(reason.to_owned()));
+        if !cancel_queued {
             self.registration
                 .cancel_dropped
                 .store(true, Ordering::Release);
-            if let Some(state) = self.registration.state.upgrade() {
-                state.remove_in_flight(&self.registration.id);
+            if let Some(state) = orig_state.as_ref() {
+                state.remove_in_flight_exact(&self.registration.id);
             }
+        } else if retargeted
+            && original_closed_waiter
+            && let Some(state) = orig_state.as_ref()
+        {
+            state.remove_in_flight_exact(&self.registration.id);
         }
     }
 
@@ -1335,6 +1357,7 @@ impl<R: ServiceRole> Peer<R> {
             id: id.clone(),
             timed_out: AtomicBool::new(false),
             cancel_dropped: AtomicBool::new(false),
+            retargeted_timeout: AtomicBool::new(false),
             state: Arc::downgrade(&self.state),
         });
         let (responder, receiver) = tokio::sync::oneshot::channel();
@@ -2077,21 +2100,27 @@ where
                         continue;
                     }
                     let is_subscription = R::is_subscription_request(&request);
-                    {
+                    let waiter_live = {
                         let mut responses = local_responder_pool.lock();
                         // Check under the same lock used by timeout cleanup. A
                         // queued request must not resurrect a timed-out responder,
                         // unless its public receiver was transferred to a live waiter.
-                        if !registration.timed_out.load(Ordering::Acquire) || !responder.is_closed() {
+                        let live = !registration.timed_out.load(Ordering::Acquire)
+                            || !responder.is_closed();
+                        if live {
                             responses.insert(id.clone(), PendingResponse {
                                 responder,
                                 is_subscription,
                             });
                         }
-                    }
+                        live
+                    };
                     {
                         let mut in_flight = local_responder_pool.lock_in_flight();
-                        if !registration.cancel_dropped.load(Ordering::Acquire) {
+                        if !registration.cancel_dropped.load(Ordering::Acquire)
+                            && (waiter_live
+                                || !registration.retargeted_timeout.load(Ordering::Acquire))
+                        {
                             in_flight.insert(id.clone());
                         }
                     }
@@ -2171,7 +2200,7 @@ where
                         .as_ref()
                         .and_then(|param| param.request_id.as_ref())
                     {
-                        let was_in_flight = local_responder_pool.remove_in_flight(request_id);
+                        let was_in_flight = local_responder_pool.remove_in_flight_exact(request_id);
                         if only_if_in_flight && !was_in_flight {
                             tracing::debug!(%request_id, "dropping cancellation for request that is no longer in flight");
                             let _ = responder.send(Ok(()));

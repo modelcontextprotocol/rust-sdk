@@ -321,3 +321,60 @@ async fn cancel_after_stringified_numeric_response_id_sends_nothing() {
         );
     }
 }
+
+#[tokio::test]
+async fn string_cancel_does_not_suppress_numeric_request_cancel() {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let sent_request = Arc::new(Notify::new());
+    let sent_cancel = Arc::new(Notify::new());
+    let read_response = Arc::new(Notify::new());
+
+    let service = serve_directly::<RoleClient, _, _, _, _>(
+        TestClient,
+        RecordingTransport {
+            rx,
+            trace: trace.clone(),
+            sent_request: sent_request.clone(),
+            sent_cancel: sent_cancel.clone(),
+            read_response: read_response.clone(),
+        },
+        None,
+    );
+
+    let handle = service
+        .send_cancellable_request(
+            ClientRequest::PingRequest(Default::default()),
+            PeerRequestOptions::no_options(),
+        )
+        .await
+        .unwrap();
+    let req_id = handle.id.clone();
+
+    sent_request.notified().await;
+
+    // A public cancellation with a stringified ID ("0") must not clear the
+    // numeric in-flight entry (0) because cancellation matching is exact.
+    let string_id = RequestId::String(req_id.to_string().into());
+    service
+        .notify_cancelled(rmcp::model::CancelledNotificationParam::new(
+            Some(string_id),
+            Some("wrong id type".to_owned()),
+        ))
+        .await
+        .expect("public string cancel should send");
+
+    handle
+        .cancel(Some("real cancel".to_owned()))
+        .await
+        .expect("numeric cancel should still send");
+
+    drop(tx);
+    let _ = service.cancel().await;
+
+    let events = trace.lock().unwrap();
+    assert!(
+        events.contains(&TraceEvent::SentCancel(req_id)),
+        "numeric request cancel was suppressed by string cancel: {events:?}"
+    );
+}
