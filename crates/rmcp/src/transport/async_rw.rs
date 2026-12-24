@@ -944,13 +944,20 @@ fn try_parse_with_compatibility<T: serde::de::DeserializeOwned>(
         match serde_json::from_slice(line) {
             Ok(item) => Ok(Some(item)),
             Err(e) => {
-                // Check if this is a notification that should be ignored for compatibility
                 if let Ok(json_value) = serde_json::from_str::<serde_json::Value>(line_str)
                     && let Some(method) =
                         json_value.get("method").and_then(serde_json::Value::as_str)
-                    && should_ignore_notification(&json_value, method)
                 {
-                    return Ok(None);
+                    // Check if this is a notification that should be ignored for compatibility
+                    if should_ignore_notification(&json_value, method) {
+                        return Ok(None);
+                    }
+                    // An error here would make the transport reply, which MCP forbids for
+                    // notifications.
+                    if json_value.get("id").is_none() && is_standard_notification(method) {
+                        tracing::debug!("Ignoring malformed notification '{method}': {e}");
+                        return Ok(None);
+                    }
                 }
 
                 tracing::debug!(
@@ -1507,6 +1514,45 @@ mod test {
                 "error": {"code": -32600, "message": "Invalid request"},
             }),
         );
+    }
+
+    #[cfg(feature = "server")]
+    #[rstest::rstest]
+    #[case::array_params(
+        r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":[]}"#,
+        ""
+    )]
+    #[case::number_params(
+        r#"{"jsonrpc":"2.0","method":"notifications/progress","params":5}"#,
+        ""
+    )]
+    #[case::request_without_id(
+        r#"{"jsonrpc":"2.0","method":"tools/call","params":[]}"#,
+        "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"Invalid request\"}}\n"
+    )]
+    #[tokio::test]
+    async fn receive_does_not_reply_to_malformed_notification(
+        #[case] line: &str,
+        #[case] expected_reply: &str,
+    ) {
+        use tokio::io::AsyncReadExt;
+
+        use crate::{RoleServer, transport::Transport};
+
+        let input = format!("{line}\n{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}}\n");
+        let (writer, mut peer) = tokio::io::duplex(4096);
+        let mut transport = AsyncRwTransport::<RoleServer, _, _>::new(input.as_bytes(), writer);
+
+        let received = transport
+            .receive()
+            .await
+            .expect("transport should skip the line and yield the next message");
+        assert_eq!(serde_json::to_value(&received).unwrap()["id"], 1);
+
+        drop(transport);
+        let mut reply = String::new();
+        peer.read_to_string(&mut reply).await.unwrap();
+        assert_eq!(reply, expected_reply);
     }
 
     #[cfg(feature = "server")]
