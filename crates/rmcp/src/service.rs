@@ -2162,15 +2162,23 @@ where
                         let handler_id = id.clone();
                         let handler_version = context.meta.protocol_version();
                         spawn_service_task(async move {
-                            let result = ORIGINATING_REQUEST
-                                .scope(
-                                    handler_id,
-                                    ORIGINATING_PROTOCOL_VERSION.scope(
-                                        handler_version,
-                                        service.handle_request(request, context),
-                                    ),
-                                )
-                                .await;
+                            // A panic would unwind this task before a response is sent,
+                            // leaving the peer waiting. Answer with an internal error
+                            // instead; the panic payload stays in the server's log.
+                            let handler = ORIGINATING_REQUEST.scope(
+                                handler_id,
+                                ORIGINATING_PROTOCOL_VERSION.scope(
+                                    handler_version,
+                                    async { service.handle_request(request, context).await },
+                                ),
+                            );
+                            let result = std::panic::AssertUnwindSafe(handler)
+                                .catch_unwind()
+                                .await
+                                .unwrap_or_else(|_panic| {
+                                    tracing::error!(%id, "request handler panicked");
+                                    Err(McpError::internal_error("request handler panicked", None))
+                                });
                             let response = match result {
                                 Ok(result) => {
                                     tracing::debug!(%id, "response message");
