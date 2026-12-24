@@ -3268,12 +3268,15 @@ impl AuthorizationManager {
         // `granted_scopes` mirrors the stored original grant when one is
         // known, preserving what existing readers of the record observe.
         let (stored_grant, stored_original_grant) = match &known_original_grant {
-            Some(original) => (original.clone(), Some(original.clone())),
-            None if !asked_for_subset => match &response_scopes {
+            // An empty `Some` carries no information (e.g. an exchange whose
+            // response omitted `scope` and none was requested); treat it as
+            // unknown here so an unscoped refresh can still learn the grant.
+            Some(original) if !original.is_empty() => (original.clone(), Some(original.clone())),
+            None | Some(_) if !asked_for_subset => match &response_scopes {
                 Some(reported) => (reported.clone(), Some(reported.clone())),
                 None => (legacy_granted_scopes, None),
             },
-            None => (legacy_granted_scopes, None),
+            _ => (legacy_granted_scopes, None),
         };
 
         let client_id = oauth_client.client_id().to_string();
@@ -14039,6 +14042,49 @@ mod tests {
             saved.original_grant,
             Some(vec!["read".to_string(), "write".to_string()]),
             "an unscoped refresh that reports scopes repairs the unknown grant"
+        );
+        assert_eq!(
+            saved.granted_scopes,
+            vec!["read".to_string(), "write".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_original_grant_is_treated_as_unknown_and_learned() {
+        let (base_url, _captured) = start_token_server_with_body(
+            r#"{"access_token":"new-token","token_type":"Bearer","expires_in":3600,"scope":"read write"}"#,
+        )
+        .await;
+
+        let mut manager = manager_with_metadata(Some(AuthorizationMetadata {
+            authorization_endpoint: format!("{}/authorize", base_url),
+            token_endpoint: format!("{}/token", base_url),
+            ..Default::default()
+        }))
+        .await;
+        manager.configure_client(test_client_config()).unwrap();
+
+        // An exchange that reported no scopes stores `Some(vec![])`; that is
+        // the unknown-grant sentinel, not an authoritative empty grant.
+        let stored = StoredCredentials {
+            client_id: "my-client".to_string(),
+            token_response: Some(make_token_response_with_refresh(
+                "old-token",
+                "my-refresh-token",
+            )),
+            granted_scopes: vec![],
+            original_grant: Some(vec![]),
+            token_received_at: Some(AuthorizationManager::now_epoch_secs()),
+            issuer: Some(format!("{base_url}/token")),
+        };
+        manager.credential_store.save(stored).await.unwrap();
+
+        manager.refresh_token().await.unwrap();
+
+        let saved = manager.credential_store.load().await.unwrap().unwrap();
+        assert_eq!(
+            saved.original_grant,
+            Some(vec!["read".to_string(), "write".to_string()])
         );
         assert_eq!(
             saved.granted_scopes,
