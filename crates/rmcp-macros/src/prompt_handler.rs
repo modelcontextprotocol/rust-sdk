@@ -16,14 +16,23 @@ pub struct PromptHandlerAttribute {
 }
 
 pub fn prompt_handler(attr: TokenStream, input: TokenStream) -> syn::Result<TokenStream> {
+    let mut impl_block = syn::parse2::<ItemImpl>(input)?;
+
+    // `#[tool_handler]` generates `get_info` for both macros and detects this one by its
+    // attribute, which is gone once expanded. Move below it so it always expands first.
+    if has_sibling_handler(&impl_block, "tool_handler") {
+        impl_block
+            .attrs
+            .push(parse_quote! { #[rmcp::prompt_handler(#attr)] });
+        return Ok(quote! { #impl_block });
+    }
+
     let attribute = if attr.is_empty() {
         Default::default()
     } else {
         let attr_args = darling::ast::NestedMeta::parse_meta_list(attr)?;
         PromptHandlerAttribute::from_list(&attr_args)?
     };
-
-    let mut impl_block = syn::parse2::<ItemImpl>(input)?;
 
     let router_expr = attribute
         .router
@@ -106,13 +115,8 @@ pub fn prompt_handler(attr: TokenStream, input: TokenStream) -> syn::Result<Toke
 
     // Auto-generate get_info() if not already provided
     if !has_method("get_info", &impl_block) {
-        // Detect whether tool_handler is also present — if so, it will generate get_info
-        // with both capabilities. Only generate here if tool_handler is NOT present.
-        if !has_sibling_handler(&impl_block, "tool_handler") {
-            let get_info_fn =
-                build_get_info(&impl_block, None, None, None, CallerCapability::Prompts)?;
-            impl_block.items.push(get_info_fn);
-        }
+        let get_info_fn = build_get_info(&impl_block, None, None, None, CallerCapability::Prompts)?;
+        impl_block.items.push(get_info_fn);
     }
 
     Ok(quote! {
