@@ -1926,6 +1926,7 @@ See [Oauth_support](docs/OAUTH_SUPPORT.md) for details.
 - [Voltip](https://github.com/sunerpy/voltip) - Push-to-talk dictation app whose local MCP server (Streamable HTTP, token-protected) lets coding agents read its dictionary, rules and correction history, and add dictionary entries the user approves
 - [polymarket-agent](https://github.com/Mattbusel/polymarket-agent) - Polymarket CLI and stdio MCP server that lets agents search markets, read order books and prices, and place, list or cancel CLOB orders (dry-run supported)
 - [tokio-prompt-orchestrator](https://github.com/Mattbusel/tokio-prompt-orchestrator) - LLM proxy with request deduplication, circuit breakers and a spend cap, whose stdio MCP server lets agents run inference, batch prompts, inspect pipeline health and the dead-letter queue, and reconfigure workers
+- [tiingo-mcp](https://github.com/major7apps/tiingo-mcp) - Stdio MCP server for the Tiingo market data API, with 43 tools for stocks, forex, crypto, news, and fundamentals, including bounded live WebSocket subscriptions
 
 ## Development
 
