@@ -1,10 +1,13 @@
 #![cfg(not(feature = "local"))]
-//! Notifications from one peer must reach the handler in the order they were
-//! sent, also on a multi-thread runtime: progress must not go backwards and
-//! resource updates must not be shuffled.
+//! Progress notifications of one token must reach the handler in the order
+//! they were sent, also on a multi-thread runtime, so progress does not go
+//! backwards. Other notifications are still handled concurrently.
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -142,8 +145,10 @@ async fn call_burst(peer: &Peer<RoleClient>) -> anyhow::Result<ProgressToken> {
     Ok(token)
 }
 
+// The resource updates interleaved with the progress may arrive in any order;
+// they only have to arrive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_notifications_reach_handler_in_order() -> anyhow::Result<()> {
+async fn test_progress_reaches_handler_in_order() -> anyhow::Result<()> {
     let mut report = Vec::new();
     let mut rounds = Vec::new();
     for _ in 0..ROUNDS {
@@ -161,23 +166,24 @@ async fn test_notifications_reach_handler_in_order() -> anyhow::Result<()> {
         })
         .await?;
         let progress = client.progress_of(&token);
-        let updates = client.updates();
-        report.push((inversions(&progress), inversions(&updates)));
+        let mut updates = client.updates();
+        updates.sort_unstable();
+        report.push(inversions(&progress));
         rounds.push((progress, updates));
         service.cancel().await?;
         let _ = server.await;
     }
-    println!("out-of-order (progress, resource updated) per round of {BURST}: {report:?}");
+    println!("times progress went backwards, per round of {BURST}: {report:?}");
     for (round, (progress, updates)) in rounds.into_iter().enumerate() {
         assert_eq!(
             progress,
             steps(BURST),
-            "progress in round {round}, out-of-order per round: {report:?}"
+            "progress in round {round}, times it went backwards per round: {report:?}"
         );
         assert_eq!(
             updates,
             (0..BURST).collect::<Vec<_>>(),
-            "resource updates in round {round}, out-of-order per round: {report:?}"
+            "resource updates in round {round}"
         );
     }
     Ok(())
@@ -265,10 +271,12 @@ async fn test_stalled_progress_handler_only_holds_back_its_token() -> anyhow::Re
     Ok(())
 }
 
-/// Holds every resource updated notification until the gate is opened.
+/// Holds every resource updated notification until the gate is opened and
+/// counts the calls that have started.
 #[derive(Clone)]
 struct GatedUpdatesClient {
     gate: Arc<tokio::sync::Semaphore>,
+    started: Arc<AtomicUsize>,
     recorder: RecordingClient,
     tool_list_changed: Arc<tokio::sync::Notify>,
 }
@@ -279,6 +287,7 @@ impl ClientHandler for GatedUpdatesClient {
         params: ResourceUpdatedNotificationParam,
         context: NotificationContext<RoleClient>,
     ) {
+        self.started.fetch_add(1, Ordering::SeqCst);
         let _permit = self.gate.acquire().await;
         self.recorder.on_resource_updated(params, context).await;
     }
@@ -288,13 +297,15 @@ impl ClientHandler for GatedUpdatesClient {
     }
 }
 
-// A handler that is not keeping up must only hold back later notifications of
-// its own method.
+// Only progress is ordered: the handlers of other notifications still run
+// concurrently, so one that has not returned holds back neither the next
+// notification of its method nor those of other methods.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_stalled_handler_only_holds_back_its_method() -> anyhow::Result<()> {
+async fn test_other_notifications_are_handled_concurrently() -> anyhow::Result<()> {
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     let client = GatedUpdatesClient {
         gate: Arc::new(tokio::sync::Semaphore::new(0)),
+        started: Arc::default(),
         recorder: RecordingClient::default(),
         tool_list_changed: Arc::default(),
     };
@@ -311,12 +322,15 @@ async fn test_stalled_handler_only_holds_back_its_method() -> anyhow::Result<()>
     }
     server.notify_tool_list_changed().await?;
     tokio::time::timeout(WAIT, client.tool_list_changed.notified()).await?;
+    wait_until(|| client.started.load(Ordering::SeqCst) >= BURST as usize).await?;
     assert!(client.recorder.updates().is_empty());
 
     client.gate.add_permits(BURST as usize);
     let recorder = &client.recorder;
     wait_until(|| recorder.updates().len() >= BURST as usize).await?;
-    assert_eq!(recorder.updates(), (0..BURST).collect::<Vec<_>>());
+    let mut updates = recorder.updates();
+    updates.sort_unstable();
+    assert_eq!(updates, (0..BURST).collect::<Vec<_>>());
 
     service.cancel().await?;
     server.cancel().await?;

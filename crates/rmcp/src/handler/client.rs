@@ -248,11 +248,11 @@ macro_rules! client_handler_methods {
         }
         /// Called for a `notifications/progress` notification.
         ///
-        /// Notifications are handled in the order they arrive: each one waits until
-        /// the call for the previous notification of the same method (for progress,
-        /// of the same progress token) has returned. A call that does not return
-        /// holds back the later notifications of its own method (for progress, of
-        /// its own token), but not other notifications or requests, so spawn
+        /// Progress notifications of one progress token are handled in the order
+        /// they arrive: each call starts after the call for the previous progress
+        /// notification of the same token has finished. A call that does not return
+        /// holds back the later progress notifications of its own token, but not
+        /// those of other tokens, other notifications or requests, so spawn
         /// long-running work instead of awaiting it here.
         fn on_progress(
             &self,

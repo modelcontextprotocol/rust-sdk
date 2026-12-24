@@ -1825,16 +1825,14 @@ where
             futures::stream::FuturesUnordered::<
                 std::pin::Pin<Box<dyn Future<Output = SendTaskResult> + Send>>,
             >::new();
-        // The handler of a peer notification first waits for the handler of the
-        // previous notification in its lane, so that handlers see notifications
-        // in the order they were read, also on a multi-thread runtime. A lane is
-        // one notification method, and progress has one lane per token, so a
-        // handler that is slow or never returns only holds back later
-        // notifications of the same method (and token).
-        let mut notification_lanes = HashMap::<
-            (Option<String>, Option<ProgressToken>),
-            tokio::task::JoinHandle<()>,
-        >::new();
+        // The last handler task started for a progress notification, per progress
+        // token. The handler of a progress notification first waits for the
+        // previous one of the same token, so that progress reaches the handler in
+        // the order it was read, also on a multi-thread runtime. A handler that is
+        // slow or never returns only holds back later progress of its own token.
+        // The handlers of all other notifications run on their own tasks, with no
+        // ordering.
+        let mut progress_lanes = HashMap::<ProgressToken, tokio::task::JoinHandle<()>>::new();
         #[derive(Debug)]
         enum SendTaskResult {
             Request {
@@ -2277,15 +2275,14 @@ where
                         peer.notify_progress_timeout_watcher(progress_token).await;
                     }
                     {
-                        // Notifications with no method and no progress token share the
-                        // `(None, None)` lane, so they are handled one at a time in arrival
-                        // order. That is intended (both roles report a method anyway).
-                        let lane = (
-                            R::peer_notification_method(&notification).map(str::to_owned),
-                            notification.progress_token().cloned(),
-                        );
-                        notification_lanes.retain(|_, handler| !handler.is_finished());
-                        let previous = notification_lanes.remove(&lane);
+                        // Only progress notifications have a lane. Finished lanes are
+                        // dropped on every progress notification, so the map does not
+                        // keep a lane for every token it has seen.
+                        let progress_token = notification.progress_token().cloned();
+                        let previous = progress_token.as_ref().and_then(|token| {
+                            progress_lanes.retain(|_, handler| !handler.is_finished());
+                            progress_lanes.remove(token)
+                        });
                         let service = shared_service.clone();
                         let mut extensions = Extensions::new();
                         let mut meta = NotificationMetaObject::new();
@@ -2309,7 +2306,9 @@ where
                                 tracing::warn!(%error, "Error sending notification");
                             }
                         }.instrument(current_span));
-                        notification_lanes.insert(lane, handler);
+                        if let Some(progress_token) = progress_token {
+                            progress_lanes.insert(progress_token, handler);
+                        }
                     }
                 }
                 Event::PeerMessage(JsonRpcMessage::Response(JsonRpcResponse {
