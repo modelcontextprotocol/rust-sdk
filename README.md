@@ -1659,6 +1659,15 @@ let client = ClientConfig::default().serve(transport).await?;
 
 ---
 
+## Experimental Server Cards
+
+[SEP-2127 Server Cards](https://github.com/modelcontextprotocol/ext-server-card)
+describe remote MCP endpoints before connecting. Enable `server-card-server` to
+build, validate and serve a card and its AI Catalog as Tower services next to
+Streamable HTTP, or `server-card` for just the document types. See the
+[`server_card`](https://docs.rs/rmcp/latest/rmcp/server_card/) docs. Client-side
+discovery is planned as a follow-up.
+
 ## Transports
 
 A transport moves JSON-RPC messages between client and server. Any `Transport`
