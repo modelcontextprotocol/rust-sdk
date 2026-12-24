@@ -4,9 +4,12 @@
 #![allow(dead_code)]
 
 use rmcp::{
-    ServerHandler,
+    ErrorData, RoleServer, ServerHandler,
     handler::server::router::{prompt::PromptRouter, tool::ToolRouter},
-    prompt_handler, tool_handler,
+    model::{ListPromptsResult, PaginatedRequestParams},
+    prompt_handler,
+    service::RequestContext,
+    tool_handler,
 };
 
 #[derive(Debug, Clone)]
@@ -204,4 +207,32 @@ fn stacked_handlers_should_advertise_tools_and_prompts_in_either_order() {
         assert!(capabilities.tools.is_some(), "{capabilities:?}");
         assert!(capabilities.prompts.is_some(), "{capabilities:?}");
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct ListPromptsOnly {
+    tool_router: ToolRouter<Self>,
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for ListPromptsOnly {
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, ErrorData> {
+        Ok(ListPromptsResult::default())
+    }
+}
+
+#[test]
+fn tool_handler_should_not_advertise_prompts_without_get_prompt() {
+    let capabilities = ListPromptsOnly {
+        tool_router: ToolRouter::new(),
+    }
+    .get_info()
+    .capabilities;
+
+    assert!(capabilities.tools.is_some(), "{capabilities:?}");
+    assert!(capabilities.prompts.is_none(), "{capabilities:?}");
 }
