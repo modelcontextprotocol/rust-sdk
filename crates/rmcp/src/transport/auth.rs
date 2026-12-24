@@ -14094,6 +14094,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_narrowed_record_subset_refresh_stays_unknown_grant() {
+        let (base_url, captured) = start_token_server_with_body(
+            r#"{"access_token":"new-token","token_type":"Bearer","expires_in":3600,"scope":"read"}"#,
+        )
+        .await;
+
+        let mut manager = manager_with_metadata(Some(AuthorizationMetadata {
+            authorization_endpoint: format!("{}/authorize", base_url),
+            token_endpoint: format!("{}/token", base_url),
+            ..Default::default()
+        }))
+        .await;
+        manager.configure_client(test_client_config()).unwrap();
+        manager.set_refresh_scopes(["read"]);
+
+        let stored = StoredCredentials {
+            client_id: "my-client".to_string(),
+            token_response: Some(make_token_response_with_refresh(
+                "old-token",
+                "my-refresh-token",
+            )),
+            granted_scopes: vec!["read".to_string()],
+            original_grant: None,
+            token_received_at: Some(AuthorizationManager::now_epoch_secs()),
+            issuer: Some(format!("{base_url}/token")),
+        };
+        manager.credential_store.save(stored).await.unwrap();
+
+        manager.refresh_token().await.unwrap();
+        captured.lock().unwrap().take();
+
+        let saved = manager.credential_store.load().await.unwrap().unwrap();
+        assert_eq!(saved.original_grant, None);
+        assert_eq!(saved.granted_scopes, vec!["read".to_string()]);
+
+        // The subset response only shows the scopes asked for, so the legacy
+        // record stays unknown and a later wider scope is still sent.
+        manager.set_refresh_scopes(["write"]);
+        manager.refresh_token().await.unwrap();
+        let body = captured.lock().unwrap().take().unwrap();
+        let params: std::collections::HashMap<_, _> = url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect();
+        assert_eq!(params.get("scope").map(String::as_str), Some("write"));
+    }
+
+    #[tokio::test]
+    async fn legacy_narrowed_record_unscoped_refresh_without_scope_stays_unknown() {
+        let (base_url, _captured) = start_token_server().await;
+
+        let mut manager = manager_with_metadata(Some(AuthorizationMetadata {
+            authorization_endpoint: format!("{}/authorize", base_url),
+            token_endpoint: format!("{}/token", base_url),
+            ..Default::default()
+        }))
+        .await;
+        manager.configure_client(test_client_config()).unwrap();
+
+        let stored = StoredCredentials {
+            client_id: "my-client".to_string(),
+            token_response: Some(make_token_response_with_refresh(
+                "old-token",
+                "my-refresh-token",
+            )),
+            granted_scopes: vec!["read".to_string()],
+            original_grant: None,
+            token_received_at: Some(AuthorizationManager::now_epoch_secs()),
+            issuer: Some(format!("{base_url}/token")),
+        };
+        manager.credential_store.save(stored).await.unwrap();
+
+        manager.refresh_token().await.unwrap();
+
+        let saved = manager.credential_store.load().await.unwrap().unwrap();
+        assert_eq!(
+            saved.original_grant, None,
+            "a response that omits scope teaches nothing about the original grant"
+        );
+        assert_eq!(saved.granted_scopes, vec!["read".to_string()]);
+    }
+
+    #[test]
+    fn stored_credentials_original_grant_serde_is_backward_compatible() {
+        let legacy: StoredCredentials = serde_json::from_value(serde_json::json!({
+            "client_id": "my-client",
+            "token_response": null,
+            "granted_scopes": ["read"],
+        }))
+        .unwrap();
+        assert_eq!(legacy.original_grant, None);
+        assert_eq!(legacy.granted_scopes, vec!["read".to_string()]);
+
+        let serialized = serde_json::to_value(&legacy).unwrap();
+        assert!(
+            serialized.get("original_grant").is_none(),
+            "an unknown grant should not be written as a field"
+        );
+
+        let known = legacy.with_original_grant(Some(vec!["read".to_string()]));
+        let roundtripped: StoredCredentials =
+            serde_json::from_value(serde_json::to_value(&known).unwrap()).unwrap();
+        assert_eq!(roundtripped.original_grant, Some(vec!["read".to_string()]));
+    }
+
+    #[tokio::test]
     async fn refresh_token_preserves_existing_refresh_token_when_response_omits_it() {
         use oauth2::TokenResponse;
         // start_token_server returns a response without a refresh_token, matching
