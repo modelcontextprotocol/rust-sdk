@@ -1,14 +1,14 @@
 use darling::FromMeta;
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
-use syn::{ImplItem, ItemImpl, Visibility, parse_quote};
+use syn::{Ident, ImplItem, ItemImpl, Visibility, parse_quote};
 
 use crate::common::{router_body, router_methods};
 
 #[derive(FromMeta, Debug, Default)]
 #[darling(default)]
 pub struct PromptRouterAttribute {
-    pub router: Option<String>,
+    pub router: Option<Ident>,
     pub vis: Option<Visibility>,
 }
 
@@ -25,7 +25,6 @@ pub fn prompt_router(attr: TokenStream, input: TokenStream) -> syn::Result<Token
 
     let router_fn_ident = attribute
         .router
-        .map(|s| format_ident!("{}", s))
         .unwrap_or_else(|| format_ident!("prompt_router"));
     let vis = attribute.vis.unwrap_or(Visibility::Inherited);
 
@@ -76,6 +75,28 @@ mod test {
         assert!(result_str.contains("PromptRouter :: new"));
         assert!(result_str.contains("greeting_prompt_prompt_attr"));
         assert!(result_str.contains("code_review_prompt_prompt_attr"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_router_accepts_the_router_name_as_an_ident_or_a_string() -> syn::Result<()> {
+        let input = quote! {
+            impl MyPromptHandler {
+                #[prompt]
+                async fn greeting_prompt(&self) -> Result<Vec<PromptMessage>, Error> {
+                    Ok(vec![])
+                }
+            }
+        };
+
+        for attr in [
+            quote! { router = custom_router },
+            quote! { router = "custom_router" },
+        ] {
+            let generated = prompt_router(attr, input.clone())?.to_string();
+            assert!(generated.contains("fn custom_router"), "{generated}");
+        }
 
         Ok(())
     }
