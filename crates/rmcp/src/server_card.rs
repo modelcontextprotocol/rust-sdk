@@ -11,6 +11,8 @@ use url::Url;
 
 use crate::model::{Icon, JsonObject};
 
+#[cfg(feature = "server-card-client")]
+pub mod client;
 #[cfg(feature = "server-card-server")]
 pub mod server;
 

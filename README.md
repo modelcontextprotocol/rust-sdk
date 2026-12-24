@@ -1665,8 +1665,17 @@ let client = ClientConfig::default().serve(transport).await?;
 describe remote MCP endpoints before connecting. Enable `server-card-server` to
 build, validate and serve a card and its AI Catalog as Tower services next to
 Streamable HTTP, or `server-card` for just the document types. See the
-[`server_card`](https://docs.rs/rmcp/latest/rmcp/server_card/) docs. Client-side
-discovery is planned as a follow-up.
+[`server_card`](https://docs.rs/rmcp/latest/rmcp/server_card/) docs.
+
+For discovery, enable `server-card-client` and a TLS feature such as `reqwest`.
+`rmcp::server_card::client::DiscoveryClient` fetches a card at `server_card_url(&endpoint)`
+or discovers cards through `fetch_well_known_catalog` and `discover_server_cards`.
+For caching, keep the response ETag and pass it back on the next fetch of the same URL.
+The default HTTP client does not follow redirects. Use `trusted_extensions_info`
+with the actual remote URL after variable substitution to check whether its metadata
+can be trusted. Inline cards are always advisory, and injected clients are advisory
+unless you explicitly confirm that they never follow redirects. Verify card claims
+against the live MCP connection.
 
 ## Transports
 
