@@ -4637,16 +4637,29 @@ impl AuthorizationSession {
     #[allow(clippy::result_large_err)]
     pub async fn new(
         mut auth_manager: AuthorizationManager,
-        mut request: AuthorizationRequest,
+        request: AuthorizationRequest,
     ) -> Result<Self, (AuthorizationManager, AuthError)> {
-        if request.client_secret.is_some() && request.client_id.is_none() {
-            return Err((
+        match Self::prepare(&mut auth_manager, request).await {
+            Ok((auth_url, redirect_uri)) => Ok(Self {
                 auth_manager,
-                AuthError::RegistrationFailed(
-                    "client_secret was provided without a pre-registered client_id; \
-                     pair with_client_secret with with_preregistered_client"
-                        .to_string(),
-                ),
+                auth_url,
+                redirect_uri,
+            }),
+            Err(e) => Err((auth_manager, e)),
+        }
+    }
+
+    /// Configure a client on `auth_manager` and return the authorization URL
+    /// and redirect URI, leaving the manager in place.
+    async fn prepare(
+        auth_manager: &mut AuthorizationManager,
+        mut request: AuthorizationRequest,
+    ) -> Result<(String, String), AuthError> {
+        if request.client_secret.is_some() && request.client_id.is_none() {
+            return Err(AuthError::RegistrationFailed(
+                "client_secret was provided without a pre-registered client_id; \
+                 pair with_client_secret with with_preregistered_client"
+                    .to_string(),
             ));
         }
 
@@ -4692,13 +4705,10 @@ impl AuthorizationSession {
             && supports_url_based_client_id
         {
             if !is_client_id_metadata_url(client_metadata_url) {
-                return Err((
-                    auth_manager,
-                    AuthError::RegistrationFailed(
-                        "client_metadata_url must be a valid HTTPS URL with a non-root pathname \
-                         and no username, password, fragment, dot segments or encoded slashes"
-                            .to_string(),
-                    ),
+                return Err(AuthError::RegistrationFailed(
+                    "client_metadata_url must be a valid HTTPS URL with a non-root pathname \
+                     and no username, password, fragment, dot segments or encoded slashes"
+                        .to_string(),
                 ));
             }
             // SEP-991: URL-based Client IDs - use URL as client_id directly.
@@ -4727,31 +4737,19 @@ impl AuthorizationSession {
             {
                 Ok(config) => config,
                 Err(e) => {
-                    return Err((
-                        auth_manager,
-                        AuthError::RegistrationFailed(format!(
-                            "Dynamic registration failed: {}",
-                            e
-                        )),
-                    ));
+                    return Err(AuthError::RegistrationFailed(format!(
+                        "Dynamic registration failed: {}",
+                        e
+                    )));
                 }
             }
         };
 
         // reset client config
-        if let Err(e) = auth_manager.configure_client(config) {
-            return Err((auth_manager, e));
-        }
-        let auth_url = match auth_manager.get_authorization_url(&scope_refs).await {
-            Ok(url) => url,
-            Err(e) => return Err((auth_manager, e)),
-        };
+        auth_manager.configure_client(config)?;
+        let auth_url = auth_manager.get_authorization_url(&scope_refs).await?;
 
-        Ok(Self {
-            auth_manager,
-            auth_url,
-            redirect_uri,
-        })
+        Ok((auth_url, redirect_uri))
     }
 
     /// create session for scope upgrade flow (existing manager + pre-computed auth url)
@@ -4955,8 +4953,8 @@ impl OAuthState {
     ///
     /// Call this once, right after creating the state machine. It returns an
     /// error outside the `Unauthorized` state and once metadata has been
-    /// resolved. The value is kept when a later step fails, so a retry is
-    /// compared with the same issuer.
+    /// resolved. The value is kept when a later step fails or is cancelled, so
+    /// a retry is compared with the same issuer.
     ///
     /// # Examples
     ///
@@ -5050,43 +5048,35 @@ impl OAuthState {
     /// If `request.scopes` is empty, scopes are selected using the SDK's
     /// configured scope-selection policy.
     ///
-    /// On failure, the state returns to `Unauthorized` so callers can retry
-    /// without losing the original configuration and stores.
+    /// On failure or cancellation, the state stays `Unauthorized` so callers
+    /// can retry without losing the original configuration and stores.
     pub async fn start_authorization(
         &mut self,
         request: AuthorizationRequest,
     ) -> Result<(), AuthError> {
-        let placeholder = self.placeholder_state().await?;
-        let old = std::mem::replace(self, placeholder);
-        let OAuthState::Unauthorized(mut manager) = old else {
-            *self = old;
+        let OAuthState::Unauthorized(manager) = self else {
             return Err(AuthError::InternalError(
                 "Already in session state".to_string(),
             ));
         };
         debug!("start discovery");
-        let resolution = manager
+        let metadata = manager
             .resolve_metadata_from_challenge(request.challenge.as_deref())
-            .await;
-        let metadata = match resolution {
-            Ok(resolution) => resolution.metadata,
-            Err(e) => {
-                *self = OAuthState::Unauthorized(manager);
-                return Err(e);
-            }
-        };
+            .await?
+            .metadata;
         manager.metadata = Some(metadata);
         debug!("start session");
-        match AuthorizationSession::new(manager, request).await {
-            Ok(session) => {
-                *self = OAuthState::Session(session);
-                Ok(())
-            }
-            Err((manager, e)) => {
-                *self = OAuthState::Unauthorized(manager);
-                Err(e)
-            }
+        let (auth_url, redirect_uri) = AuthorizationSession::prepare(manager, request).await?;
+
+        let placeholder = self.placeholder_state().await?;
+        if let OAuthState::Unauthorized(auth_manager) = std::mem::replace(self, placeholder) {
+            *self = OAuthState::Session(AuthorizationSession {
+                auth_manager,
+                auth_url,
+                redirect_uri,
+            });
         }
+        Ok(())
     }
 
     /// complete authorization
@@ -5123,27 +5113,23 @@ impl OAuthState {
         required_scope: &str,
         redirect_uri: &str,
     ) -> Result<String, AuthError> {
-        let placeholder = self.placeholder_state().await?;
-        let old = std::mem::replace(self, placeholder);
-        let OAuthState::Authorized(manager) = old else {
-            *self = old;
+        let OAuthState::Authorized(manager) = self else {
             return Err(AuthError::InternalError(
                 "Not in authorized state".to_string(),
             ));
         };
-        let auth_url = match manager
+        let auth_url = manager
             .request_scope_upgrade_with_redirect(required_scope, Some(redirect_uri))
-            .await
-        {
-            Ok(url) => url,
-            Err(e) => {
-                *self = OAuthState::Authorized(manager);
-                return Err(e);
-            }
-        };
-        let session =
-            AuthorizationSession::for_scope_upgrade(manager, auth_url.clone(), redirect_uri);
-        *self = OAuthState::Session(session);
+            .await?;
+
+        let placeholder = self.placeholder_state().await?;
+        if let OAuthState::Authorized(manager) = std::mem::replace(self, placeholder) {
+            *self = OAuthState::Session(AuthorizationSession::for_scope_upgrade(
+                manager,
+                auth_url.clone(),
+                redirect_uri,
+            ));
+        }
         Ok(auth_url)
     }
 
@@ -12822,6 +12808,148 @@ mod tests {
             manager.credential_store.load().await.unwrap().is_none(),
             "set_credentials must not store credentials for an issuer it did not expect"
         );
+    }
+
+    struct UnansweredOAuthHttpClient;
+
+    impl OAuthHttpClient for UnansweredOAuthHttpClient {
+        fn execute(&self, _request: OAuthHttpRequest) -> OAuthHttpClientFuture<'_> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    struct UnfinishedSaveStateStore;
+
+    #[async_trait::async_trait]
+    impl StateStore for UnfinishedSaveStateStore {
+        async fn save(
+            &self,
+            _csrf_token: &str,
+            _state: StoredAuthorizationState,
+        ) -> Result<(), AuthError> {
+            std::future::pending().await
+        }
+
+        async fn load(
+            &self,
+            _csrf_token: &str,
+        ) -> Result<Option<StoredAuthorizationState>, AuthError> {
+            Ok(None)
+        }
+
+        async fn delete(&self, _csrf_token: &str) -> Result<(), AuthError> {
+            Ok(())
+        }
+    }
+
+    fn preregistered_request() -> AuthorizationRequest {
+        AuthorizationRequest::new("http://localhost:8080/callback")
+            .with_preregistered_client("preregistered-client")
+            .with_client_secret("secret")
+    }
+
+    fn assert_unauthorized_for_the_original_server(state: &super::OAuthState) {
+        let super::OAuthState::Unauthorized(manager) = state else {
+            panic!("state should remain Unauthorized");
+        };
+        assert_eq!(manager.base_url.as_str(), "https://mcp.example.com/mcp");
+        assert_eq!(
+            manager.expected_issuer.as_deref(),
+            Some("https://auth.example.com")
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_start_authorization_during_discovery_keeps_the_state() {
+        let mut state = super::OAuthState::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(UnansweredOAuthHttpClient),
+        )
+        .await
+        .unwrap();
+        state
+            .set_expected_issuer("https://auth.example.com")
+            .unwrap();
+
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            state.start_authorization(preregistered_request()),
+        )
+        .await;
+
+        assert!(cancelled.is_err(), "got {cancelled:?}");
+        assert_unauthorized_for_the_original_server(&state);
+    }
+
+    #[tokio::test]
+    async fn cancelled_start_authorization_while_saving_its_state_keeps_the_state() {
+        let mut responses = preregistered_discovery_responses();
+        responses.extend(preregistered_discovery_responses());
+        let client = RecordingOAuthHttpClient::with_responses(responses);
+        let mut state = oauth_state_expecting_issuer(&client, "https://auth.example.com").await;
+        let super::OAuthState::Unauthorized(manager) = &mut state else {
+            unreachable!();
+        };
+        manager.set_state_store(UnfinishedSaveStateStore);
+
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            state.start_authorization(preregistered_request()),
+        )
+        .await;
+
+        assert!(cancelled.is_err(), "got {cancelled:?}");
+        assert_unauthorized_for_the_original_server(&state);
+        let super::OAuthState::Unauthorized(manager) = &mut state else {
+            unreachable!();
+        };
+        manager.set_state_store(InMemoryStateStore::default());
+        state
+            .start_authorization(preregistered_request())
+            .await
+            .unwrap();
+        assert!(
+            requested_uris(&client)
+                .iter()
+                .all(|uri| !uri.starts_with("http://localhost")),
+            "requested {:?}",
+            requested_uris(&client)
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_scope_upgrade_keeps_the_authorized_state() {
+        let client = RecordingOAuthHttpClient::with_responses(published_metadata_responses());
+        let mut state = super::OAuthState::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+        state
+            .set_credentials(
+                "saved-client",
+                make_token_response("saved-token", Some(3600)),
+            )
+            .await
+            .unwrap();
+        let super::OAuthState::Authorized(manager) = &mut state else {
+            panic!("set_credentials should authorize");
+        };
+        manager.set_state_store(UnfinishedSaveStateStore);
+
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            state.request_scope_upgrade("admin", "http://localhost:8080/callback"),
+        )
+        .await;
+
+        assert!(cancelled.is_err(), "got {cancelled:?}");
+        let super::OAuthState::Authorized(manager) = &state else {
+            panic!("state should remain Authorized");
+        };
+        assert_eq!(manager.base_url.as_str(), "https://mcp.example.com/mcp");
+        assert_eq!(manager.get_access_token().await.unwrap(), "saved-token");
     }
 
     #[tokio::test]
