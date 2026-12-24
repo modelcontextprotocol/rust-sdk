@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.17.1](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-macros-v3.17.0...rmcp-macros-v3.17.1) - 2026-12-24
+
+### Fixed
+
+- *(handler)* expose MRTR state to prompt handlers ([#1735](https://github.com/modelcontextprotocol/rust-sdk/pull/1735))
+- *(macros)* keep hand-written list_prompts and get_prompt under #[prompt_handler] ([#1699](https://github.com/modelcontextprotocol/rust-sdk/pull/1699))
+
 ## [3.17.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-macros-v3.16.0...rmcp-macros-v3.17.0) - 2026-12-22
 
 ### Fixed
