@@ -2,6 +2,7 @@
 [![Crates.io Version](https://img.shields.io/crates/v/rmcp)](https://crates.io/crates/rmcp)
 [![docs.rs](https://img.shields.io/docsrs/rmcp)](https://docs.rs/rmcp/latest/rmcp)
 [![CI](https://github.com/modelcontextprotocol/rust-sdk/actions/workflows/ci.yml/badge.svg)](https://github.com/modelcontextprotocol/rust-sdk/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/modelcontextprotocol/rust-sdk/branch/main/graph/badge.svg)](https://codecov.io/gh/modelcontextprotocol/rust-sdk)
 [![License](https://img.shields.io/crates/l/rmcp)](LICENSE)
 
 An official Rust Model Context Protocol SDK implementation with tokio async runtime.
