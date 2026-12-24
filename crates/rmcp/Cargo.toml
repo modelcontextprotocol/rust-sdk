@@ -601,3 +601,7 @@ required-features = ["transport-streamable-http-client-unix-socket"]
 name = "test_session_close_inflight"
 required-features = ["server", "transport-streamable-http-server"]
 path = "tests/test_session_close_inflight.rs"
+
+[[example]]
+name = "registered_extensions"
+required-features = ["client", "server"]

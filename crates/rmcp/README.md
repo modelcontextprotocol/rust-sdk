@@ -15,6 +15,12 @@ The official Rust SDK for the [Model Context Protocol](https://modelcontextproto
 
 For **getting started**, **usage guides**, and **full MCP feature documentation** (resources, prompts, sampling, roots, logging, completions, subscriptions, etc.), see the [main README](../../README.md).
 
+## SDK extension points
+
+The [SEP-3371 guide](../../docs/extension-points.md) describes client and server support.
+Use `rmcp::extension::Server` or `rmcp::extension::Client` to call `register(extension)?`
+on the service builder. The first layer registered runs first and returns last.
+
 ## Feature Flags
 
 | Feature | Description | Default |
