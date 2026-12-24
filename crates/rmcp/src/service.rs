@@ -547,7 +547,7 @@ pub(crate) use std::sync::atomic::AtomicU32 as AtomicCounter;
 #[cfg(target_has_atomic = "64")]
 pub(crate) use std::sync::atomic::AtomicU64 as AtomicCounter;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ops::Deref,
     sync::{
         Arc, Weak,
@@ -1050,7 +1050,9 @@ impl<R: ServiceRole> RequestHandle<R> {
             method: crate::model::CancelledNotificationMethod,
             extensions: Default::default(),
         };
-        self.peer.send_notification(notification.into()).await?;
+        self.peer
+            .send_notification_inner(notification.into(), true)
+            .await?;
         Ok(())
     }
 
@@ -1082,6 +1084,7 @@ pub(crate) enum PeerSinkMessage<R: ServiceRole> {
         origin: Option<RequestId>,
         responder: Responder<Result<(), ServiceError>>,
         cancellation_permit: Option<OwnedSemaphorePermit>,
+        only_if_in_flight: bool,
     },
 }
 
@@ -1220,6 +1223,14 @@ impl<R: ServiceRole> Peer<R> {
     /// the handler returned), it is held to the newest peer request still
     /// remembered that named its progress token.
     pub async fn send_notification(&self, notification: R::Not) -> Result<(), ServiceError> {
+        self.send_notification_inner(notification, false).await
+    }
+
+    async fn send_notification_inner(
+        &self,
+        notification: R::Not,
+        only_if_in_flight: bool,
+    ) -> Result<(), ServiceError> {
         let (responder, receiver) = tokio::sync::oneshot::channel();
         let origin = ORIGINATING_REQUEST.try_with(|id| id.clone()).ok();
         self.tx
@@ -1228,6 +1239,7 @@ impl<R: ServiceRole> Peer<R> {
                 origin,
                 responder,
                 cancellation_permit: None,
+                only_if_in_flight,
             })
             .await
             .map_err(|_m| ServiceError::TransportClosed)?;
@@ -1418,6 +1430,7 @@ impl<R: ServiceRole> Peer<R> {
             origin: None,
             responder,
             cancellation_permit,
+            only_if_in_flight: true,
         }) {
             tracing::debug!(%error, "cancellation notification could not be queued");
         }
@@ -1802,6 +1815,7 @@ where
 
     let local_responder_pool = peer.state.clone();
     let mut local_ct_pool = HashMap::<RequestId, CancellationToken>::new();
+    let mut in_flight_requests = HashSet::<RequestId>::new();
     let shared_service = Arc::new(service);
     // for return
     let service = shared_service.clone();
@@ -1950,12 +1964,15 @@ where
                     // No further input will be read, so peer requests cannot finish.
                     // Notifications and response sends still run through this loop.
                     local_responder_pool.lock().clear();
+                    in_flight_requests.clear();
                 }
                 Event::SendTaskResult(SendTaskResult::Request { id, result }) => {
-                    if let Err(e) = result
-                        && let Some(responder) = local_responder_pool.lock().remove(&id) {
+                    if let Err(e) = result {
+                        in_flight_requests.remove(&id);
+                        if let Some(responder) = local_responder_pool.lock().remove(&id) {
                             let _ = responder.responder.send(Err(ServiceError::TransportSend(e)));
                         }
+                    }
                 }
                 Event::SendTaskResult(SendTaskResult::Notification {
                     responder,
@@ -2032,6 +2049,7 @@ where
                             });
                         }
                     }
+                    in_flight_requests.insert(id.clone());
                     let send = transport.send(JsonRpcMessage::request(request, id.clone()));
                     {
                         let id = id.clone();
@@ -2047,6 +2065,7 @@ where
                     origin,
                     responder,
                     cancellation_permit,
+                    only_if_in_flight,
                 }) => {
                     // Progress for a request of the peer: nothing not yet handed to
                     // the transport is written once the peer has cancelled it.
@@ -2103,6 +2122,16 @@ where
                         }
                         Err(notification) => notification,
                     };
+                    if only_if_in_flight
+                        && let Some(request_id) = cancellation_param
+                            .as_ref()
+                            .and_then(|param| param.request_id.as_ref())
+                        && !in_flight_requests.remove(request_id)
+                    {
+                        tracing::debug!(%request_id, "dropping cancellation for request that is no longer in flight");
+                        let _ = responder.send(Ok(()));
+                        continue;
+                    }
                     let send = transport.send(JsonRpcMessage::notification(notification));
                     let current_span = tracing::Span::current();
                     send_task_set.spawn(send.map(move |result| SendTaskResult::Notification {
@@ -2205,6 +2234,7 @@ where
                                         .is_some_and(|pending| pending.is_subscription)
                                         && let Some(pending) = responses.remove(request_id)
                                     {
+                                        in_flight_requests.remove(request_id);
                                         let _ = pending.responder.send(Err(ServiceError::Cancelled {
                                             reason: cancelled.reason.clone(),
                                         }));
@@ -2292,6 +2322,7 @@ where
                     id,
                     ..
                 })) => {
+                    in_flight_requests.remove(&id);
                     if let Some(responder) =
                         remove_pending_request(&mut local_responder_pool.lock(), &id)
                     {
@@ -2308,6 +2339,7 @@ where
                         tracing::debug!(?error, "received id-less peer error");
                         continue;
                     };
+                    in_flight_requests.remove(&id);
                     if let Some(responder) =
                         remove_pending_request(&mut local_responder_pool.lock(), &id)
                     {
