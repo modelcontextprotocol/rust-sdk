@@ -702,6 +702,14 @@ macro_rules! server_handler_methods {
         ) -> impl Future<Output = ()> + MaybeSendFuture + '_ {
             std::future::ready(())
         }
+        /// Called for a `notifications/progress` notification.
+        ///
+        /// Progress notifications of one progress token are handled in the order
+        /// they arrive: each call starts after the call for the previous progress
+        /// notification of the same token has finished. A call that does not return
+        /// holds back the later progress notifications of its own token, but not
+        /// those of other tokens, other notifications or requests, so spawn
+        /// long-running work instead of awaiting it here.
         fn on_progress(
             &self,
             notification: ProgressNotificationParam,

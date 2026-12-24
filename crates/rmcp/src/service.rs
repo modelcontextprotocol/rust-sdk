@@ -1825,6 +1825,14 @@ where
             futures::stream::FuturesUnordered::<
                 std::pin::Pin<Box<dyn Future<Output = SendTaskResult> + Send>>,
             >::new();
+        // The last handler task started for a progress notification, per progress
+        // token. The handler of a progress notification first waits for the
+        // previous one of the same token, so that progress reaches the handler in
+        // the order it was read, also on a multi-thread runtime. A handler that is
+        // slow or never returns only holds back later progress of its own token.
+        // The handlers of all other notifications run on their own tasks, with no
+        // ordering.
+        let mut progress_lanes = HashMap::<ProgressToken, tokio::task::JoinHandle<()>>::new();
         #[derive(Debug)]
         enum SendTaskResult {
             Request {
@@ -2267,6 +2275,14 @@ where
                         peer.notify_progress_timeout_watcher(progress_token).await;
                     }
                     {
+                        // Only progress notifications have a lane. Finished lanes are
+                        // dropped on every progress notification, so the map does not
+                        // keep a lane for every token it has seen.
+                        let progress_token = notification.progress_token().cloned();
+                        let previous = progress_token.as_ref().and_then(|token| {
+                            progress_lanes.retain(|_, handler| !handler.is_finished());
+                            progress_lanes.remove(token)
+                        });
                         let service = shared_service.clone();
                         let mut extensions = Extensions::new();
                         let mut meta = NotificationMetaObject::new();
@@ -2279,12 +2295,20 @@ where
                             extensions,
                         };
                         let current_span = tracing::Span::current();
-                        spawn_service_task(async move {
+                        let handler = spawn_service_task(async move {
+                            if let Some(previous) = previous {
+                                // Its result does not matter: a panic in the previous
+                                // handler must not stop this one.
+                                let _ = previous.await;
+                            }
                             let result = service.handle_notification(notification, context).await;
                             if let Err(error) = result {
                                 tracing::warn!(%error, "Error sending notification");
                             }
                         }.instrument(current_span));
+                        if let Some(progress_token) = progress_token {
+                            progress_lanes.insert(progress_token, handler);
+                        }
                     }
                 }
                 Event::PeerMessage(JsonRpcMessage::Response(JsonRpcResponse {
