@@ -276,6 +276,16 @@ pub struct StoredCredentials {
     pub token_response: Option<OAuthTokenResponse>,
     #[serde(default)]
     pub granted_scopes: Vec<String>,
+    /// The scopes originally granted with the refresh token, when known.
+    ///
+    /// Records written before this field existed (and credentials imported
+    /// from elsewhere) leave it `None`: their `granted_scopes` may be the
+    /// narrowed scope set of a later access token rather than the original
+    /// grant, so refresh treats the grant as unknown instead of rejecting
+    /// scopes the caller asks for. An unscoped refresh whose response
+    /// reports scopes replaces `None` with that reported set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_grant: Option<Vec<String>>,
     #[serde(default)]
     pub token_received_at: Option<u64>,
     /// The authorization server these credentials came from: its `issuer`, or
@@ -299,6 +309,7 @@ impl std::fmt::Debug for StoredCredentials {
                 &self.token_response.as_ref().map(|_| "[REDACTED]"),
             )
             .field("granted_scopes", &self.granted_scopes)
+            .field("original_grant", &self.original_grant)
             .field("token_received_at", &self.token_received_at)
             .field("issuer", &self.issuer)
             .finish()
@@ -323,9 +334,20 @@ impl StoredCredentials {
             client_id,
             token_response,
             granted_scopes,
+            original_grant: None,
             token_received_at,
             issuer: None,
         }
+    }
+
+    /// Record the scopes originally granted with the refresh token.
+    ///
+    /// Leave unset when the original grant is not known; refresh then
+    /// treats the grant as unknown rather than deriving it from
+    /// [`Self::granted_scopes`].
+    pub fn with_original_grant(mut self, original_grant: Option<Vec<String>>) -> Self {
+        self.original_grant = original_grant;
+        self
     }
 
     /// Record the authorization server the credentials came from: its
@@ -2997,7 +3019,8 @@ impl AuthorizationManager {
         let stored = StoredCredentials {
             client_id,
             token_response: Some(token_result.clone()),
-            granted_scopes,
+            granted_scopes: granted_scopes.clone(),
+            original_grant: Some(granted_scopes),
             token_received_at: Some(Self::now_epoch_secs()),
             issuer: self.client_server(oauth_client),
         };
@@ -3170,9 +3193,14 @@ impl AuthorizationManager {
         // RFC 6749 §6: `scope` is optional on refresh and must not exceed the
         // original grant. Omit it unless the caller set scopes explicitly.
         let granted_scopes = stored_credentials.granted_scopes.clone();
-        let original_grant = granted_scopes.clone();
+        // `Some` is the authoritative original grant. `None` (records
+        // written before the field existed) is unknown: their
+        // `granted_scopes` may be a narrowed access-token scope set, so
+        // let the caller ask and let the authorization server answer.
+        let known_original_grant = stored_credentials.original_grant.clone();
+        let effective_grant: &[String] = known_original_grant.as_deref().unwrap_or(&[]);
         let scopes_to_send =
-            Self::refresh_request_scopes(self.refresh_scopes.as_deref(), &granted_scopes)?;
+            Self::refresh_request_scopes(self.refresh_scopes.as_deref(), effective_grant)?;
         for scope in scopes_to_send.iter().cloned() {
             refresh_request = refresh_request.add_scope(Scope::new(scope));
         }
@@ -3180,9 +3208,9 @@ impl AuthorizationManager {
         // fallback when the token response also omits `scope` (RFC 6749 §5.1).
         let asked_for_subset = !scopes_to_send.is_empty();
         let requested_scopes = if scopes_to_send.is_empty() {
-            granted_scopes
+            granted_scopes.clone()
         } else {
-            scopes_to_send
+            scopes_to_send.clone()
         };
         let mut token_result = match refresh_request
             .request_async(&OAuth2HttpClient {
@@ -3222,22 +3250,33 @@ impl AuthorizationManager {
         let response_scopes = token_result
             .scopes()
             .map(|scopes| scopes.iter().map(|s| s.to_string()).collect());
+        let legacy_granted_scopes = granted_scopes.clone();
         let granted_scopes = {
             let current = self.current_scopes.read().await;
-            Self::resolve_granted_scopes(response_scopes, &requested_scopes, &current)
+            Self::resolve_granted_scopes(response_scopes.clone(), &requested_scopes, &current)
         };
 
         *self.current_scopes.write().await = granted_scopes.clone();
 
         // RFC 6749 §6: a refresh never changes the refresh token's scope, even
         // when the access token comes back narrower. Keep the original grant so
-        // later refreshes can still ask for any of it. An unknown grant (imported
-        // or legacy credentials) stays unknown after a refresh that asked for a
-        // subset, since that response only shows the subset.
-        let stored_grant = if original_grant.is_empty() && !asked_for_subset {
-            granted_scopes
-        } else {
-            original_grant
+        // later refreshes can still ask for any of it. An unknown grant stays
+        // unknown after a refresh that asked for a subset (the response only
+        // shows the subset), and after an unscoped refresh whose response
+        // omits `scope` (nothing new was learned); an unscoped refresh whose
+        // response reports scopes replaces the unknown grant with them.
+        // `granted_scopes` mirrors the stored original grant when one is
+        // known, preserving what existing readers of the record observe.
+        let (stored_grant, stored_original_grant) = match &known_original_grant {
+            // An empty `Some` carries no information (e.g. an exchange whose
+            // response omitted `scope` and none was requested); treat it as
+            // unknown here so an unscoped refresh can still learn the grant.
+            Some(original) if !original.is_empty() => (original.clone(), Some(original.clone())),
+            None | Some(_) if !asked_for_subset => match &response_scopes {
+                Some(reported) => (reported.clone(), Some(reported.clone())),
+                None => (legacy_granted_scopes, None),
+            },
+            _ => (legacy_granted_scopes, None),
         };
 
         let client_id = oauth_client.client_id().to_string();
@@ -3245,6 +3284,7 @@ impl AuthorizationManager {
             client_id,
             token_response: Some(token_result.clone()),
             granted_scopes: stored_grant,
+            original_grant: stored_original_grant,
             token_received_at: Some(Self::now_epoch_secs()),
             issuer: self.client_server(oauth_client),
         };
@@ -4396,7 +4436,8 @@ impl AuthorizationManager {
         let stored = StoredCredentials {
             client_id,
             token_response: Some(token_result.clone()),
-            granted_scopes,
+            granted_scopes: granted_scopes.clone(),
+            original_grant: Some(granted_scopes),
             token_received_at: Some(Self::now_epoch_secs()),
             issuer: self.client_server(oauth_client),
         };
@@ -4518,7 +4559,8 @@ impl AuthorizationManager {
         let stored = StoredCredentials {
             client_id: client_id.clone(),
             token_response: Some(token_result.clone()),
-            granted_scopes,
+            granted_scopes: granted_scopes.clone(),
+            original_grant: Some(granted_scopes),
             token_received_at: Some(Self::now_epoch_secs()),
             issuer: self.metadata_server(),
         };
@@ -5018,6 +5060,7 @@ impl OAuthState {
             client_id: client_id.to_string(),
             token_response: Some(credentials),
             granted_scopes: granted_scopes.clone(),
+            original_grant: Some(granted_scopes.clone()),
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: manager.metadata_server(),
         };
@@ -9041,6 +9084,7 @@ mod tests {
             client_id: "my-client".to_string(),
             token_response: Some(token_response),
             granted_scopes: vec![],
+            original_grant: None,
             token_received_at: None,
             issuer: None,
         };
@@ -9236,6 +9280,7 @@ mod tests {
                 client_id: "dcr-client".to_string(),
                 token_response: Some(make_token_response("old-token", Some(3600))),
                 granted_scopes: vec![],
+                original_grant: None,
                 token_received_at: Some(AuthorizationManager::now_epoch_secs()),
                 issuer: Some("https://old.example.com".to_string()),
             })
@@ -9390,6 +9435,7 @@ mod tests {
                 client_id: "saved-client".to_string(),
                 token_response: Some(make_token_response("saved-token", Some(3600))),
                 granted_scopes: vec![],
+                original_grant: None,
                 token_received_at: Some(AuthorizationManager::now_epoch_secs()),
                 issuer: Some("https://auth.example.com".to_string()),
             })
@@ -11737,6 +11783,7 @@ mod tests {
             client_id: "test".to_string(),
             token_response: Some(make_token_response("my-access-token", Some(3600))),
             granted_scopes: vec![],
+            original_grant: None,
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: None,
         };
@@ -11755,6 +11802,7 @@ mod tests {
             client_id: "my-client".to_string(),
             token_response: Some(make_token_response("stale-token", Some(3600))),
             granted_scopes: vec![],
+            original_grant: None,
             token_received_at: Some(AuthorizationManager::now_epoch_secs() - 7200),
             issuer: None,
         };
@@ -11774,6 +11822,7 @@ mod tests {
             client_id: "test".to_string(),
             token_response: Some(make_token_response("no-expiry-token", None)),
             granted_scopes: vec![],
+            original_grant: None,
             token_received_at: None,
             issuer: None,
         };
@@ -11792,6 +11841,7 @@ mod tests {
             client_id: "my-client".to_string(),
             token_response: Some(make_token_response("almost-expired", Some(3600))),
             granted_scopes: vec![],
+            original_grant: None,
             token_received_at: Some(AuthorizationManager::now_epoch_secs() - 3590),
             issuer: None,
         };
@@ -11813,6 +11863,7 @@ mod tests {
             client_id: "my-client".to_string(),
             token_response: Some(make_token_response("short-lived", Some(expires_in))),
             granted_scopes: vec![],
+            original_grant: None,
             token_received_at: Some(SHORT_LIVED_NOW - age_secs),
             issuer: Some("http://localhost/token".into()),
         };
@@ -12005,6 +12056,7 @@ mod tests {
                 client_id: "my-client".to_string(),
                 token_response: Some(stored_token),
                 granted_scopes: vec![],
+                original_grant: None,
                 token_received_at: Some(AuthorizationManager::now_epoch_secs() - stored_age_secs),
                 issuer: Some(format!("http://{addr}/token")),
             })
@@ -12037,6 +12089,7 @@ mod tests {
             client_id: "test".to_string(),
             token_response: Some(make_token_response("stale-token", Some(3600))),
             granted_scopes: vec![],
+            original_grant: None,
             token_received_at: Some(AuthorizationManager::now_epoch_secs() - 7200),
             issuer: None,
         };
@@ -13198,6 +13251,7 @@ mod tests {
                     "my-refresh-token",
                 )),
                 granted_scopes: vec![],
+                original_grant: None,
                 token_received_at: Some(AuthorizationManager::now_epoch_secs()),
                 issuer: Some(format!("http://{addr}/token")),
             })
@@ -13227,6 +13281,7 @@ mod tests {
             client_id: "my-client".to_string(),
             token_response: None,
             granted_scopes: vec![],
+            original_grant: None,
             token_received_at: None,
             issuer: None,
         };
@@ -13248,6 +13303,7 @@ mod tests {
             client_id: "my-client".to_string(),
             token_response: Some(make_token_response("old-token", Some(3600))),
             granted_scopes: vec![],
+            original_grant: None,
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: None,
         };
@@ -13345,6 +13401,7 @@ mod tests {
                     "my-refresh-token",
                 )),
                 granted_scopes: vec![],
+                original_grant: None,
                 token_received_at: Some(AuthorizationManager::now_epoch_secs()),
                 issuer: Some(format!("http://{addr}/token")),
             })
@@ -13558,6 +13615,7 @@ mod tests {
                 "my-refresh-token",
             )),
             granted_scopes: vec!["read".to_string(), "write".to_string()],
+            original_grant: Some(vec!["read".to_string(), "write".to_string()]),
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: Some(format!("{base_url}/token")),
         };
@@ -13596,6 +13654,7 @@ mod tests {
                 "my-refresh-token",
             )),
             granted_scopes: vec![],
+            original_grant: None,
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: Some(format!("{base_url}/token")),
         };
@@ -13635,6 +13694,7 @@ mod tests {
                 "my-refresh-token",
             )),
             granted_scopes: vec!["read".to_string()],
+            original_grant: None,
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: Some(format!("{base_url}/token")),
         };
@@ -13675,6 +13735,7 @@ mod tests {
                 "my-refresh-token",
             )),
             granted_scopes: vec!["read".to_string(), "offline_access".to_string()],
+            original_grant: None,
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: Some(format!("{base_url}/token")),
         };
@@ -13713,6 +13774,7 @@ mod tests {
                 "my-refresh-token",
             )),
             granted_scopes: vec![],
+            original_grant: None,
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: Some(format!("{base_url}/token")),
         };
@@ -13752,6 +13814,7 @@ mod tests {
                 "my-refresh-token",
             )),
             granted_scopes: vec!["mcp_api".to_string(), "refresh_token".to_string()],
+            original_grant: None,
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: Some(format!("{base_url}/token")),
         };
@@ -13784,6 +13847,13 @@ mod tests {
                 "my-refresh-token",
             )),
             granted_scopes: grant.iter().map(|s| s.to_string()).collect(),
+            // An empty grant is the unknown-grant case; a non-empty helper
+            // grant is a known original grant.
+            original_grant: if grant.is_empty() {
+                None
+            } else {
+                Some(grant.iter().map(|s| s.to_string()).collect())
+            },
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: Some(format!("{base_url}/token")),
         };
@@ -13872,6 +13942,7 @@ mod tests {
                 "my-refresh-token",
             )),
             granted_scopes: vec!["read".to_string(), "write".to_string()],
+            original_grant: Some(vec!["read".to_string(), "write".to_string()]),
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: Some(format!("{base_url}/token")),
         };
@@ -13898,6 +13969,282 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_narrowed_record_can_request_a_wider_scope() {
+        // #1460: a record written before `original_grant` existed may hold a
+        // narrowed access-token scope set in `granted_scopes`. That must not
+        // be treated as the original grant: asking for a wider scope is sent
+        // to the authorization server instead of failing locally.
+        let (base_url, captured) = start_token_server().await;
+
+        let mut manager = manager_with_metadata(Some(AuthorizationMetadata {
+            authorization_endpoint: format!("{}/authorize", base_url),
+            token_endpoint: format!("{}/token", base_url),
+            ..Default::default()
+        }))
+        .await;
+        manager.configure_client(test_client_config()).unwrap();
+        manager.set_refresh_scopes(["write"]);
+
+        let stored = StoredCredentials {
+            client_id: "my-client".to_string(),
+            token_response: Some(make_token_response_with_refresh(
+                "old-token",
+                "my-refresh-token",
+            )),
+            granted_scopes: vec!["read".to_string()],
+            original_grant: None,
+            token_received_at: Some(AuthorizationManager::now_epoch_secs()),
+            issuer: Some(format!("{base_url}/token")),
+        };
+        manager.credential_store.save(stored).await.unwrap();
+
+        manager.refresh_token().await.unwrap();
+
+        let body = captured.lock().unwrap().take().unwrap();
+        let params: std::collections::HashMap<_, _> = url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect();
+        assert_eq!(params.get("scope").map(String::as_str), Some("write"));
+    }
+
+    #[tokio::test]
+    async fn legacy_unknown_grant_is_learned_from_unscoped_refresh_response() {
+        let (base_url, _captured) = start_token_server_with_body(
+            r#"{"access_token":"new-token","token_type":"Bearer","expires_in":3600,"scope":"read write"}"#,
+        )
+        .await;
+
+        let mut manager = manager_with_metadata(Some(AuthorizationMetadata {
+            authorization_endpoint: format!("{}/authorize", base_url),
+            token_endpoint: format!("{}/token", base_url),
+            ..Default::default()
+        }))
+        .await;
+        manager.configure_client(test_client_config()).unwrap();
+
+        let stored = StoredCredentials {
+            client_id: "my-client".to_string(),
+            token_response: Some(make_token_response_with_refresh(
+                "old-token",
+                "my-refresh-token",
+            )),
+            granted_scopes: vec!["read".to_string()],
+            original_grant: None,
+            token_received_at: Some(AuthorizationManager::now_epoch_secs()),
+            issuer: Some(format!("{base_url}/token")),
+        };
+        manager.credential_store.save(stored).await.unwrap();
+
+        manager.refresh_token().await.unwrap();
+
+        let saved = manager.credential_store.load().await.unwrap().unwrap();
+        assert_eq!(
+            saved.original_grant,
+            Some(vec!["read".to_string(), "write".to_string()]),
+            "an unscoped refresh that reports scopes repairs the unknown grant"
+        );
+        assert_eq!(
+            saved.granted_scopes,
+            vec!["read".to_string(), "write".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_original_grant_is_treated_as_unknown_and_learned() {
+        let (base_url, _captured) = start_token_server_with_body(
+            r#"{"access_token":"new-token","token_type":"Bearer","expires_in":3600,"scope":"read write"}"#,
+        )
+        .await;
+
+        let mut manager = manager_with_metadata(Some(AuthorizationMetadata {
+            authorization_endpoint: format!("{}/authorize", base_url),
+            token_endpoint: format!("{}/token", base_url),
+            ..Default::default()
+        }))
+        .await;
+        manager.configure_client(test_client_config()).unwrap();
+
+        // An exchange that reported no scopes stores `Some(vec![])`; that is
+        // the unknown-grant sentinel, not an authoritative empty grant.
+        let stored = StoredCredentials {
+            client_id: "my-client".to_string(),
+            token_response: Some(make_token_response_with_refresh(
+                "old-token",
+                "my-refresh-token",
+            )),
+            granted_scopes: vec![],
+            original_grant: Some(vec![]),
+            token_received_at: Some(AuthorizationManager::now_epoch_secs()),
+            issuer: Some(format!("{base_url}/token")),
+        };
+        manager.credential_store.save(stored).await.unwrap();
+
+        manager.refresh_token().await.unwrap();
+
+        let saved = manager.credential_store.load().await.unwrap().unwrap();
+        assert_eq!(
+            saved.original_grant,
+            Some(vec!["read".to_string(), "write".to_string()])
+        );
+        assert_eq!(
+            saved.granted_scopes,
+            vec!["read".to_string(), "write".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn known_original_grant_survives_unscoped_refresh_with_narrower_response() {
+        let (base_url, _captured) = start_token_server_with_body(
+            r#"{"access_token":"new-token","token_type":"Bearer","expires_in":3600,"scope":"read"}"#,
+        )
+        .await;
+
+        let mut manager = manager_with_metadata(Some(AuthorizationMetadata {
+            authorization_endpoint: format!("{}/authorize", base_url),
+            token_endpoint: format!("{}/token", base_url),
+            ..Default::default()
+        }))
+        .await;
+        manager.configure_client(test_client_config()).unwrap();
+
+        let stored = StoredCredentials {
+            client_id: "my-client".to_string(),
+            token_response: Some(make_token_response_with_refresh(
+                "old-token",
+                "my-refresh-token",
+            )),
+            granted_scopes: vec!["read".to_string(), "write".to_string()],
+            original_grant: Some(vec!["read".to_string(), "write".to_string()]),
+            token_received_at: Some(AuthorizationManager::now_epoch_secs()),
+            issuer: Some(format!("{base_url}/token")),
+        };
+        manager.credential_store.save(stored).await.unwrap();
+
+        manager.refresh_token().await.unwrap();
+
+        let saved = manager.credential_store.load().await.unwrap().unwrap();
+        assert_eq!(
+            saved.original_grant,
+            Some(vec!["read".to_string(), "write".to_string()]),
+            "a narrower response scope must not shrink the known original grant"
+        );
+        assert_eq!(
+            saved.granted_scopes,
+            vec!["read".to_string(), "write".to_string()]
+        );
+        assert_eq!(
+            *manager.current_scopes.read().await,
+            vec!["read".to_string()],
+            "the access token scopes still track the narrower response"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_narrowed_record_subset_refresh_stays_unknown_grant() {
+        let (base_url, captured) = start_token_server_with_body(
+            r#"{"access_token":"new-token","token_type":"Bearer","expires_in":3600,"scope":"read"}"#,
+        )
+        .await;
+
+        let mut manager = manager_with_metadata(Some(AuthorizationMetadata {
+            authorization_endpoint: format!("{}/authorize", base_url),
+            token_endpoint: format!("{}/token", base_url),
+            ..Default::default()
+        }))
+        .await;
+        manager.configure_client(test_client_config()).unwrap();
+        manager.set_refresh_scopes(["read"]);
+
+        let stored = StoredCredentials {
+            client_id: "my-client".to_string(),
+            token_response: Some(make_token_response_with_refresh(
+                "old-token",
+                "my-refresh-token",
+            )),
+            granted_scopes: vec!["read".to_string()],
+            original_grant: None,
+            token_received_at: Some(AuthorizationManager::now_epoch_secs()),
+            issuer: Some(format!("{base_url}/token")),
+        };
+        manager.credential_store.save(stored).await.unwrap();
+
+        manager.refresh_token().await.unwrap();
+        captured.lock().unwrap().take();
+
+        let saved = manager.credential_store.load().await.unwrap().unwrap();
+        assert_eq!(saved.original_grant, None);
+        assert_eq!(saved.granted_scopes, vec!["read".to_string()]);
+
+        // The subset response only shows the scopes asked for, so the legacy
+        // record stays unknown and a later wider scope is still sent.
+        manager.set_refresh_scopes(["write"]);
+        manager.refresh_token().await.unwrap();
+        let body = captured.lock().unwrap().take().unwrap();
+        let params: std::collections::HashMap<_, _> = url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect();
+        assert_eq!(params.get("scope").map(String::as_str), Some("write"));
+    }
+
+    #[tokio::test]
+    async fn legacy_narrowed_record_unscoped_refresh_without_scope_stays_unknown() {
+        let (base_url, _captured) = start_token_server().await;
+
+        let mut manager = manager_with_metadata(Some(AuthorizationMetadata {
+            authorization_endpoint: format!("{}/authorize", base_url),
+            token_endpoint: format!("{}/token", base_url),
+            ..Default::default()
+        }))
+        .await;
+        manager.configure_client(test_client_config()).unwrap();
+
+        let stored = StoredCredentials {
+            client_id: "my-client".to_string(),
+            token_response: Some(make_token_response_with_refresh(
+                "old-token",
+                "my-refresh-token",
+            )),
+            granted_scopes: vec!["read".to_string()],
+            original_grant: None,
+            token_received_at: Some(AuthorizationManager::now_epoch_secs()),
+            issuer: Some(format!("{base_url}/token")),
+        };
+        manager.credential_store.save(stored).await.unwrap();
+
+        manager.refresh_token().await.unwrap();
+
+        let saved = manager.credential_store.load().await.unwrap().unwrap();
+        assert_eq!(
+            saved.original_grant, None,
+            "a response that omits scope teaches nothing about the original grant"
+        );
+        assert_eq!(saved.granted_scopes, vec!["read".to_string()]);
+    }
+
+    #[test]
+    fn stored_credentials_original_grant_serde_is_backward_compatible() {
+        let legacy: StoredCredentials = serde_json::from_value(serde_json::json!({
+            "client_id": "my-client",
+            "token_response": null,
+            "granted_scopes": ["read"],
+        }))
+        .unwrap();
+        assert_eq!(legacy.original_grant, None);
+        assert_eq!(legacy.granted_scopes, vec!["read".to_string()]);
+
+        let serialized = serde_json::to_value(&legacy).unwrap();
+        assert!(
+            serialized.get("original_grant").is_none(),
+            "an unknown grant should not be written as a field"
+        );
+
+        let known = legacy.with_original_grant(Some(vec!["read".to_string()]));
+        let roundtripped: StoredCredentials =
+            serde_json::from_value(serde_json::to_value(&known).unwrap()).unwrap();
+        assert_eq!(roundtripped.original_grant, Some(vec!["read".to_string()]));
+    }
+
+    #[tokio::test]
     async fn refresh_token_preserves_existing_refresh_token_when_response_omits_it() {
         use oauth2::TokenResponse;
         // start_token_server returns a response without a refresh_token, matching
@@ -13919,6 +14266,7 @@ mod tests {
                 "my-refresh-token",
             )),
             granted_scopes: vec![],
+            original_grant: None,
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: Some(format!("{base_url}/token")),
         };
@@ -13983,6 +14331,7 @@ mod tests {
                 "my-refresh-token",
             )),
             granted_scopes: vec![],
+            original_grant: None,
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: Some(format!("{base_url}/token")),
         };
