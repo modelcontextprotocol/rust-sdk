@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.17.1](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.17.0...rmcp-v3.17.1) - 2026-12-24
+
+### Fixed
+
+- *(handler)* expose MRTR state to prompt handlers ([#1735](https://github.com/modelcontextprotocol/rust-sdk/pull/1735))
+- *(transport)* reject duplicate Last-Event-Id headers ([#1715](https://github.com/modelcontextprotocol/rust-sdk/pull/1715))
+- *(server)* remap resource-not-found from tools/call and skills handlers ([#1705](https://github.com/modelcontextprotocol/rust-sdk/pull/1705))
+- *(transport)* clear the SSE resume cursor on an empty event ID ([#1687](https://github.com/modelcontextprotocol/rust-sdk/pull/1687))
+- *(macros)* keep hand-written list_prompts and get_prompt under #[prompt_handler] ([#1699](https://github.com/modelcontextprotocol/rust-sdk/pull/1699))
+- *(auth)* reject empty client IDs in OAuth registration ([#1690](https://github.com/modelcontextprotocol/rust-sdk/pull/1690))
+- *(streamable-http-server)* accept notifications without Mcp-Method ([#1650](https://github.com/modelcontextprotocol/rust-sdk/pull/1650))
+- *(client)* accept empty results that carry _meta ([#1663](https://github.com/modelcontextprotocol/rust-sdk/pull/1663))
+- *(transport)* return errors without an id to the request that was posted ([#1681](https://github.com/modelcontextprotocol/rust-sdk/pull/1681))
+- *(transport)* return 404 for sessions closed during dispatch ([#1700](https://github.com/modelcontextprotocol/rust-sdk/pull/1700))
+
 ## [3.17.0](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.16.0...rmcp-v3.17.0) - 2026-12-22
 
 ### Added
