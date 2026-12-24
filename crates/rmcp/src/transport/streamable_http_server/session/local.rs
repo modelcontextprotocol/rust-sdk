@@ -919,6 +919,20 @@ pub struct LocalSessionHandle {
 }
 
 impl LocalSessionHandle {
+    async fn await_reply<T>(
+        &self,
+        mut reply: oneshot::Receiver<Result<T, SessionError>>,
+    ) -> Result<T, SessionError> {
+        // A send with an outstanding permit can enqueue the responder after
+        // the worker has drained the queue, keeping the oneshot open.
+        tokio::select! {
+            result = &mut reply => result.ok(),
+            // The worker may have replied just before exiting.
+            _ = self.event_tx.closed() => reply.try_recv().ok(),
+        }
+        .ok_or(SessionError::SessionServiceTerminated)?
+    }
+
     /// Get the session id
     pub fn id(&self) -> &SessionId {
         &self.id
@@ -968,8 +982,7 @@ impl LocalSessionHandle {
             .send(SessionEvent::EstablishRequestWiseChannel { responder: tx })
             .await
             .map_err(|_| SessionError::SessionServiceTerminated)?;
-        rx.await
-            .map_err(|_| SessionError::SessionServiceTerminated)?
+        self.await_reply(rx).await
     }
 
     /// close the http-request wise channel.
@@ -985,8 +998,7 @@ impl LocalSessionHandle {
             })
             .await
             .map_err(|_| SessionError::SessionServiceTerminated)?;
-        rx.await
-            .map_err(|_| SessionError::SessionServiceTerminated)?
+        self.await_reply(rx).await
     }
 
     /// Establish a common channel for general purpose messages.
@@ -998,8 +1010,7 @@ impl LocalSessionHandle {
             .send(SessionEvent::EstablishCommonChannel { responder: tx })
             .await
             .map_err(|_| SessionError::SessionServiceTerminated)?;
-        rx.await
-            .map_err(|_| SessionError::SessionServiceTerminated)?
+        self.await_reply(rx).await
     }
 
     /// Resume streaming response by the last event id. This is suitable for both request wise and common channel.
@@ -1015,8 +1026,7 @@ impl LocalSessionHandle {
             })
             .await
             .map_err(|_| SessionError::SessionServiceTerminated)?;
-        rx.await
-            .map_err(|_| SessionError::SessionServiceTerminated)?
+        self.await_reply(rx).await
     }
 
     /// Send an initialize request to the session. And wait for the initialized response.
@@ -1034,8 +1044,7 @@ impl LocalSessionHandle {
             })
             .await
             .map_err(|_| SessionError::SessionServiceTerminated)?;
-        rx.await
-            .map_err(|_| SessionError::SessionServiceTerminated)?
+        self.await_reply(rx).await
     }
 
     /// Close an SSE stream for a specific request.
@@ -1062,8 +1071,7 @@ impl LocalSessionHandle {
             })
             .await
             .map_err(|_| SessionError::SessionServiceTerminated)?;
-        rx.await
-            .map_err(|_| SessionError::SessionServiceTerminated)?
+        self.await_reply(rx).await
     }
 
     /// Close the standalone SSE stream.
@@ -1088,8 +1096,7 @@ impl LocalSessionHandle {
             })
             .await
             .map_err(|_| SessionError::SessionServiceTerminated)?;
-        rx.await
-            .map_err(|_| SessionError::SessionServiceTerminated)?
+        self.await_reply(rx).await
     }
 }
 
@@ -1457,6 +1464,57 @@ fn create_local_session_with_event_store(
         _done: worker_done.drop_guard(),
     };
     (handle, session_worker)
+}
+
+#[cfg(test)]
+mod handle_reply_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_exit_wakes_a_pending_call() {
+        let (handle, mut worker) = create_local_session("test", SessionConfig::default());
+        let event_tx = handle.event_tx.clone();
+        let call = tokio::spawn(async move { handle.establish_common_channel().await });
+
+        // Replay the event through an outstanding permit so its responder
+        // lands in the queue after the worker has drained it.
+        let event = worker.event_rx.recv().await.unwrap();
+        let permit = event_tx.reserve().await.unwrap();
+        drop(worker);
+        permit.send(event);
+
+        let result = tokio::time::timeout(Duration::from_secs(1), call)
+            .await
+            .expect("worker exit must wake the caller")
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(SessionError::SessionServiceTerminated)
+        ));
+    }
+
+    #[tokio::test]
+    async fn reply_sent_before_worker_exit_is_preserved() {
+        async fn close_with_reply(reply: Result<(), SessionError>) -> Result<(), SessionError> {
+            let (handle, mut worker) = create_local_session("test", SessionConfig::default());
+            let call = tokio::spawn(async move { handle.close_sse_stream(7, None).await });
+            let SessionEvent::CloseSseStream { responder, .. } =
+                worker.event_rx.recv().await.unwrap()
+            else {
+                panic!("expected a close event");
+            };
+            // Both the reply and channel closure are ready when the caller resumes.
+            responder.send(reply).unwrap();
+            drop(worker);
+            call.await.unwrap()
+        }
+
+        close_with_reply(Ok(())).await.unwrap();
+        assert!(matches!(
+            close_with_reply(Err(SessionError::ChannelClosed(Some(7)))).await,
+            Err(SessionError::ChannelClosed(Some(7)))
+        ));
+    }
 }
 
 #[cfg(test)]
