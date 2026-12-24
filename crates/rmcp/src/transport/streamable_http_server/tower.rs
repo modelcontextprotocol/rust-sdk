@@ -239,6 +239,14 @@ pub struct StreamableHttpServerConfig {
     /// closed by `SessionConfig::keep_alive`.
     pub sse_keep_alive: Option<Duration>,
     /// The retry interval for SSE priming events.
+    ///
+    /// Governs `initialize`, standalone `GET /mcp`, and stateless SSE streams,
+    /// and is forwarded as the per-service default to
+    /// [`SessionManager::create_session_with_defaults`](super::SessionManager::create_session_with_defaults)
+    /// and [`SessionManager::restore_session_with_defaults`](super::SessionManager::restore_session_with_defaults)
+    /// so [`LocalSessionManager`](super::session::local::LocalSessionManager)
+    /// request-wise streams inherit it unless overridden via
+    /// [`SessionConfig::with_sse_retry`](super::session::local::SessionConfig::with_sse_retry).
     pub sse_retry: Option<Duration>,
     /// If true, the server will create a session for each request and keep it alive.
     /// When enabled, SSE priming events are sent to enable client reconnection.
@@ -406,6 +414,9 @@ impl StreamableHttpServerConfig {
         self
     }
 
+    /// Set the retry interval for SSE priming events.
+    ///
+    /// See [`StreamableHttpServerConfig::sse_retry`].
     pub fn with_sse_retry(mut self, duration: Option<Duration>) -> Self {
         self.sse_retry = duration;
         self
@@ -1995,7 +2006,12 @@ where
         // --- Step 4: ask the session manager to allocate an in-memory worker ---
         let transport = match self
             .session_manager
-            .restore_session(session_id.clone())
+            .restore_session_with_defaults(
+                session_id.clone(),
+                super::SessionDefaults {
+                    sse_retry: self.config.sse_retry,
+                },
+            )
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))
         {
@@ -2481,7 +2497,9 @@ where
                     .map_err(internal_error_response("get service"))?;
                 let (session_id, transport) = self
                     .session_manager
-                    .create_session()
+                    .create_session_with_defaults(super::SessionDefaults {
+                        sse_retry: self.config.sse_retry,
+                    })
                     .await
                     .map_err(internal_error_response("create session"))?;
                 // spawn a task to serve the session
