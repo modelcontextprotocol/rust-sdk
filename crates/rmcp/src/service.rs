@@ -709,6 +709,9 @@ pub(crate) struct RequestRegistration<T, N> {
     timed_out: AtomicBool,
     cancel_dropped: AtomicBool,
     retargeted_timeout: AtomicBool,
+    // Set before reclaiming a retargeted timeout's original registration,
+    // so a queued request cannot re-insert it after the removal.
+    original_retired: AtomicBool,
     // Follow the original peer without extending its subscriptions' lifetime
     // when the public handle is retargeted and the original peer shuts down.
     state: Weak<PeerState<T, N>>,
@@ -1017,6 +1020,14 @@ impl<R: ServiceRole> RequestHandle<R> {
             {
                 responses.remove(&self.registration.id);
                 original_closed_waiter = true;
+                if retargeted {
+                    // Publish before removing in-flight tracking below: the
+                    // service loop may not have inserted it yet, and must
+                    // not insert it after this removal (leaked original ID).
+                    self.registration
+                        .original_retired
+                        .store(true, Ordering::Release);
+                }
             }
         }
         let cancel_queued = self
@@ -1358,6 +1369,7 @@ impl<R: ServiceRole> Peer<R> {
             timed_out: AtomicBool::new(false),
             cancel_dropped: AtomicBool::new(false),
             retargeted_timeout: AtomicBool::new(false),
+            original_retired: AtomicBool::new(false),
             state: Arc::downgrade(&self.state),
         });
         let (responder, receiver) = tokio::sync::oneshot::channel();
@@ -1467,7 +1479,7 @@ impl<R: ServiceRole> Peer<R> {
 
     pub(crate) fn try_cancel_request(&self, id: RequestId, reason: Option<String>) {
         if !self.try_send_cancellation(id.clone(), reason, None) {
-            self.state.remove_in_flight(&id);
+            self.state.remove_in_flight_exact(&id);
         }
     }
 
@@ -2031,7 +2043,7 @@ where
                 }
                 Event::SendTaskResult(SendTaskResult::Request { id, result }) => {
                     if let Err(e) = result {
-                        local_responder_pool.remove_in_flight(&id);
+                        local_responder_pool.remove_in_flight_exact(&id);
                         if let Some(responder) = local_responder_pool.lock().remove(&id) {
                             let _ = responder.responder.send(Err(ServiceError::TransportSend(e)));
                         }
@@ -2118,6 +2130,7 @@ where
                     {
                         let mut in_flight = local_responder_pool.lock_in_flight();
                         if !registration.cancel_dropped.load(Ordering::Acquire)
+                            && !registration.original_retired.load(Ordering::Acquire)
                             && (waiter_live
                                 || !registration.retargeted_timeout.load(Ordering::Acquire))
                         {
@@ -2309,7 +2322,7 @@ where
                                         .is_some_and(|pending| pending.is_subscription)
                                         && let Some(pending) = responses.remove(request_id)
                                     {
-                                        local_responder_pool.remove_in_flight(request_id);
+                                        local_responder_pool.remove_in_flight_exact(request_id);
                                         let _ = pending.responder.send(Err(ServiceError::Cancelled {
                                             reason: cancelled.reason.clone(),
                                         }));
@@ -3066,6 +3079,15 @@ mod request_timeout_tests {
                         "swapped: {swap_receivers}"
                     );
                     assert!(peers[1].state.lock().contains_key(&id));
+                    // In-flight tracking follows the responder: reclaimed
+                    // when the original waiter is gone, kept when its
+                    // receiver was transferred to a live waiter.
+                    assert_eq!(
+                        peers[0].state.lock_in_flight().contains(&id),
+                        swap_receivers,
+                        "in-flight swapped: {swap_receivers}"
+                    );
+                    assert!(peers[1].state.lock_in_flight().contains(&id));
                     drop(second);
                     for service in services {
                         service.cancel().await.unwrap();
@@ -3073,6 +3095,24 @@ mod request_timeout_tests {
                 }
             })
             .await;
+    }
+
+    #[tokio::test]
+    async fn failed_string_cancel_does_not_remove_numeric_in_flight() {
+        let (peer, outbound) =
+            Peer::<RoleServer>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        peer.state.lock_in_flight().insert(RequestId::Number(0));
+        // Closing the outbound channel makes the cancellation fail to queue,
+        // exercising the cleanup path in try_cancel_request.
+        drop(outbound);
+        peer.try_cancel_request(
+            RequestId::String("0".to_owned().into()),
+            Some("test".to_owned()),
+        );
+        assert!(
+            peer.state.lock_in_flight().contains(&RequestId::Number(0)),
+            "string cancel removed numeric request 0 from in-flight tracking"
+        );
     }
 
     #[tokio::test(start_paused = true)]
