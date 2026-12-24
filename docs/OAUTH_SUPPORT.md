@@ -177,8 +177,8 @@ let mut oauth_state = OAuthState::new(&server_url, None).await?;
 oauth_state.set_expected_issuer("https://auth.example.com")?;
 ```
 
-`start_authorization`, `set_credentials` and `authenticate_client_credentials`
-then return `AuthError::AuthorizationServerMismatch` when the discovered
+`start_authorization`, `set_credentials`, `set_stored_credentials` and
+`authenticate_client_credentials` then return `AuthError::AuthorizationServerMismatch` when the discovered
 metadata names another issuer, and `AuthError::AuthorizationServerMissingIssuer`
 when it names none, as the legacy fallback does. The state stays
 `Unauthorized`: no client is registered and no token request is made.
@@ -543,7 +543,7 @@ Use the concrete scopes your provider returned in the token response, not the on
 
 ## Stored credentials
 
-Saved credentials record the authorization server they came from in `StoredCredentials::issuer`: its `issuer`, or its token endpoint when its metadata has no `issuer`. The SDK records it on every save.
+Saved credentials record the authorization server they came from in `StoredCredentials::issuer`: its `issuer`, or its token endpoint when its metadata has no `issuer`. The SDK records it on every save. `OAuthState::set_credentials` can only record the server discovery finds when it is called.
 
 `initialize_from_store` restores tokens, and a refresh uses them, only when the recorded server is the one the client is configured for. Otherwise `initialize_from_store` returns `false` and a refresh returns `AuthError::AuthorizationRequired`, so the application needs to start a new authorization.
 
@@ -552,6 +552,7 @@ Saved credentials record the authorization server they came from in `StoredCrede
 **Behaviour change:** earlier releases accepted credentials with no recorded issuer. Credentials saved that way now need one re-authorization. The credentials saved after it record their authorization server.
 
 - A custom `CredentialStore` needs to persist `issuer`. Serializing the whole `StoredCredentials` does this.
+- To keep tokens outside a `CredentialStore`, save the `StoredCredentials` from `OAuthState::get_stored_credentials` and pass them to `OAuthState::set_stored_credentials` later. It returns `AuthError::AuthorizationServerMismatch` when discovery finds another server, and `AuthError::AuthorizationRequired` when no server is recorded.
 - Credentials you build yourself, for example to import tokens, need `with_issuer`:
 
 ```rust ignore
