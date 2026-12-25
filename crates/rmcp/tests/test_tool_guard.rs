@@ -360,8 +360,8 @@ fn guard_that_does_not_fit_the_tool_is_an_error() {
         "tool `invoice` has no argument `client`"
     );
     assert_eq!(
-        message("invoice", ToolGuard::new().expose(["amont"])),
-        "tool `invoice` has no result field `amont`"
+        message("invoice", ToolGuard::new().expose(["missing"])),
+        "tool `invoice` has no result field `missing`"
     );
     assert_eq!(
         message("text", ToolGuard::new().closed_input()),
