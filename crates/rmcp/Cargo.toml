@@ -436,6 +436,15 @@ required-features = [
 path = "tests/test_streamable_http_initialize_error.rs"
 
 [[test]]
+name = "test_streamable_http_initialize_named_sse_event"
+required-features = [
+  "client",
+  "transport-streamable-http-client",
+  "transport-streamable-http-client-reqwest",
+]
+path = "tests/test_streamable_http_initialize_named_sse_event.rs"
+
+[[test]]
 name = "test_streamable_http_call_auth_challenge"
 required-features = [
   "client",
