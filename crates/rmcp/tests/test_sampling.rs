@@ -2,12 +2,17 @@
 #![allow(deprecated)]
 mod common;
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
 use anyhow::Result;
 use common::handlers::{TestClientHandler, TestServer};
 use rmcp::{
-    ServiceExt,
+    ClientHandler, ErrorData, RoleClient, ServiceExt,
     model::*,
-    service::{RequestContext, Service},
+    service::{RequestContext, Service, ServiceError},
 };
 use rstest::rstest;
 
@@ -741,4 +746,99 @@ async fn test_create_message_result_validate_accepts_assistant_role() {
     .with_stop_reason(CreateMessageResult::STOP_REASON_END_TURN);
 
     assert!(result.validate().is_ok());
+}
+
+/// Declares `sampling`, with or without `sampling.tools`, and counts handler calls.
+#[derive(Clone, Default)]
+struct SamplingClient {
+    tools: bool,
+    calls: Arc<AtomicUsize>,
+}
+
+impl ClientHandler for SamplingClient {
+    fn get_info(&self) -> ClientConfig {
+        let mut capabilities = ClientCapabilities::builder().enable_sampling();
+        if self.tools {
+            capabilities = capabilities.enable_sampling_tools();
+        }
+        ClientConfig::new(capabilities.build(), Implementation::default())
+            .with_protocol_version(ProtocolVersion::V_2025_11_25)
+    }
+
+    async fn create_message(
+        &self,
+        _params: CreateMessageRequestParams,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<CreateMessageResult, ErrorData> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(CreateMessageResult::new(
+            SamplingMessage::assistant_text("ok"),
+            "test-model".to_string(),
+        ))
+    }
+}
+
+/// Sends through `send_request`, which skips the capability check that
+/// `Peer::create_message` does on the server side.
+async fn send_sampling(
+    client: SamplingClient,
+    params: CreateMessageRequestParams,
+) -> Result<Result<ClientResult, ServiceError>> {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server = tokio::spawn(TestServer::new().serve(server_transport));
+    let client = client.serve(client_transport).await?;
+    let server = server.await??;
+
+    let request = ServerRequest::CreateMessageRequest(CreateMessageRequest::new(params));
+    let result = server.peer().send_request(request).await;
+
+    client.cancel().await?;
+    server.cancel().await?;
+    Ok(result)
+}
+
+fn plain_params() -> CreateMessageRequestParams {
+    CreateMessageRequestParams::new(vec![SamplingMessage::user_text("Hello")], 16)
+}
+
+fn tool_params() -> [CreateMessageRequestParams; 2] {
+    let tool = Tool::new("lookup", "Looks something up", JsonObject::new());
+    [
+        plain_params().with_tools(vec![tool]),
+        plain_params().with_tool_choice(ToolChoice::auto()),
+    ]
+}
+
+#[tokio::test]
+async fn test_tool_sampling_without_tools_capability_is_rejected() -> Result<()> {
+    let client = SamplingClient::default();
+
+    for params in tool_params() {
+        let result = send_sampling(client.clone(), params).await?;
+        let Err(ServiceError::McpError(error)) = result else {
+            panic!("expected an MCP error, got {result:?}");
+        };
+        assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+    }
+    assert_eq!(client.calls.load(Ordering::SeqCst), 0);
+
+    send_sampling(client.clone(), plain_params()).await??;
+    assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_tool_sampling_with_tools_capability_reaches_handler() -> Result<()> {
+    let client = SamplingClient {
+        tools: true,
+        ..Default::default()
+    };
+
+    for params in tool_params() {
+        send_sampling(client.clone(), params).await??;
+    }
+    assert_eq!(client.calls.load(Ordering::SeqCst), 2);
+
+    Ok(())
 }
