@@ -18,7 +18,9 @@ use rmcp::{
     events::{
         client::{EventUpdate, EventsClient, SubscriptionOptions},
         server::{CheckQuery, CheckedBatch, Descriptor, EventsServer, Replacement},
-        wire::{DeliveryMode, EventDescriptor, EventOccurrence, EventsError, PollParams},
+        wire::{
+            DeliveryMode, EventDescriptor, EventOccurrence, EventsError, PollParams, PollResult,
+        },
     },
     model::{
         ClientConfig, ClientRequest, CustomRequest, CustomResult, ErrorCode, GetMeta, JsonObject,
@@ -1732,6 +1734,91 @@ events_test!(
         client.cancel().await.unwrap();
     }
 );
+
+async fn poll_during_catalog_change(
+    change: impl FnOnce(&EventsServer),
+) -> Result<PollResult, EventsError> {
+    let runtime = EventsServer::new();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    runtime
+        .register_check(
+            raw_descriptor(
+                "a",
+                DeliveryMode::Poll,
+                JsonObject::new(),
+                JsonObject::new(),
+            ),
+            {
+                let (entered, resume) = (entered.clone(), resume.clone());
+                move |_, _, _| {
+                    let (entered, resume) = (entered.clone(), resume.clone());
+                    async move {
+                        entered.notify_one();
+                        resume.notified().await;
+                        let mut batch = CheckedBatch::new("stale");
+                        batch.events.push(EventOccurrence::new(
+                            "old",
+                            "a",
+                            "2026-07-28T00:00:00Z",
+                            JsonObject::new(),
+                        ));
+                        Ok(batch)
+                    }
+                }
+            },
+        )
+        .unwrap();
+    let client = exchange(
+        App {
+            events: Some(runtime.clone()),
+            ..App::default()
+        },
+        modern(),
+    )
+    .await;
+    let events = EventsClient::new(client.peer().clone());
+    let mut poll = PollParams::new("a");
+    poll.cursor = Some("previous".into());
+    let (result, ()) = tokio::join!(events.poll(poll), async {
+        entered.notified().await;
+        change(&runtime);
+        resume.notify_one();
+    });
+    client.cancel().await.unwrap();
+    result
+}
+
+events_test!(poll_discards_check_after_breaking_replacement, {
+    let error = poll_during_catalog_change(|runtime| {
+        runtime
+            .replace(
+                raw_descriptor(
+                    "a",
+                    DeliveryMode::Poll,
+                    JsonObject::new(),
+                    object(json!({"required": ["newField"]})),
+                ),
+                Replacement::Breaking,
+            )
+            .unwrap();
+    })
+    .await
+    .expect_err("poll returned a batch from before a breaking replacement");
+    assert!(matches!(
+        error,
+        EventsError::Unsupported {
+            feature, reason: Some(reason), ..
+        } if feature == "payloadSchema" && reason == "schema_changed"
+    ));
+});
+
+events_test!(poll_discards_check_after_removal, {
+    let error = poll_during_catalog_change(|runtime| runtime.remove("a").unwrap())
+        .await
+        .expect_err("poll returned a batch from before removal");
+    assert!(matches!(error, EventsError::NotFound { kind: Some(kind) } if kind == "event"));
+});
 
 events_test!(check_byte_cut_and_age_floor_including_large_unsigned_age, {
     let runtime = EventsServer::new();

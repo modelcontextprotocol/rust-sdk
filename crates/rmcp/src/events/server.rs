@@ -571,7 +571,7 @@ impl EventsServer {
             max_events,
             max_bytes: MAX_BATCH_BYTES,
         };
-        let (current, read) = {
+        let (current, registration, generation, read) = {
             let mut state = self.0.state();
             let entry = state.entries.get_mut(&params.name).ok_or_else(not_found)?;
             let read = match &mut entry.source {
@@ -583,7 +583,12 @@ impl EventsServer {
                     &query,
                 )),
             };
-            (entry.descriptor.clone(), read)
+            (
+                entry.descriptor.clone(),
+                entry.registration,
+                entry.generation,
+                read,
+            )
         };
         if !Shared::ptr_eq(&current, &descriptor) {
             (current.validate_arguments)(&args)?;
@@ -595,8 +600,13 @@ impl EventsServer {
             Read::Check(check) => check,
             Read::Emit(page) => return Ok(page.finish(&context, &args, &current, false)),
         };
-        let batch = check(context, args, query.clone()).await?;
-        checked_result(batch, &query, false)
+        let result = check(context, args, query.clone())
+            .await
+            .and_then(|batch| checked_result(batch, &query, false));
+        let state = self.0.state();
+        let entry = state.entries.get(&params.name).ok_or_else(not_found)?;
+        ensure_current(entry, registration, generation)?;
+        result
     }
 }
 
