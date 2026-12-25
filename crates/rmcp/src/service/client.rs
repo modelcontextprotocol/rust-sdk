@@ -17,33 +17,36 @@ use thiserror::Error;
 use super::*;
 use crate::{
     model::{
-        ArgumentInfo, CacheScope, CallToolRequest, CallToolRequestParams, CallToolResponse,
-        CallToolResult, CancelTaskParams, CancelTaskRequest, CancelledNotification,
-        CancelledNotificationParam, ClientConfig, ClientJsonRpcMessage, ClientNotification,
-        ClientRequest, ClientResult, CompleteRequest, CompleteRequestParams, CompleteResult,
-        CompletionContext, CompletionInfo, ConstString, CreateMessageRequestMethod,
-        DEFAULT_LIST_ALL_MAX_PAGES, DEFAULT_MRTR_MAX_ROUNDS, DiscoverRequest,
+        ArgumentInfo, CacheScope, CallToolRequest, CallToolRequestMethod, CallToolRequestParams,
+        CallToolResponse, CallToolResult, CancelTaskMethod, CancelTaskParams, CancelTaskRequest,
+        CancelledNotification, CancelledNotificationParam, ClientConfig, ClientJsonRpcMessage,
+        ClientNotification, ClientRequest, ClientResult, CompleteRequest, CompleteRequestParams,
+        CompleteResult, CompletionContext, CompletionInfo, ConstString, CreateMessageRequestMethod,
+        CreateTaskResult, DEFAULT_LIST_ALL_MAX_PAGES, DEFAULT_MRTR_MAX_ROUNDS, DiscoverRequest,
         DiscoverRequestMethod, DiscoverRequestParams, DiscoverResult,
-        ElicitationCreateRequestMethod, ErrorCode, ErrorData, GetExtensions, GetMeta,
-        GetPromptRequest, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
-        GetSkillRequest, GetSkillRequestMethod, GetSkillRequestParams, GetSkillResult,
-        GetTaskParams, GetTaskRequest, GetTaskResult, InitializeRequest, InitializeRequestParams,
-        InitializeResult, InitializeResultMethod, InitializedNotification, InputRequest,
-        InputRequiredResult, InputResponses, JsonRpcResponse, ListPromptsRequest,
-        ListPromptsRequestMethod, ListPromptsResult, ListResourceTemplatesRequest,
-        ListResourceTemplatesRequestMethod, ListResourceTemplatesResult, ListResourcesRequest,
-        ListResourcesRequestMethod, ListResourcesResult, ListRootsRequestMethod, ListSkillsRequest,
-        ListSkillsRequestMethod, ListSkillsResult, ListToolsRequest, ListToolsRequestMethod,
-        ListToolsResult, MetaObject, NumberOrString, PaginatedRequestParams, PaginatedResult,
-        PingRequestMethod, ProgressNotification, ProgressNotificationParam, ProtocolVersion,
+        ElicitationCreateRequestMethod, EmptyResult, ErrorCode, ErrorData, GetExtensions, GetMeta,
+        GetPromptRequest, GetPromptRequestMethod, GetPromptRequestParams, GetPromptResponse,
+        GetPromptResult, GetSkillRequest, GetSkillRequestMethod, GetSkillRequestParams,
+        GetSkillResult, GetTaskMethod, GetTaskParams, GetTaskRequest, GetTaskResult,
+        InitializeRequest, InitializeRequestParams, InitializeResult, InitializeResultMethod,
+        InitializedNotification, InputRequest, InputRequiredResult, InputResponses,
+        JsonRpcResponse, ListPromptsRequest, ListPromptsRequestMethod, ListPromptsResult,
+        ListResourceTemplatesRequest, ListResourceTemplatesRequestMethod,
+        ListResourceTemplatesResult, ListResourcesRequest, ListResourcesRequestMethod,
+        ListResourcesResult, ListRootsRequestMethod, ListSkillsRequest, ListSkillsRequestMethod,
+        ListSkillsResult, ListToolsRequest, ListToolsRequestMethod, ListToolsResult, MetaObject,
+        NumberOrString, PaginatedRequestParams, PaginatedResult, PingRequestMethod,
+        ProgressNotification, ProgressNotificationParam, ProtocolVersion,
         ReadResourceDirectoryRequest, ReadResourceDirectoryRequestMethod,
         ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult, ReadResourceRequest,
-        ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Reference, RequestId,
-        RequestMetaObject, RootsListChangedNotification, ServerJsonRpcMessage, ServerNotification,
-        ServerPeerInfo, ServerRequest, ServerResult, SetLevelRequest, SetLevelRequestParams,
-        SubscribeRequest, SubscribeRequestParams, SubscriptionFilter, SubscriptionsListenRequest,
-        SubscriptionsListenRequestParams, SubscriptionsListenResult, UnsubscribeRequest,
-        UnsubscribeRequestParams, UpdateTaskParams, UpdateTaskRequest,
+        ReadResourceRequestMethod, ReadResourceRequestParams, ReadResourceResponse,
+        ReadResourceResult, Reference, RequestId, RequestMetaObject, ResultType,
+        RootsListChangedNotification, ServerJsonRpcMessage, ServerNotification, ServerPeerInfo,
+        ServerRequest, ServerResult, SetLevelRequest, SetLevelRequestParams, SubscribeRequest,
+        SubscribeRequestParams, SubscriptionFilter, SubscriptionsListenRequest,
+        SubscriptionsListenRequestMethod, SubscriptionsListenRequestParams,
+        SubscriptionsListenResult, TaskAckResult, UnsubscribeRequest, UnsubscribeRequestParams,
+        UpdateTaskMethod, UpdateTaskParams, UpdateTaskRequest,
     },
     transport::DynamicTransportError,
 };
@@ -80,10 +83,41 @@ fn unexpected_typed_result<T: DeserializeOwned>(
     }
 }
 
+fn custom_result_type(result: &ServerResult) -> Option<&str> {
+    let ServerResult::CustomResult(custom) = result else {
+        return None;
+    };
+    custom
+        .0
+        .get("resultType")
+        .and_then(serde_json::Value::as_str)
+}
+
+fn unexpected_mrtr_result<T: DeserializeOwned>(
+    method: &'static str,
+    result: ServerResult,
+) -> ServiceError {
+    if custom_result_type(&result) == Some(ResultType::INPUT_REQUIRED.as_str()) {
+        unexpected_typed_result::<InputRequiredResult>(method, result)
+    } else {
+        unexpected_typed_result::<T>(method, result)
+    }
+}
+
+fn unexpected_call_tool_result(result: ServerResult) -> ServiceError {
+    if custom_result_type(&result) == Some(ResultType::TASK.as_str()) {
+        unexpected_typed_result::<CreateTaskResult>(CallToolRequestMethod::VALUE, result)
+    } else {
+        unexpected_mrtr_result::<CallToolResult>(CallToolRequestMethod::VALUE, result)
+    }
+}
+
 /// Recovers a `tools/call` reply that omits `content`, which the untagged
 /// [`ServerResult`] decodes as one of these other variants.
-fn contentless_call_tool_result(result: ServerResult) -> Option<CallToolResult> {
-    #[derive(serde::Deserialize)]
+fn contentless_call_tool_result(result: &ServerResult) -> Option<CallToolResult> {
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct MetaOnly {
         #[serde(rename = "_meta")]
@@ -92,9 +126,9 @@ fn contentless_call_tool_result(result: ServerResult) -> Option<CallToolResult> 
 
     let (result_type, meta) = match result {
         ServerResult::EmptyResult(_) => (None, None),
-        ServerResult::TaskAckResult(ack) => (Some(ack.result_type), ack.meta),
+        ServerResult::TaskAckResult(ack) => (Some(ack.result_type.clone()), ack.meta.clone()),
         ServerResult::CustomResult(custom) => {
-            let MetaOnly { meta } = serde_json::from_value(custom.0).ok()?;
+            let MetaOnly { meta } = MetaOnly::deserialize(&custom.0).ok()?;
             (None, Some(meta))
         }
         _ => return None,
@@ -109,7 +143,7 @@ fn contentless_call_tool_result(result: ServerResult) -> Option<CallToolResult> 
 /// Whether `result` is a spec `EmptyResult`. One may carry `_meta` or
 /// `resultType`, and then decodes as the same variants a contentless
 /// `tools/call` reply does.
-fn is_empty_result(result: ServerResult) -> bool {
+fn is_empty_result(result: &ServerResult) -> bool {
     contentless_call_tool_result(result).is_some()
 }
 
@@ -813,7 +847,10 @@ impl Subscription {
         };
         let ServerResult::SubscriptionsListenResult(result) = response else {
             self.finish(SubscriptionEnd::Abrupt);
-            return Err(ServiceError::UnexpectedResponse);
+            return Err(unexpected_typed_result::<SubscriptionsListenResult>(
+                SubscriptionsListenRequestMethod::VALUE,
+                response,
+            ));
         };
         if !result.result_type.is_complete()
             || result.meta.subscription_id().as_ref() != Some(&self.id)
@@ -1405,63 +1442,71 @@ macro_rules! method {
     ($(#[$meta:meta])* peer_req $method:ident $Req:ident() => $Resp: ident ) => {
         $(#[$meta])*
         pub async fn $method(&self) -> Result<$Resp, ServiceError> {
+            let request = $Req {
+                method: Default::default(),
+            };
+            let method = request.method.as_str();
             let result = self
-                .send_request_cancel_on_drop(ClientRequest::$Req($Req {
-                    method: Default::default(),
-                }))
+                .send_request_cancel_on_drop(ClientRequest::$Req(request))
                 .await?;
             match result {
                 ServerResult::$Resp(result) => Ok(result),
-                _ => Err(ServiceError::UnexpectedResponse),
+                result => Err(unexpected_typed_result::<$Resp>(method, result)),
             }
         }
     };
     ($(#[$meta:meta])* peer_req $method:ident $Req:ident($Param: ident) => $Resp: ident ) => {
         $(#[$meta])*
         pub async fn $method(&self, params: $Param) -> Result<$Resp, ServiceError> {
+            let request = $Req {
+                method: Default::default(),
+                params,
+                extensions: Default::default(),
+            };
+            let method = request.method.as_str();
             let result = self
-                .send_request_cancel_on_drop(ClientRequest::$Req($Req {
-                    method: Default::default(),
-                    params,
-                    extensions: Default::default(),
-                }))
+                .send_request_cancel_on_drop(ClientRequest::$Req(request))
                 .await?;
             match result {
                 ServerResult::$Resp(result) => Ok(result),
-                _ => Err(ServiceError::UnexpectedResponse),
+                result => Err(unexpected_typed_result::<$Resp>(method, result)),
             }
         }
     };
     ($(#[$meta:meta])* peer_req $method:ident $Req:ident($Param: ident)? => $Resp: ident ) => {
         $(#[$meta])*
         pub async fn $method(&self, params: Option<$Param>) -> Result<$Resp, ServiceError> {
+            let request = $Req {
+                method: Default::default(),
+                params,
+                extensions: Default::default(),
+            };
+            let method = request.method.as_str();
             let result = self
-                .send_request_cancel_on_drop(ClientRequest::$Req($Req {
-                    method: Default::default(),
-                    params,
-                    extensions: Default::default(),
-                }))
+                .send_request_cancel_on_drop(ClientRequest::$Req(request))
                 .await?;
             match result {
                 ServerResult::$Resp(result) => Ok(result),
-                _ => Err(ServiceError::UnexpectedResponse),
+                result => Err(unexpected_typed_result::<$Resp>(method, result)),
             }
         }
     };
     ($(#[$meta:meta])* peer_req $method:ident $Req:ident($Param: ident)) => {
         $(#[$meta])*
         pub async fn $method(&self, params: $Param) -> Result<(), ServiceError> {
+            let request = $Req {
+                method: Default::default(),
+                params,
+                extensions: Default::default(),
+            };
+            let method = request.method.as_str();
             let result = self
-                .send_request_cancel_on_drop(ClientRequest::$Req($Req {
-                    method: Default::default(),
-                    params,
-                    extensions: Default::default(),
-                }))
+                .send_request_cancel_on_drop(ClientRequest::$Req(request))
                 .await?;
-            if is_empty_result(result) {
+            if is_empty_result(&result) {
                 Ok(())
             } else {
-                Err(ServiceError::UnexpectedResponse)
+                Err(unexpected_typed_result::<EmptyResult>(method, result))
             }
         }
     };
@@ -1631,7 +1676,10 @@ impl Peer<RoleClient> {
                 .await;
                 Ok(result)
             }
-            _ => Err(ServiceError::UnexpectedResponse),
+            result => Err(unexpected_typed_result::<DiscoverResult>(
+                DiscoverRequestMethod::VALUE,
+                result,
+            )),
         }
     }
 
@@ -1721,9 +1769,9 @@ impl Peer<RoleClient> {
             }
             // SEP-2663 Tasks extension: the server materialized a task.
             ServerResult::CreateTaskResult(result) => Ok(CallToolResponse::Task(result)),
-            other => contentless_call_tool_result(other)
+            other => contentless_call_tool_result(&other)
                 .map(CallToolResponse::Complete)
-                .ok_or(ServiceError::UnexpectedResponse),
+                .ok_or_else(|| unexpected_call_tool_result(other)),
         }
     }
 
@@ -1734,7 +1782,10 @@ impl Peer<RoleClient> {
             .await?;
         match result {
             ServerResult::GetTaskResult(result) => Ok(result),
-            _ => Err(ServiceError::UnexpectedResponse),
+            result => Err(unexpected_typed_result::<GetTaskResult>(
+                GetTaskMethod::VALUE,
+                result,
+            )),
         }
     }
 
@@ -1746,10 +1797,13 @@ impl Peer<RoleClient> {
                 params,
             )))
             .await?;
-        if is_empty_result(result) {
+        if is_empty_result(&result) {
             Ok(())
         } else {
-            Err(ServiceError::UnexpectedResponse)
+            Err(unexpected_typed_result::<TaskAckResult>(
+                UpdateTaskMethod::VALUE,
+                result,
+            ))
         }
     }
 
@@ -1761,10 +1815,13 @@ impl Peer<RoleClient> {
                 params,
             )))
             .await?;
-        if is_empty_result(result) {
+        if is_empty_result(&result) {
             Ok(())
         } else {
-            Err(ServiceError::UnexpectedResponse)
+            Err(unexpected_typed_result::<TaskAckResult>(
+                CancelTaskMethod::VALUE,
+                result,
+            ))
         }
     }
 
@@ -1797,7 +1854,10 @@ impl Peer<RoleClient> {
             .await?;
         match result {
             ServerResult::ListSkillsResult(result) => Ok(result),
-            _ => Err(ServiceError::UnexpectedResponse),
+            result => Err(unexpected_typed_result::<ListSkillsResult>(
+                ListSkillsRequestMethod::VALUE,
+                result,
+            )),
         }
     }
 
@@ -1825,7 +1885,10 @@ impl Peer<RoleClient> {
             .await?;
         match result {
             ServerResult::GetSkillResult(result) => Ok(result),
-            _ => Err(ServiceError::UnexpectedResponse),
+            result => Err(unexpected_typed_result::<GetSkillResult>(
+                GetSkillRequestMethod::VALUE,
+                result,
+            )),
         }
     }
 
@@ -1853,7 +1916,10 @@ impl Peer<RoleClient> {
             .await?;
         match result {
             ServerResult::ListResourcesResult(result) => Ok(result),
-            _ => Err(ServiceError::UnexpectedResponse),
+            result => Err(unexpected_typed_result::<ListResourcesResult>(
+                ReadResourceDirectoryRequestMethod::VALUE,
+                result,
+            )),
         }
     }
 
@@ -1875,7 +1941,10 @@ impl Peer<RoleClient> {
             ServerResult::InputRequiredResult(result) => {
                 Ok(GetPromptResponse::InputRequired(result))
             }
-            _ => Err(ServiceError::UnexpectedResponse),
+            result => Err(unexpected_mrtr_result::<GetPromptResult>(
+                GetPromptRequestMethod::VALUE,
+                result,
+            )),
         }
     }
 
@@ -1927,7 +1996,10 @@ impl Peer<RoleClient> {
             ServerResult::InputRequiredResult(result) => {
                 Ok(ReadResourceResponse::InputRequired(result))
             }
-            _ => Err(ServiceError::UnexpectedResponse),
+            result => Err(unexpected_mrtr_result::<ReadResourceResult>(
+                ReadResourceRequestMethod::VALUE,
+                result,
+            )),
         }
     }
 
@@ -1939,7 +2011,16 @@ impl Peer<RoleClient> {
         )]
         peer_req set_level SetLevelRequest(SetLevelRequestParams)
     );
-    method!(peer_req get_prompt GetPromptRequest(GetPromptRequestParams) => GetPromptResult);
+    /// Send one `prompts/get` request, treating MRTR replies as unexpected.
+    pub async fn get_prompt(
+        &self,
+        params: GetPromptRequestParams,
+    ) -> Result<GetPromptResult, ServiceError> {
+        match self.get_prompt_once(params).await? {
+            GetPromptResponse::Complete(result) => Ok(result),
+            GetPromptResponse::InputRequired(_) => Err(ServiceError::UnexpectedResponse),
+        }
+    }
     method!(
         #[deprecated(
             note = "resources/subscribe is legacy-only; use Peer::listen for protocol version 2026-07-28"
