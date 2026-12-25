@@ -124,10 +124,12 @@
 //! [`ToolRouter`] implements [`Add`][std::ops::Add], you can add two tool routers into final
 //! router as showed in [the documentation of `tool_router`][crate::tool_router].
 
+mod guard;
 mod tool_traits;
 
 use std::{borrow::Cow, sync::Arc};
 
+pub use guard::{ToolGuard, ToolGuardError};
 use schemars::JsonSchema;
 pub use tool_traits::{AsyncTool, SyncTool, ToolBase};
 
