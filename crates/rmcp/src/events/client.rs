@@ -112,13 +112,10 @@ impl EventsClient {
 
     async fn request(&self, request: CustomRequest) -> Result<ServerResult, EventsError> {
         self.peer
-            .send_request_with_option(
+            .send_request_with_option_cancel_on_drop(
                 ClientRequest::CustomRequest(request),
                 PeerRequestOptions::with_timeout(REQUEST_BUDGET),
             )
-            .await
-            .map_err(from_service)?
-            .await_response()
             .await
             .map_err(from_service)
     }

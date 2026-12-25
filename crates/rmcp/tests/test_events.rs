@@ -1935,3 +1935,44 @@ events_test!(cancellation_drops_an_in_flight_check, {
     stopped.notified().await;
     client.cancel().await.unwrap();
 });
+
+events_test!(dropping_managed_poll_cancels_the_in_flight_check, {
+    let runtime = EventsServer::new();
+    let (entered, mut entered_rx) = tokio::sync::mpsc::channel(1);
+    runtime
+        .register_check(descriptor("a"), move |ctx, _, _| {
+            let entered = entered.clone();
+            async move {
+                let (_alive, stopped) = tokio::sync::oneshot::channel::<()>();
+                entered.send((ctx.ct, stopped)).await.unwrap();
+                pending().await
+            }
+        })
+        .unwrap();
+    let client = exchange(
+        App {
+            events: Some(runtime),
+            ..App::default()
+        },
+        modern(),
+    )
+    .await;
+    let events = EventsClient::new(client.peer().clone());
+    let mut subscription = events
+        .subscribe("a", None, SubscriptionOptions::default())
+        .await
+        .unwrap();
+    let (token, stopped) = tokio::select! {
+        entered = entered_rx.recv() => entered.unwrap(),
+        update = subscription.next() => panic!("unexpected poll update: {update:?}"),
+    };
+    drop(subscription);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), stopped)
+            .await
+            .expect("dropping the subscription did not stop the server check")
+            .is_err()
+    );
+    assert!(token.is_cancelled());
+    client.cancel().await.unwrap();
+});

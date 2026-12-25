@@ -1698,9 +1698,16 @@ impl Peer<RoleClient> {
         &self,
         request: ClientRequest,
     ) -> Result<ServerResult, ServiceError> {
-        let handle = self
-            .send_request_with_option(request, PeerRequestOptions::no_options())
-            .await?;
+        self.send_request_with_option_cancel_on_drop(request, PeerRequestOptions::no_options())
+            .await
+    }
+
+    pub(crate) async fn send_request_with_option_cancel_on_drop(
+        &self,
+        request: ClientRequest,
+        options: PeerRequestOptions,
+    ) -> Result<ServerResult, ServiceError> {
+        let handle = self.send_request_with_option(request, options).await?;
         let mut guard = AbandonedRequestGuard::new(self, handle.id.clone());
         let result = handle.await_response().await;
         guard.disarm();
