@@ -9,6 +9,8 @@
 // mirroring `server_side_http`.
 #![allow(dead_code)]
 
+use std::borrow::Cow;
+
 use serde_json::Value;
 
 use super::http_header::{
@@ -30,8 +32,8 @@ const NAME_FROM_URI: &[&str] = &[
 /// instance holding the task's state.
 const NAME_FROM_TASK_ID: &[&str] = &["tasks/get", "tasks/update", "tasks/cancel"];
 
-/// Returns the `Mcp-Name` value for a request, if the method carries one.
-fn extract_name(method: &str, params: Option<&Value>) -> Option<String> {
+/// Returns the `Mcp-Name` value for a request as a borrowed `&str`, if the method carries one.
+pub(crate) fn extract_name_ref<'a>(method: &str, params: Option<&'a Value>) -> Option<&'a str> {
     let params = params?;
     let key = if NAME_FROM_NAME.contains(&method) {
         "name"
@@ -42,15 +44,21 @@ fn extract_name(method: &str, params: Option<&Value>) -> Option<String> {
     } else {
         return None;
     };
-    params.get(key)?.as_str().map(str::to_owned)
+    params.get(key)?.as_str()
+}
+
+/// Returns the `Mcp-Name` value for a request, if the method carries one.
+fn extract_name(method: &str, params: Option<&Value>) -> Option<String> {
+    extract_name_ref(method, params).map(str::to_owned)
 }
 
 /// Converts a JSON primitive to its SEP-2243 string form. Non-primitives yield `None`.
-fn primitive_to_string(value: &Value) -> Option<String> {
+fn primitive_to_str(value: &Value) -> Option<Cow<'_, str>> {
     match value {
-        Value::String(s) => Some(s.clone()),
-        Value::Bool(b) => Some(b.to_string()),
-        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) => Some(Cow::Borrowed(s.as_str())),
+        Value::Bool(true) => Some(Cow::Borrowed("true")),
+        Value::Bool(false) => Some(Cow::Borrowed("false")),
+        Value::Number(n) => Some(Cow::Owned(n.to_string())),
         _ => None,
     }
 }
@@ -171,6 +179,13 @@ fn value_at<'a>(arguments: &'a Value, path: &[&str]) -> Option<&'a Value> {
     path.iter().try_fold(arguments, |value, key| value.get(key))
 }
 
+/// The instance value at `path` in a JSON object `arguments`, if every step is present.
+fn value_at_object<'a>(arguments: &'a JsonObject, path: &[&str]) -> Option<&'a Value> {
+    let (&first, rest) = path.split_first()?;
+    let value = arguments.get(first)?;
+    value_at(value, rest)
+}
+
 /// Validates the `x-mcp-header` annotations in a tool input schema.
 ///
 /// Annotations must be non-empty RFC 9110 tokens, case-insensitively unique,
@@ -271,7 +286,7 @@ fn encode_header_value(value: &str) -> String {
 
 /// Reverses [`encode_header_value`]. Returns `None` if the sentinel wraps invalid Base64/UTF-8.
 #[cfg(feature = "server-side-http")]
-fn decode_header_value(value: &str) -> Option<String> {
+fn decode_header_value(value: &str) -> Option<Cow<'_, str>> {
     use base64::{Engine, prelude::BASE64_STANDARD};
     match value
         .strip_prefix(BASE64_HEADER_PREFIX)
@@ -279,9 +294,9 @@ fn decode_header_value(value: &str) -> Option<String> {
     {
         Some(inner) => {
             let bytes = BASE64_STANDARD.decode(inner).ok()?;
-            String::from_utf8(bytes).ok()
+            String::from_utf8(bytes).ok().map(Cow::Owned)
         }
-        None => Some(value.to_owned()),
+        None => Some(Cow::Borrowed(value)),
     }
 }
 
@@ -324,13 +339,98 @@ pub(crate) fn standard_request_headers(
             let Some(arg) = value_at(arguments, &path) else {
                 continue;
             };
-            let Some(encoded) = primitive_to_string(arg).map(|s| encode_header_value(&s)) else {
+            let Some(encoded) = primitive_to_str(arg).map(|s| encode_header_value(&s)) else {
                 continue;
             };
             push(&format!("{HEADER_MCP_PARAM_PREFIX}{header}"), &encoded);
         }
     }
     out
+}
+
+/// Validates incoming SEP-2243 headers against already-parsed message fields
+/// without serializing the message back into a `serde_json::Value` DOM.
+///
+/// Returns `Err(reason)` when a required header is missing or its value does not
+/// match the body; the caller maps this to a JSON-RPC `-32020` error (HTTP 400).
+#[cfg(feature = "server-side-http")]
+pub(crate) fn validate_parsed_request_headers(
+    headers: &http::HeaderMap,
+    method: &str,
+    is_notification: bool,
+    expected_name: Option<&str>,
+    tool_arguments: Option<&JsonObject>,
+    tool_schema: Option<&JsonObject>,
+) -> Result<(), String> {
+    match header_str(headers, HEADER_MCP_METHOD)? {
+        None if is_notification => {}
+        None => return Err("missing required Mcp-Method header".to_owned()),
+        Some(value) if value != method => {
+            return Err(format!(
+                "Mcp-Method header `{value}` does not match body method `{method}`"
+            ));
+        }
+        Some(_) => {}
+    }
+    if is_notification {
+        return Ok(());
+    }
+
+    if let Some(expected) = expected_name {
+        match header_str(headers, HEADER_MCP_NAME)? {
+            None => return Err(format!("missing required Mcp-Name header for `{method}`")),
+            Some(raw) => {
+                let decoded = decode_header_value(raw)
+                    .ok_or_else(|| "Mcp-Name header is not valid Base64".to_owned())?;
+                if decoded.as_ref() != expected {
+                    return Err(format!(
+                        "Mcp-Name header `{decoded}` does not match body value `{expected}`"
+                    ));
+                }
+            }
+        }
+    }
+
+    if method == "tools/call"
+        && let Some(schema) = tool_schema
+    {
+        for (path, header, prop_schema) in param_header_annotations(schema) {
+            let prop = path.join(".");
+            let is_integer = prop_schema.get("type").and_then(Value::as_str) == Some("integer");
+            let full = format!("{HEADER_MCP_PARAM_PREFIX}{header}");
+            let header_value = header_str(headers, &full)?;
+            let arg = tool_arguments.and_then(|a| value_at_object(a, &path));
+            let body_value = arg.filter(|v| !v.is_null()).and_then(primitive_to_str);
+
+            match (header_value, body_value) {
+                (None, None) => {}
+                (Some(_), None) => {
+                    return Err(format!(
+                        "unexpected {full} header for absent or null `{prop}`"
+                    ));
+                }
+                (None, Some(_)) => {
+                    return Err(format!("missing {full} header for `{prop}`"));
+                }
+                (Some(raw), Some(expected)) => {
+                    let decoded = decode_header_value(raw)
+                        .ok_or_else(|| format!("{full} header is not valid Base64"))?;
+                    // Integer values compare numerically, so `42.0` matches `42`.
+                    let matches = decoded.as_ref() == expected.as_ref()
+                        || (is_integer
+                            && arg.is_some_and(Value::is_number)
+                            && parse_integral(decoded.as_ref())
+                                .is_some_and(|n| parse_integral(expected.as_ref()) == Some(n)));
+                    if !matches {
+                        return Err(format!(
+                            "{full} header `{decoded}` does not match body value `{expected}`"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validates incoming SEP-2243 headers against the request body.
@@ -350,77 +450,18 @@ pub(crate) fn validate_request_headers(
     // The spec defines these headers for requests and leaves notifications undefined,
     // so a notification only has a present Mcp-Method checked against its body.
     let is_notification = request.get("id").is_none();
-
-    match header_str(headers, HEADER_MCP_METHOD)? {
-        None if is_notification => {}
-        None => return Err("missing required Mcp-Method header".to_owned()),
-        Some(value) if value != method => {
-            return Err(format!(
-                "Mcp-Method header `{value}` does not match body method `{method}`"
-            ));
-        }
-        Some(_) => {}
-    }
-    if is_notification {
-        return Ok(());
-    }
-
-    if let Some(expected) = extract_name(method, params) {
-        match header_str(headers, HEADER_MCP_NAME)? {
-            None => return Err(format!("missing required Mcp-Name header for `{method}`")),
-            Some(raw) => {
-                let decoded = decode_header_value(raw)
-                    .ok_or_else(|| "Mcp-Name header is not valid Base64".to_owned())?;
-                if decoded != expected {
-                    return Err(format!(
-                        "Mcp-Name header `{decoded}` does not match body value `{expected}`"
-                    ));
-                }
-            }
-        }
-    }
-
-    if method == "tools/call"
-        && let Some(schema) = tool_schema
-    {
-        let arguments = params.and_then(|p| p.get("arguments"));
-        for (path, header, prop_schema) in param_header_annotations(schema) {
-            let prop = path.join(".");
-            let is_integer = prop_schema.get("type").and_then(Value::as_str) == Some("integer");
-            let full = format!("{HEADER_MCP_PARAM_PREFIX}{header}");
-            let header_value = header_str(headers, &full)?;
-            let arg = arguments.and_then(|a| value_at(a, &path));
-            let body_value = arg.filter(|v| !v.is_null()).and_then(primitive_to_string);
-
-            match (header_value, body_value) {
-                (None, None) => {}
-                (Some(_), None) => {
-                    return Err(format!(
-                        "unexpected {full} header for absent or null `{prop}`"
-                    ));
-                }
-                (None, Some(_)) => {
-                    return Err(format!("missing {full} header for `{prop}`"));
-                }
-                (Some(raw), Some(expected)) => {
-                    let decoded = decode_header_value(raw)
-                        .ok_or_else(|| format!("{full} header is not valid Base64"))?;
-                    // Integer values compare numerically, so `42.0` matches `42`.
-                    let matches = decoded == expected
-                        || (is_integer
-                            && arg.is_some_and(Value::is_number)
-                            && parse_integral(&decoded)
-                                .is_some_and(|n| parse_integral(&expected) == Some(n)));
-                    if !matches {
-                        return Err(format!(
-                            "{full} header `{decoded}` does not match body value `{expected}`"
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
+    let expected_name = extract_name_ref(method, params);
+    let tool_arguments = params
+        .and_then(|p| p.get("arguments"))
+        .and_then(Value::as_object);
+    validate_parsed_request_headers(
+        headers,
+        method,
+        is_notification,
+        expected_name,
+        tool_arguments,
+        tool_schema,
+    )
 }
 
 /// The sole value for `name` as `&str`, if present.
