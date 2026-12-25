@@ -3150,6 +3150,22 @@ mod tests {
                         "expected ping response without spurious cancellation, got {other:?}"
                     ),
                 }
+                // Queued behind any cancellation, so the server must read this request next.
+                let _ping = client
+                    .send_cancellable_request(
+                        PingRequest {
+                            method: Default::default(),
+                            extensions: Default::default(),
+                        }
+                        .into(),
+                        PeerRequestOptions::no_options(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    server.receive().await,
+                    Some(ClientJsonRpcMessage::Request(_))
+                ));
 
                 // Draining the buffered notification succeeds, then next() ends cleanly as Cancelled.
                 let first = subscription.next().await.unwrap();
