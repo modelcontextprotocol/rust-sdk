@@ -881,6 +881,14 @@ mod jsonrpc_http_status_tests {
 #[cfg(test)]
 mod standard_header_init_tests {
     use super::*;
+    use crate::{
+        model::{
+            CallToolRequest, CallToolRequestParams, ClientNotification, CustomRequest,
+            GetPromptRequest, GetPromptRequestParams, GetTaskParams, GetTaskRequest,
+            InitializedNotification, ReadResourceRequest, ReadResourceRequestParams,
+        },
+        transport::common::http_header::HEADER_MCP_NAME,
+    };
 
     fn initialize_message() -> ClientJsonRpcMessage {
         ClientJsonRpcMessage::request(
@@ -969,6 +977,143 @@ mod standard_header_init_tests {
             validate_standard_headers(&headers, &initialize_message(), no_tool_schema).is_err()
         );
     }
+
+    #[test]
+    fn tools_call_validates_name_and_param_headers_without_value_roundtrip() {
+        let mut args = JsonObject::new();
+        args.insert("region".to_owned(), serde_json::Value::from("us-west1"));
+        let msg = ClientJsonRpcMessage::request(
+            ClientRequest::CallToolRequest(CallToolRequest::new(
+                CallToolRequestParams::new("deploy").with_arguments(args),
+            )),
+            RequestId::Number(7),
+        );
+        let schema: Arc<JsonObject> = Arc::new(
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "region": { "type": "string", "x-mcp-header": "Region" }
+                }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+
+        // Missing or mismatched Mcp-Name is rejected.
+        assert!(
+            validate_standard_headers(&headers_with(Some("tools/call")), &msg, no_tool_schema)
+                .is_err()
+        );
+        let mut bad_name = headers_with(Some("tools/call"));
+        bad_name.insert(HEADER_MCP_NAME, http::HeaderValue::from_static("other"));
+        assert!(validate_standard_headers(&bad_name, &msg, no_tool_schema).is_err());
+
+        // Without an annotated schema, Mcp-Method + Mcp-Name suffices; with an
+        // annotated schema, omitting the required Mcp-Param-* header is rejected.
+        let mut headers = headers_with(Some("tools/call"));
+        headers.insert(HEADER_MCP_NAME, http::HeaderValue::from_static("deploy"));
+        assert!(validate_standard_headers(&headers, &msg, no_tool_schema).is_ok());
+        assert!(validate_standard_headers(&headers, &msg, |_| Some(Arc::clone(&schema))).is_err());
+
+        // Matching Mcp-Param-Region succeeds and queries tool_schema with "deploy".
+        headers.insert(
+            http::HeaderName::from_static("mcp-param-region"),
+            http::HeaderValue::from_static("us-west1"),
+        );
+        let called = std::cell::Cell::new(false);
+        assert!(
+            validate_standard_headers(&headers, &msg, |name| {
+                assert_eq!(name, "deploy");
+                called.set(true);
+                Some(Arc::clone(&schema))
+            })
+            .is_ok()
+        );
+        assert!(called.get());
+
+        // Mismatched Mcp-Param-Region is rejected.
+        headers.insert(
+            http::HeaderName::from_static("mcp-param-region"),
+            http::HeaderValue::from_static("eu-central1"),
+        );
+        assert!(validate_standard_headers(&headers, &msg, |_| Some(Arc::clone(&schema))).is_err());
+    }
+
+    #[test]
+    fn name_carrying_and_custom_requests_validate_headers() {
+        let prompt = ClientJsonRpcMessage::request(
+            ClientRequest::GetPromptRequest(GetPromptRequest::new(GetPromptRequestParams::new(
+                "summarize",
+            ))),
+            RequestId::Number(1),
+        );
+        let mut headers = headers_with(Some("prompts/get"));
+        assert!(validate_standard_headers(&headers, &prompt, no_tool_schema).is_err());
+        headers.insert(HEADER_MCP_NAME, http::HeaderValue::from_static("summarize"));
+        assert!(
+            validate_standard_headers(&headers, &prompt, |_| {
+                panic!("tool_schema must not be called for non-tools/call requests")
+            })
+            .is_ok()
+        );
+
+        let resource = ClientJsonRpcMessage::request(
+            ClientRequest::ReadResourceRequest(ReadResourceRequest::new(
+                ReadResourceRequestParams::new("file:///demo.txt"),
+            )),
+            RequestId::Number(2),
+        );
+        let mut headers = headers_with(Some("resources/read"));
+        headers.insert(
+            HEADER_MCP_NAME,
+            http::HeaderValue::from_static("file:///demo.txt"),
+        );
+        assert!(validate_standard_headers(&headers, &resource, no_tool_schema).is_ok());
+
+        let task = ClientJsonRpcMessage::request(
+            ClientRequest::GetTaskRequest(GetTaskRequest::new(GetTaskParams::new("task-42"))),
+            RequestId::Number(3),
+        );
+        let mut headers = headers_with(Some("tasks/get"));
+        headers.insert(HEADER_MCP_NAME, http::HeaderValue::from_static("task-42"));
+        assert!(validate_standard_headers(&headers, &task, no_tool_schema).is_ok());
+
+        let custom = ClientJsonRpcMessage::request(
+            ClientRequest::CustomRequest(CustomRequest::new(
+                "resources/read",
+                Some(serde_json::json!({ "uri": "file:///custom" })),
+            )),
+            RequestId::Number(4),
+        );
+        let mut headers = headers_with(Some("resources/read"));
+        assert!(validate_standard_headers(&headers, &custom, no_tool_schema).is_err());
+        headers.insert(
+            HEADER_MCP_NAME,
+            http::HeaderValue::from_static("file:///custom"),
+        );
+        assert!(validate_standard_headers(&headers, &custom, no_tool_schema).is_ok());
+    }
+
+    #[test]
+    fn notification_accepts_missing_method_and_rejects_mismatch() {
+        let notif = ClientJsonRpcMessage::notification(
+            ClientNotification::InitializedNotification(InitializedNotification::default()),
+        );
+        assert!(validate_standard_headers(&headers_with(None), &notif, no_tool_schema).is_ok());
+        assert!(
+            validate_standard_headers(
+                &headers_with(Some("notifications/initialized")),
+                &notif,
+                no_tool_schema
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_standard_headers(&headers_with(Some("tools/list")), &notif, no_tool_schema)
+                .is_err()
+        );
+    }
 }
 
 fn jsonrpc_message_response(
@@ -1019,7 +1164,7 @@ fn validate_standard_headers(
         return Ok(());
     }
 
-    let request_id = match message {
+    match message {
         ClientJsonRpcMessage::Request(req) => {
             if matches!(&req.request, ClientRequest::InitializeRequest(_)) {
                 // The handshake may omit SEP-2243 headers, but a supplied
@@ -1053,28 +1198,57 @@ fn validate_standard_headers(
                 }
                 return Ok(());
             }
-            Some(req.id.clone())
-        }
-        ClientJsonRpcMessage::Notification(_) => None,
-        _ => return Ok(()),
-    };
 
-    let Ok(value) = serde_json::to_value(message) else {
-        return Ok(());
-    };
-    // For tools/call, look up the tool schema so Mcp-Param-* headers are validated.
-    let schema = value
-        .get("method")
-        .and_then(|method| method.as_str())
-        .filter(|method| *method == "tools/call")
-        .and_then(|_| value.get("params"))
-        .and_then(|params| params.get("name"))
-        .and_then(|name| name.as_str())
-        .and_then(tool_schema);
-    if let Err(reason) = mcp_headers::validate_request_headers(headers, &value, schema.as_deref()) {
-        return Err(header_mismatch_jsonrpc_response(request_id, reason).into());
+            let method = req.request.method();
+            let (expected_name, tool_arguments) = match &req.request {
+                ClientRequest::CallToolRequest(r) => {
+                    (Some(r.params.name.as_ref()), r.params.arguments.as_ref())
+                }
+                ClientRequest::GetPromptRequest(r) => (Some(r.params.name.as_str()), None),
+                ClientRequest::ReadResourceRequest(r) => (Some(r.params.uri.as_str()), None),
+                ClientRequest::SubscribeRequest(r) => (Some(r.params.uri.as_str()), None),
+                ClientRequest::UnsubscribeRequest(r) => (Some(r.params.uri.as_str()), None),
+                ClientRequest::GetTaskRequest(r) => (Some(r.params.task_id.as_str()), None),
+                ClientRequest::UpdateTaskRequest(r) => (Some(r.params.task_id.as_str()), None),
+                ClientRequest::CancelTaskRequest(r) => (Some(r.params.task_id.as_str()), None),
+                ClientRequest::CustomRequest(r) => (
+                    mcp_headers::extract_name_ref(r.method.as_str(), r.params.as_ref()),
+                    r.params
+                        .as_ref()
+                        .and_then(|p| p.get("arguments"))
+                        .and_then(serde_json::Value::as_object),
+                ),
+                _ => (None, None),
+            };
+            // For tools/call, look up the tool schema so Mcp-Param-* headers are validated.
+            let schema = if method == "tools/call" {
+                expected_name.and_then(tool_schema)
+            } else {
+                None
+            };
+            if let Err(reason) = mcp_headers::validate_parsed_request_headers(
+                headers,
+                method,
+                false,
+                expected_name,
+                tool_arguments,
+                schema.as_deref(),
+            ) {
+                return Err(header_mismatch_jsonrpc_response(Some(req.id.clone()), reason).into());
+            }
+            Ok(())
+        }
+        ClientJsonRpcMessage::Notification(notif) => {
+            let method = notif.notification.method();
+            if let Err(reason) = mcp_headers::validate_parsed_request_headers(
+                headers, method, true, None, None, None,
+            ) {
+                return Err(header_mismatch_jsonrpc_response(None, reason).into());
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 fn forbidden_response(message: impl Into<String>) -> BoxResponse {
