@@ -440,6 +440,10 @@ impl Default for StreamableHttpResponseLimits {
 
 /// HTTP backend used by [`StreamableHttpClientTransport`].
 ///
+/// A [client wrapper](StreamableHttpClientTransport#using-a-custom-http-client)
+/// can return [`BoxedSseResponse`](crate::transport::common::client_side_sse::BoxedSseResponse)
+/// from both GET methods without depending directly on `sse-stream`.
+///
 /// The built-in reqwest and Unix socket clients enforce [`StreamableHttpResponseLimits`]
 /// (defaulting to 16 MiB per complete JSON response, 64 KiB per HTTP diagnostic
 /// prefix, and 16 MiB per SSE event). Limits count bytes before parsing (after
@@ -2036,82 +2040,115 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
 ///
 /// ## Using reqwest
 ///
+/// Enable `transport-streamable-http-client-reqwest` to use `from_uri`.
+///
 /// ```rust,no_run
+/// # #[cfg(feature = "transport-streamable-http-client-reqwest")]
+/// # {
 /// use rmcp::transport::StreamableHttpClientTransport;
 ///
-/// // Enable the reqwest feature in Cargo.toml:
-/// // rmcp = { version = "0.5", features = ["transport-streamable-http-client-reqwest"] }
-///
 /// let transport = StreamableHttpClientTransport::from_uri("http://localhost:8000/mcp");
+/// # }
 /// ```
 ///
 /// ## Using a custom HTTP client
 ///
+/// For a fixed bearer token, use [`StreamableHttpClientTransportConfig::auth_header`].
+/// To look up a token per request, wrap an existing [`StreamableHttpClient`].
+/// This example calls `token_for` only when the caller hasn't supplied a token.
+/// Return the token without the `Bearer ` prefix.
+///
+/// With [`BoxedSseResponse`](crate::transport::common::client_side_sse::BoxedSseResponse),
+/// the wrapper only needs `rmcp` with `transport-streamable-http-client` and
+/// `http = "1"` for the header types. It forwards the SSE stream unchanged.
+/// Delegate the methods that take size limits so the inner client can enforce
+/// the configured limits on SSE events, JSON bodies and error responses.
+///
 /// ```rust,no_run
-/// use rmcp::transport::streamable_http_client::{
-///     StreamableHttpClient,
-///     StreamableHttpClientTransport,
-///     StreamableHttpClientTransportConfig
-/// };
-/// use std::sync::Arc;
-/// use std::collections::HashMap;
-/// use futures::stream::BoxStream;
-/// use rmcp::model::ClientJsonRpcMessage;
+/// use std::{collections::HashMap, sync::Arc};
 /// use http::{HeaderName, HeaderValue};
-/// use sse_stream::{Sse, Error as SseError};
+/// use rmcp::model::ClientJsonRpcMessage;
+/// use rmcp::transport::common::client_side_sse::BoxedSseResponse;
+/// use rmcp::transport::streamable_http_client::{
+///     StreamableHttpClient, StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+///     StreamableHttpError, StreamableHttpPostResponse, StreamableHttpResponseLimits,
+/// };
+///
+/// type Headers = HashMap<HeaderName, HeaderValue>;
 ///
 /// #[derive(Clone)]
-/// struct MyHttpClient;
-///
-/// #[derive(Debug, thiserror::Error)]
-/// struct MyError;
-///
-/// impl std::fmt::Display for MyError {
-///     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-///         write!(f, "MyError")
-///     }
+/// struct WithAuth<C> {
+///     inner: C,
+///     token_for: fn(&str) -> Option<String>,
 /// }
 ///
-/// impl StreamableHttpClient for MyHttpClient {
-///     type Error = MyError;
+/// impl<C: StreamableHttpClient + Sync> StreamableHttpClient for WithAuth<C> {
+///     type Error = C::Error;
+///
+///     async fn get_stream(
+///         &self, uri: Arc<str>, session_id: Option<Arc<str>>, last_event_id: Option<String>,
+///         auth: Option<String>, headers: Headers,
+///     ) -> Result<BoxedSseResponse, StreamableHttpError<Self::Error>> {
+///         let auth = auth.or_else(|| (self.token_for)(&uri));
+///         self.inner.get_stream(uri, session_id, last_event_id, auth, headers).await
+///     }
+///
+///     async fn get_stream_with_max_sse_event_size(
+///         &self, uri: Arc<str>, session_id: Option<Arc<str>>, last_event_id: Option<String>,
+///         auth: Option<String>, headers: Headers, max_size: usize,
+///     ) -> Result<BoxedSseResponse, StreamableHttpError<Self::Error>> {
+///         let auth = auth.or_else(|| (self.token_for)(&uri));
+///         self.inner.get_stream_with_max_sse_event_size(
+///             uri, session_id, last_event_id, auth, headers, max_size,
+///         ).await
+///     }
 ///
 ///     async fn post_message(
-///         &self,
-///         _uri: Arc<str>,
-///         _message: ClientJsonRpcMessage,
-///         _session_id: Option<Arc<str>>,
-///         _auth_header: Option<String>,
-///         _custom_headers: HashMap<HeaderName, HeaderValue>,
-///     ) -> Result<rmcp::transport::streamable_http_client::StreamableHttpPostResponse, rmcp::transport::streamable_http_client::StreamableHttpError<Self::Error>> {
-///         todo!()
+///         &self, uri: Arc<str>, message: ClientJsonRpcMessage, session_id: Option<Arc<str>>,
+///         auth: Option<String>, headers: Headers,
+///     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+///         let auth = auth.or_else(|| (self.token_for)(&uri));
+///         self.inner.post_message(uri, message, session_id, auth, headers).await
+///     }
+///
+///     async fn post_message_with_max_sse_event_size(
+///         &self, uri: Arc<str>, message: ClientJsonRpcMessage, session_id: Option<Arc<str>>,
+///         auth: Option<String>, headers: Headers, max_size: usize,
+///     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+///         let auth = auth.or_else(|| (self.token_for)(&uri));
+///         self.inner.post_message_with_max_sse_event_size(
+///             uri, message, session_id, auth, headers, max_size,
+///         ).await
+///     }
+///
+///     async fn post_message_with_response_limits(
+///         &self, uri: Arc<str>, message: ClientJsonRpcMessage, session_id: Option<Arc<str>>,
+///         auth: Option<String>, headers: Headers, limits: StreamableHttpResponseLimits,
+///     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+///         let auth = auth.or_else(|| (self.token_for)(&uri));
+///         self.inner.post_message_with_response_limits(
+///             uri, message, session_id, auth, headers, limits,
+///         ).await
 ///     }
 ///
 ///     async fn delete_session(
-///         &self,
-///         _uri: Arc<str>,
-///         _session_id: Arc<str>,
-///         _auth_header: Option<String>,
-///         _custom_headers: HashMap<HeaderName, HeaderValue>,
-///     ) -> Result<(), rmcp::transport::streamable_http_client::StreamableHttpError<Self::Error>> {
-///         todo!()
-///     }
-///
-///     async fn get_stream(
-///         &self,
-///         _uri: Arc<str>,
-///         _session_id: Option<Arc<str>>,
-///         _last_event_id: Option<String>,
-///         _auth_header: Option<String>,
-///         _custom_headers: HashMap<HeaderName, HeaderValue>,
-///     ) -> Result<BoxStream<'static, Result<Sse, SseError>>, rmcp::transport::streamable_http_client::StreamableHttpError<Self::Error>> {
-///         todo!()
+///         &self, uri: Arc<str>, session_id: Arc<str>, auth: Option<String>, headers: Headers,
+///     ) -> Result<(), StreamableHttpError<Self::Error>> {
+///         let auth = auth.or_else(|| (self.token_for)(&uri));
+///         self.inner.delete_session(uri, session_id, auth, headers).await
 ///     }
 /// }
 ///
-/// let transport = StreamableHttpClientTransport::with_client(
-///     MyHttpClient,
-///     StreamableHttpClientTransportConfig::with_uri("http://localhost:8000/mcp")
-/// );
+/// // Call this inside a Tokio runtime.
+/// fn transport<C: StreamableHttpClient + Sync>(
+///     inner: C,
+///     token_for: fn(&str) -> Option<String>,
+/// ) -> StreamableHttpClientTransport<WithAuth<C>> {
+///     StreamableHttpClientTransport::with_client(
+///         WithAuth { inner, token_for },
+///         StreamableHttpClientTransportConfig::with_uri("https://example.com/mcp"),
+///     )
+/// }
 /// ```
 ///
 /// # Feature Flags
@@ -2131,75 +2168,8 @@ impl<C: StreamableHttpClient> StreamableHttpClientTransport<C> {
     /// * `client` - Your HTTP client implementation
     /// * `config` - Transport configuration including the server URI
     ///
-    /// # Example
-    ///
-    /// ```rust,no_run
-    /// use rmcp::transport::streamable_http_client::{
-    ///     StreamableHttpClient,
-    ///     StreamableHttpClientTransport,
-    ///     StreamableHttpClientTransportConfig
-    /// };
-    /// use std::sync::Arc;
-    /// use std::collections::HashMap;
-    /// use futures::stream::BoxStream;
-    /// use rmcp::model::ClientJsonRpcMessage;
-    /// use http::{HeaderName, HeaderValue};
-    /// use sse_stream::{Sse, Error as SseError};
-    ///
-    /// // Define your custom client
-    /// #[derive(Clone)]
-    /// struct MyHttpClient;
-    ///
-    /// #[derive(Debug, thiserror::Error)]
-    /// struct MyError;
-    ///
-    /// impl std::fmt::Display for MyError {
-    ///     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    ///         write!(f, "MyError")
-    ///     }
-    /// }
-    ///
-    /// impl StreamableHttpClient for MyHttpClient {
-    ///     type Error = MyError;
-    ///
-    ///     async fn post_message(
-    ///         &self,
-    ///         _uri: Arc<str>,
-    ///         _message: ClientJsonRpcMessage,
-    ///         _session_id: Option<Arc<str>>,
-    ///         _auth_header: Option<String>,
-    ///         _custom_headers: HashMap<HeaderName, HeaderValue>,
-    ///     ) -> Result<rmcp::transport::streamable_http_client::StreamableHttpPostResponse, rmcp::transport::streamable_http_client::StreamableHttpError<Self::Error>> {
-    ///         todo!()
-    ///     }
-    ///
-    ///     async fn delete_session(
-    ///         &self,
-    ///         _uri: Arc<str>,
-    ///         _session_id: Arc<str>,
-    ///         _auth_header: Option<String>,
-    ///         _custom_headers: HashMap<HeaderName, HeaderValue>,
-    ///     ) -> Result<(), rmcp::transport::streamable_http_client::StreamableHttpError<Self::Error>> {
-    ///         todo!()
-    ///     }
-    ///
-    ///     async fn get_stream(
-    ///         &self,
-    ///         _uri: Arc<str>,
-    ///         _session_id: Option<Arc<str>>,
-    ///         _last_event_id: Option<String>,
-    ///         _auth_header: Option<String>,
-    ///         _custom_headers: HashMap<HeaderName, HeaderValue>,
-    ///     ) -> Result<BoxStream<'static, Result<Sse, SseError>>, rmcp::transport::streamable_http_client::StreamableHttpError<Self::Error>> {
-    ///         todo!()
-    ///     }
-    /// }
-    ///
-    /// let transport = StreamableHttpClientTransport::with_client(
-    ///     MyHttpClient,
-    ///     StreamableHttpClientTransportConfig::with_uri("http://localhost:8000/mcp")
-    /// );
-    /// ```
+    /// See the [custom client example](StreamableHttpClientTransport#using-a-custom-http-client)
+    /// for a wrapper that adds authentication and forwards SSE streams.
     pub fn with_client(client: C, config: StreamableHttpClientTransportConfig) -> Self {
         let worker = StreamableHttpClientWorker::new(client, config);
         WorkerTransport::spawn(worker)
