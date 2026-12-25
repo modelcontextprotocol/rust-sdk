@@ -1,17 +1,5 @@
-//! SEP-2260 follow-up (#1033): stream-based receive-side enforcement.
-//!
-//! Scripted streamable HTTP "server" negotiating 2026-07-28, which is the
-//! range where enforcement is strict (`enforce_peer_request_association`
-//! only tightens at `>= V_2026_07_28`).
-//!
-//! The unassociated stream here is the SSE body the server returns for the
-//! `notifications/initialized` POST. A POST carrying no request id gets
-//! `InboundStreamOrigin::Unassociated`, so a server request arriving on it
-//! is unassociated by construction — the same condition the standalone GET
-//! stream used to provide, minus the session. Answering a notification POST
-//! with a stream instead of `202 Accepted` is itself server misbehaviour,
-//! which is the point: receive-side enforcement exists to protect the
-//! client from non-conforming servers.
+//! A 2026-07-28 server request on the SSE stream of an in-flight POST is
+//! rejected with -32601 instead of reaching the client handler.
 #![cfg(all(
     feature = "client",
     feature = "transport-streamable-http-client",
@@ -59,12 +47,10 @@ fn message_stream(rx: mpsc::Receiver<Value>) -> BoxStream<'static, Result<Sse, S
 
 /// Scripted server: initialize -> JSON init result (2026-07-28, no session);
 /// first non-initialize request POST -> SSE stream fed by `post_stream`;
-/// first notification POST -> SSE stream fed by `notification_stream`;
 /// everything else -> Accepted. Every message the client POSTs is forwarded
 /// to `posted`.
 #[derive(Clone)]
 struct ScriptedServer {
-    notification_stream: Arc<Mutex<Option<mpsc::Receiver<Value>>>>,
     post_stream: Arc<Mutex<Option<mpsc::Receiver<Value>>>>,
     posted: mpsc::UnboundedSender<Value>,
 }
@@ -103,16 +89,6 @@ impl StreamableHttpClient for ScriptedServer {
                     "scripted server expects exactly one non-initialize request POST",
                 ))
             })?;
-            return Ok(StreamableHttpPostResponse::Sse(message_stream(rx), None));
-        }
-        // A notification POST carries no request id, so the stream the client
-        // opens for it is `Unassociated`. `notifications/initialized` is
-        // excluded: startup requires `202 Accepted` or JSON there and treats a
-        // stream as fatal, so the harness uses a post-startup notification.
-        if matches!(message, ClientJsonRpcMessage::Notification(_))
-            && value["method"] != "notifications/initialized"
-            && let Some(rx) = self.notification_stream.lock().await.take()
-        {
             return Ok(StreamableHttpPostResponse::Sse(message_stream(rx), None));
         }
         Ok(StreamableHttpPostResponse::Accepted)
@@ -192,30 +168,13 @@ async fn next_posted(posted: &mut mpsc::UnboundedReceiver<Value>) -> Value {
         .expect("channel open")
 }
 
-struct Harness {
-    client: rmcp::service::RunningService<RoleClient, SamplingClient>,
-    /// Every message the client POSTs to the scripted server.
-    posted: mpsc::UnboundedReceiver<Value>,
-    /// Feeds the unassociated stream (the SSE body of the initialized
-    /// notification POST).
-    unassociated_tx: mpsc::Sender<Value>,
-    /// Feeds the SSE stream of the in-flight tools/list POST.
-    post_tx: mpsc::Sender<Value>,
-    /// In-flight tools/list call (response withheld until the test releases it).
-    call: tokio::task::JoinHandle<Result<rmcp::model::ListToolsResult, rmcp::ServiceError>>,
-    tools_list_id: Value,
-    /// Sampling params seen by the client handler.
-    sampled: mpsc::UnboundedReceiver<CreateMessageRequestParams>,
-}
-
-/// Drive startup + one in-flight tools/list.
-async fn setup() -> Harness {
-    let (unassociated_tx, unassociated_rx) = mpsc::channel(8);
+#[tokio::test]
+async fn sampling_on_originating_post_stream_rejected_with_method_not_found() -> anyhow::Result<()>
+{
     let (post_tx, post_rx) = mpsc::channel(8);
-    let (posted_tx, mut posted_rx) = mpsc::unbounded_channel();
-    let (sampled_tx, sampled_rx) = mpsc::unbounded_channel();
+    let (posted_tx, mut posted) = mpsc::unbounded_channel();
+    let (sampled_tx, mut sampled) = mpsc::unbounded_channel();
     let server = ScriptedServer {
-        notification_stream: Arc::new(Mutex::new(Some(unassociated_rx))),
         post_stream: Arc::new(Mutex::new(Some(post_rx))),
         posted: posted_tx,
     };
@@ -230,108 +189,28 @@ async fn setup() -> Harness {
         transport,
         ClientLifecycleMode::Initialize,
     )
-    .await
-    .expect("initialize against scripted server");
-
-    // initialize + notifications/initialized already posted during startup.
-    assert_eq!(next_posted(&mut posted_rx).await["method"], "initialize");
+    .await?;
+    assert_eq!(next_posted(&mut posted).await["method"], "initialize");
     assert_eq!(
-        next_posted(&mut posted_rx).await["method"],
+        next_posted(&mut posted).await["method"],
         "notifications/initialized"
     );
 
-    // Unrelated outbound request, kept in flight (response withheld).
-    let peer = client.peer().clone();
     let call = tokio::spawn({
-        let peer = peer.clone();
+        let peer = client.peer().clone();
         async move { peer.list_tools(None).await }
     });
-    let tools_list = next_posted(&mut posted_rx).await;
+    let tools_list = next_posted(&mut posted).await;
     assert_eq!(tools_list["method"], "tools/list");
-    let tools_list_id = tools_list["id"].clone();
 
-    // Open the unassociated stream. Any post-startup notification does: the
-    // POST carries no request id, so the SSE body the server returns for it
-    // is `InboundStreamOrigin::Unassociated`.
-    peer.notify_roots_list_changed()
-        .await
-        .expect("send roots/list_changed");
-    assert_eq!(
-        next_posted(&mut posted_rx).await["method"],
-        "notifications/roots/list_changed"
-    );
+    post_tx.send(sampling_request(200)).await?;
+    let rejection = next_posted(&mut posted).await;
+    assert_eq!(rejection["id"], 200, "got {rejection}");
+    assert_eq!(rejection["error"]["code"], -32601, "got {rejection}");
 
-    Harness {
-        client,
-        posted: posted_rx,
-        unassociated_tx,
-        post_tx,
-        call,
-        tools_list_id,
-        sampled: sampled_rx,
-    }
-}
-
-/// #1033 scenario 1: a restricted request on a stream unassociated with any
-/// outbound request, while an unrelated outbound request is in flight, must
-/// be rejected with -32602. (The coarse check from #1029 incorrectly accepted
-/// this, because it only asked whether *any* request was in flight.)
-#[tokio::test]
-async fn restricted_request_on_unassociated_stream_rejected_while_unrelated_request_in_flight()
--> anyhow::Result<()> {
-    let mut h = setup().await;
-
-    h.unassociated_tx.send(sampling_request(100)).await?;
-
-    let rejection = next_posted(&mut h.posted).await;
-    assert_eq!(
-        rejection["id"], 100,
-        "reply to the sampling request: {rejection}"
-    );
-    assert_eq!(
-        rejection["error"]["code"], -32602,
-        "SEP-2260: unassociated-stream request must be rejected even with an \
-         unrelated request in flight, got {rejection}"
-    );
-
-    h.post_tx
-        .send(tools_list_response(&h.tools_list_id))
-        .await?;
-    tokio::time::timeout(Duration::from_secs(5), h.call).await???;
-    // Rejected means rejected: the handler must not ALSO have been invoked.
-    assert!(
-        h.sampled.try_recv().is_err(),
-        "handler must not see the rejected sampling request"
-    );
-    tokio::time::timeout(Duration::from_secs(5), h.client.cancel()).await??;
-    Ok(())
-}
-
-/// Positive twin: the same restricted request arriving on the SSE stream of
-/// the originating POST is dispatched to the handler and answered.
-#[tokio::test]
-async fn restricted_request_on_originating_post_stream_is_dispatched() -> anyhow::Result<()> {
-    let mut h = setup().await;
-
-    h.post_tx.send(sampling_request(200)).await?;
-
-    let response = next_posted(&mut h.posted).await;
-    assert_eq!(
-        response["id"], 200,
-        "reply to the sampling request: {response}"
-    );
-    assert_eq!(
-        response["result"]["model"], "test-model",
-        "request on the originating POST stream must reach the handler, got {response}"
-    );
-    tokio::time::timeout(Duration::from_secs(5), h.sampled.recv())
-        .await?
-        .expect("handler invoked");
-
-    h.post_tx
-        .send(tools_list_response(&h.tools_list_id))
-        .await?;
-    tokio::time::timeout(Duration::from_secs(5), h.call).await???;
-    tokio::time::timeout(Duration::from_secs(5), h.client.cancel()).await??;
+    post_tx.send(tools_list_response(&tools_list["id"])).await?;
+    tokio::time::timeout(Duration::from_secs(5), call).await???;
+    assert!(sampled.try_recv().is_err(), "handler must not run");
+    tokio::time::timeout(Duration::from_secs(5), client.cancel()).await??;
     Ok(())
 }

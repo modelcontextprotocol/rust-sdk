@@ -191,12 +191,12 @@ where
             ClientRequest::GetPromptRequest(request) => {
                 if self.prompt_router.has_route(request.params.name.as_ref()) {
                     validate_request_meta(self, &context, false)?;
-                    let prompt_context = crate::handler::server::prompt::PromptContext::new(
-                        self.service.as_ref(),
-                        request.params.name,
-                        request.params.arguments,
-                        context,
-                    );
+                    let prompt_context =
+                        crate::handler::server::prompt::PromptContext::from_request(
+                            self.service.as_ref(),
+                            request.params,
+                            context,
+                        );
                     let result = self
                         .prompt_router
                         .get_prompt(prompt_context)

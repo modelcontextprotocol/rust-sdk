@@ -379,12 +379,10 @@ mod tests {
         }))
         .unwrap();
         store
-            .save(StoredCredentials::new(
-                "client".into(),
-                Some(credentials),
-                vec![],
-                None,
-            ))
+            .save(
+                StoredCredentials::new("client".into(), Some(credentials), vec![], None)
+                    .with_issuer(Some("https://auth.example.com/token".into())),
+            )
             .await
             .unwrap();
         manager.set_credential_store(store);
@@ -524,12 +522,10 @@ mod tests {
         token_response.set_refresh_token(Some(RefreshToken::new("stored-refresh".into())));
         let store = InMemoryCredentialStore::new();
         store
-            .save(StoredCredentials::new(
-                "client".into(),
-                Some(token_response),
-                vec![],
-                None,
-            ))
+            .save(
+                StoredCredentials::new("client".into(), Some(token_response), vec![], None)
+                    .with_issuer(Some("https://auth.example.com/token".into())),
+            )
             .await
             .unwrap();
         manager.set_credential_store(store);

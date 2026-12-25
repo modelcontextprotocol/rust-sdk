@@ -159,10 +159,41 @@ intentionally support that legacy behavior; clients using discovery as an
 OAuth capability check should treat it as unsupported.
 
 Applications using `OAuthState` do not need to handle these sources directly:
-the state machine resolves metadata internally and retains the legacy fallback.
-Low-level `AuthorizationManager` users can use
+the state machine resolves metadata internally and retains the legacy fallback,
+unless an [expected issuer](#set-the-expected-authorization-server-issuer) is
+set. Low-level `AuthorizationManager` users can use
 `AuthorizationMetadataSource::is_discovered()` when they only need to
 distinguish server-published metadata from synthesized metadata.
+
+#### Set the expected authorization server issuer
+
+By default the SDK uses whichever authorization server discovery finds for the
+resource. When the application already knows which authorization server
+protects the resource, for example because its client ID or client secret was
+registered there, set that server's issuer before authorizing:
+
+```rust ignore
+let mut oauth_state = OAuthState::new(&server_url, None).await?;
+oauth_state.set_expected_issuer("https://auth.example.com")?;
+```
+
+`start_authorization`, `set_credentials` and `authenticate_client_credentials`
+then return `AuthError::AuthorizationServerMismatch` when the discovered
+metadata names another issuer, and `AuthError::AuthorizationServerMissingIssuer`
+when it names none, as the legacy fallback does. The state stays
+`Unauthorized`: no client is registered and no token request is made.
+
+- Pass the issuer exactly as the authorization server publishes it. The values
+  are compared as strings, and only a trailing slash on an issuer without a
+  path is ignored.
+- When a resource names several authorization servers, the first one that
+  publishes metadata is the one compared.
+- Call `set_expected_issuer` right after creating the state machine. It returns
+  an error outside the `Unauthorized` state and once metadata has been resolved.
+- `AuthorizationManager::set_expected_issuer` does the same for low-level
+  callers. It also applies to metadata passed to `set_metadata`, and it must be
+  called before `set_metadata`.
+- When no expected issuer is set, nothing changes.
 
 ### 3. Start authorization with OAuthState
 
@@ -235,6 +266,10 @@ oauth_state
     .context("Failed to start authorization")?;
 ```
 
+Pre-registered credentials are registered with one authorization server. When
+you know its issuer, call `set_expected_issuer` before `start_authorization`;
+see [Set the expected authorization server issuer](#set-the-expected-authorization-server-issuer).
+
 ### 4. Get authorization url and handle callback
 
 ```rust ignore
@@ -243,10 +278,34 @@ let auth_url = oauth_state.get_authorization_url().await?;
 println!("Please open the following URL in your browser for authorization:\n{}", auth_url);
 
 // handle callback - in real applications, this is typically done in a callback server
-let auth_code = "Authorization code (`code` param) obtained from browser after user authorization";
-let csrf_token = "CSRF token (`state` param) obtained from browser after user authorization";
-oauth_state.handle_callback(auth_code, csrf_token).await?;
+let callback_url = "Redirect URL the browser was sent to after user authorization, with its `code`, `state` and `iss` params";
+oauth_state.handle_callback_url(callback_url).await?;
 ```
+
+`handle_callback_url` reads `code`, `state` and the RFC 9207 `iss` parameter
+from the redirect URL and checks `iss` against the issuer. `handle_callback`
+takes only `code` and `state`. Some authorization servers need `iss` in the
+callback: those that advertise `authorization_response_iss_parameter_supported`,
+and those whose authorization endpoint is on another origin than their issuer.
+For them, `handle_callback` fails with `AuthError::AuthorizationServerMissingIssuer`.
+If the metadata names no issuer, the authorization endpoint must be on the
+token endpoint's origin, unless `set_allow_missing_response_issuer` is set.
+
+**Behaviour change:** earlier releases accepted a callback without `iss` from an
+authorization server whose authorization endpoint is on another origin than its
+issuer. If your authorization server does not send `iss`,
+`AuthorizationManager::set_allow_missing_response_issuer(true)` accepts such a
+callback again. Set it before the authorization URL is created; with
+`OAuthState`, before `start_authorization`:
+
+```rust ignore
+if let OAuthState::Unauthorized(manager) = &mut oauth_state {
+    manager.set_allow_missing_response_issuer(true);
+}
+```
+
+A server that advertises `authorization_response_iss_parameter_supported` must
+still send `iss`, and an `iss` other than the issuer is still refused.
 
 ### 5. Use Authorized Streamable HTTP Transport and create client
 
@@ -450,7 +509,7 @@ cargo run -p mcp-client-examples --example clients_oauth_client
 
 # Run the Client Credentials client
 cargo run -p mcp-client-examples --example clients_client_credentials -- \
-  <server_url> <client_id> <client_secret>
+  <server_url> <client_id> <client_secret> [expected_issuer]
 ```
 
 ## Authorization Flow Description
@@ -481,6 +540,45 @@ Use the concrete scopes your provider returned in the token response, not the on
 - Only scopes from the original grant are sent.
 - If none of the scopes you set are in the original grant, refresh fails with `AuthError::TokenRefreshFailed` instead of leaving `scope` out, since that would hand back the full grant.
 - A refresh never shrinks the stored grant, even when the provider returns a narrower access token.
+
+## Stored credentials
+
+Saved credentials record the authorization server they came from in `StoredCredentials::issuer`: its `issuer`, or its token endpoint when its metadata has no `issuer`. The SDK records it on every save.
+
+`initialize_from_store` restores tokens, and a refresh uses them, only when the recorded server is the one the client is configured for. Otherwise `initialize_from_store` returns `false` and a refresh returns `AuthError::AuthorizationRequired`, so the application needs to start a new authorization.
+
+**Behaviour change:** the SDK compares the saved value with the current server's `issuer`, and uses the token endpoint only when the metadata omits `issuer`. Credentials saved for a server that later starts publishing an `issuer` need one re-authorization.
+
+**Behaviour change:** earlier releases accepted credentials with no recorded issuer. Credentials saved that way now need one re-authorization. The credentials saved after it record their authorization server.
+
+- A custom `CredentialStore` needs to persist `issuer`. Serializing the whole `StoredCredentials` does this.
+- Credentials you build yourself, for example to import tokens, need `with_issuer`:
+
+```rust ignore
+let credentials = StoredCredentials::new(client_id, Some(token_response), granted_scopes, None)
+    .with_issuer(Some("https://auth.example.com".to_string()));
+```
+
+## Stored authorization state
+
+`get_authorization_url` saves a `StoredAuthorizationState` in the `StateStore`. It records the authorization server the authorization URL was created for: the client's token endpoint in `StoredAuthorizationState::token_endpoint` and its issuer in `StoredAuthorizationState::expected_issuer`.
+
+`exchange_code_for_token` and the `handle_callback` methods complete a callback only when the client is configured for the recorded token endpoint and issuer. Otherwise they return `AuthError::AuthorizationFailed`, send nothing, and leave the state in the store, so a manager configured for the recorded authorization server can still complete the callback.
+
+**Behaviour change:** earlier releases completed a callback whatever authorization server the client was configured for. A state saved by an earlier release records no token endpoint, so the application needs to start a new authorization for a callback still in progress across the upgrade.
+
+- A custom `StateStore` needs to persist `token_endpoint` and `expected_issuer`. Serializing the whole `StoredAuthorizationState` does this.
+- A state you build yourself needs `with_token_endpoint`, and the issuer when the authorization server has one:
+
+```rust ignore
+let state = StoredAuthorizationState::new_with_expected_issuer(
+    &pkce_verifier,
+    &csrf_token,
+    Some("https://auth.example.com".to_string()),
+    false,
+)
+.with_token_endpoint(Some("https://auth.example.com/token".to_string()));
+```
 
 ## Security Considerations
 

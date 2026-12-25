@@ -192,6 +192,86 @@ async fn rejects_missing_method_header_with_32020() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// POSTs a `notifications/cancelled` with an optional `Mcp-Method` header.
+async fn post_notification(
+    client: &reqwest::Client,
+    url: &str,
+    mcp_method: Option<&str>,
+) -> reqwest::Response {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": 1 }
+    });
+    post_notification_body(client, url, body, mcp_method).await
+}
+
+/// POSTs `body` as a notification with an optional `Mcp-Method` header.
+async fn post_notification_body(
+    client: &reqwest::Client,
+    url: &str,
+    body: serde_json::Value,
+    mcp_method: Option<&str>,
+) -> reqwest::Response {
+    let mut req = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", SEP_VERSION)
+        .body(body.to_string());
+    if let Some(method) = mcp_method {
+        req = req.header("Mcp-Method", method);
+    }
+    req.send().await.expect("send notification")
+}
+
+#[tokio::test]
+async fn accepts_notification_without_method_header() -> anyhow::Result<()> {
+    let (client, url, ct) = spawn_server().await;
+
+    let response = post_notification(&client, &url, Some("notifications/cancelled")).await;
+    assert_eq!(response.status(), 202);
+
+    let response = post_notification(&client, &url, None).await;
+    let status = response.status();
+    let body = response.text().await?;
+    assert_eq!(status, 202, "body: {body}");
+
+    ct.cancel();
+    Ok(())
+}
+
+#[tokio::test]
+async fn accepts_name_carrying_notification_without_headers() -> anyhow::Result<()> {
+    let (client, url, ct) = spawn_server().await;
+
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "resources/read",
+        "params": { "uri": "file:///x" }
+    });
+    let response = post_notification_body(&client, &url, body, None).await;
+    let status = response.status();
+    let body = response.text().await?;
+    assert_eq!(status, 202, "body: {body}");
+
+    ct.cancel();
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_notification_method_mismatch_with_32020() -> anyhow::Result<()> {
+    let (client, url, ct) = spawn_server().await;
+
+    let response = post_notification(&client, &url, Some("tools/list")).await;
+    assert_eq!(response.status(), 400);
+    let body: serde_json::Value = response.json().await?;
+    assert_eq!(body["error"]["code"], -32020);
+
+    ct.cancel();
+    Ok(())
+}
+
 #[tokio::test]
 async fn rejects_name_mismatch_with_32020() -> anyhow::Result<()> {
     let (client, url, ct) = spawn_server().await;

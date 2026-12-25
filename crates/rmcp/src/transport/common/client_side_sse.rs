@@ -413,8 +413,10 @@ where
                                 *this.server_retry_interval =
                                     Some(Duration::from_millis(new_server_retry));
                             }
+                            // An empty id resets the cursor. An omitted id leaves it unchanged.
                             if let Some(ref event_id) = sse.id {
-                                *this.last_event_id = Some(event_id.clone());
+                                *this.last_event_id =
+                                    (!event_id.is_empty()).then(|| event_id.clone());
                             }
                             // Only treat blank/`message` events as JSON-RPC payloads.
                             // Other control frames (endpoint, ping, etc.) are passed to
@@ -801,14 +803,19 @@ mod tests {
         assert_eq!(attempts.load(Ordering::Relaxed), 0);
     }
 
+    #[rstest::rstest]
+    #[case::missing(b"")]
+    #[case::empty(b"id:\ndata:\n\n")]
+    #[case::reset(b"id: 17\ndata:\n\nid:\ndata:\n\n")]
     #[tokio::test]
-    async fn response_without_event_id_does_not_reconnect() {
+    async fn response_without_event_id_does_not_reconnect(#[case] body: &'static [u8]) {
+        let source = futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(body))]);
         let attempts = Arc::new(AtomicUsize::new(0));
         let connector = CountingReconnect {
             attempts: attempts.clone(),
         };
         let stream = SseAutoReconnectStream::new_after_event_id(
-            futures::stream::empty().boxed(),
+            bounded_sse_stream(source, 1024),
             connector,
             Arc::new(FixedInterval {
                 max_times: Some(1),

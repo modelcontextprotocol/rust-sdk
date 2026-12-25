@@ -1,7 +1,11 @@
 //! Common utilities shared between different macro implementations
 
-use quote::quote;
-use syn::{Attribute, Expr, FnArg, ImplItem, ImplItemFn, ItemImpl, Signature, Type};
+use proc_macro2::{Span, TokenStream};
+use quote::{format_ident, quote};
+use syn::{
+    Attribute, Expr, FnArg, Ident, ImplItem, ImplItemFn, ItemImpl, Meta, Signature, Token, Type,
+    parse::ParseStream, punctuated::Punctuated,
+};
 
 /// Parse a None expression
 pub fn none_expr() -> syn::Result<Expr> {
@@ -93,4 +97,81 @@ pub fn has_sibling_handler(item_impl: &ItemImpl, handler_name: &str) -> bool {
             .last()
             .is_some_and(|seg| seg.ident == handler_name)
     })
+}
+
+/// Find methods with a direct router annotation, including path-qualified forms.
+pub fn router_methods<'a>(
+    item_impl: &'a ItemImpl,
+    marker: &'a str,
+) -> impl Iterator<Item = &'a ImplItemFn> {
+    item_impl.items.iter().filter_map(move |item| {
+        let ImplItem::Fn(method) = item else {
+            return None;
+        };
+        method
+            .attrs
+            .iter()
+            .any(|attr| {
+                attr.path()
+                    .segments
+                    .last()
+                    .is_some_and(|segment| segment.ident == marker)
+            })
+            .then_some(method)
+    })
+}
+
+pub fn router_body<'a>(
+    constructor: TokenStream,
+    methods: impl IntoIterator<Item = &'a ImplItemFn>,
+    marker: &str,
+) -> syn::Result<TokenStream> {
+    let router = Ident::new("__rmcp_router", Span::mixed_site());
+    let mut registrations = Vec::new();
+    for method in methods {
+        let handler = &method.sig.ident;
+        let metadata = format_ident!("{handler}_{marker}_attr");
+        let mut cfg_attrs = Vec::new();
+        for attr in &method.attrs {
+            if let Some(meta) = configuration_meta(&attr.meta)? {
+                cfg_attrs.push(quote! { #[#meta] });
+            }
+        }
+        registrations.push(quote! {
+            #(#cfg_attrs)*
+            let #router = #router.with_route((Self::#metadata(), Self::#handler));
+        });
+    }
+    Ok(quote! {
+        let #router = #constructor;
+        #(#registrations)*
+        #router
+    })
+}
+
+// Keep only configuration attributes. A cfg_attr can also contain method-only
+// attributes such as inline, which must stay on the original method.
+fn configuration_meta(meta: &Meta) -> syn::Result<Option<TokenStream>> {
+    if meta.path().is_ident("cfg") {
+        return Ok(Some(quote! { #meta }));
+    }
+    let Meta::List(list) = meta else {
+        return Ok(None);
+    };
+    if !list.path.is_ident("cfg_attr") {
+        return Ok(None);
+    }
+    let (condition, nested_attrs) = list.parse_args_with(|input: ParseStream<'_>| {
+        let condition = input.parse::<Expr>()?;
+        input.parse::<Token![,]>()?;
+        let attrs = Punctuated::<Meta, Token![,]>::parse_terminated(input)?;
+        Ok((condition, attrs))
+    })?;
+    let mut gates = Vec::new();
+    for attr in nested_attrs {
+        if let Some(gate) = configuration_meta(&attr)? {
+            gates.push(gate);
+        }
+    }
+    Ok((!gates.is_empty()).then(|| quote! { cfg_attr(#condition, #(#gates),*) }))
 }

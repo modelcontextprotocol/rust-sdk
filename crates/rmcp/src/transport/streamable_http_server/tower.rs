@@ -1,10 +1,10 @@
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     convert::Infallible,
     fmt::Display,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     task::{Context, Poll},
     time::Duration,
 };
@@ -212,8 +212,24 @@ impl From<BoxResponse> for ErrorResponse {
 }
 
 type HttpResult<T> = Result<T, ErrorResponse>;
-type RestoreResultSender = tokio::sync::watch::Sender<Option<bool>>;
-type PendingRestores = Arc<tokio::sync::RwLock<HashMap<SessionId, RestoreResultSender>>>;
+
+fn session_not_found_response() -> BoxResponse {
+    Response::builder()
+        .status(http::StatusCode::NOT_FOUND)
+        .body(Full::new(Bytes::from("Not Found: Session not found")).boxed())
+        .expect("valid response")
+}
+
+/// A failed restore must not tell waiting clients that their session expired.
+#[derive(Clone, Copy)]
+enum RestoreStatus {
+    Available,
+    Missing,
+    Failed,
+}
+
+type RestoreResultSender = tokio::sync::watch::Sender<Option<RestoreStatus>>;
+type PendingRestores = Arc<Mutex<HashMap<SessionId, RestoreResultSender>>>;
 
 #[non_exhaustive]
 #[derive(Debug, Clone)]
@@ -1363,6 +1379,51 @@ fn validate_dns_rebinding_headers(
     Ok(())
 }
 
+/// Rejects a request that carries `Mcp-Session-Id`, `MCP-Protocol-Version`,
+/// or `Last-Event-Id`
+/// more than once, even with identical values.
+///
+/// Each carries a single value, and the handlers read the first field line. An
+/// intermediary that resolves duplicates differently (last line, joined
+/// values) would route on a session or version this server never uses, so the
+/// ambiguity is rejected, as `header_str` does for the SEP-2243 headers.
+///
+/// This also applies to requests that never use `Mcp-Session-Id`, such as those
+/// to a stateless server, because an intermediary may still route on it.
+///
+/// `request_id` is the id of the JSON-RPC request in the body, if there is one.
+/// A client drops an error without an id, which would leave its request pending.
+fn reject_duplicate_singleton_headers(
+    headers: &HeaderMap,
+    request_id: Option<RequestId>,
+) -> HttpResult<()> {
+    let is_duplicated = |name| headers.get_all(name).iter().nth(1).is_some();
+
+    if is_duplicated(HEADER_MCP_PROTOCOL_VERSION) {
+        tracing::warn!("rejected request with duplicate {HEADER_MCP_PROTOCOL_VERSION} header");
+        return Err(header_mismatch_jsonrpc_response(
+            request_id,
+            format!("duplicate {HEADER_MCP_PROTOCOL_VERSION} header"),
+        )
+        .into());
+    }
+    if is_duplicated(HEADER_SESSION_ID) {
+        tracing::warn!("rejected request with duplicate {HEADER_SESSION_ID} header");
+        return Err(bad_request_response(&format!(
+            "Bad Request: duplicate {HEADER_SESSION_ID} header"
+        ))
+        .into());
+    }
+    if is_duplicated(HEADER_LAST_EVENT_ID) {
+        tracing::warn!("rejected request with duplicate {HEADER_LAST_EVENT_ID} header");
+        return Err(bad_request_response(&format!(
+            "Bad Request: duplicate {HEADER_LAST_EVENT_ID} header"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 fn validate_origin_header(
     headers: &HeaderMap,
     config: &StreamableHttpServerConfig,
@@ -1573,26 +1634,26 @@ where
 /// Ensures the `pending_restores` map entry is always cleaned up — even when
 /// the future is cancelled mid-await.
 ///
-/// `result` defaults to `false` (failure / cancellation). Only the success path
-/// needs to set it to `true` before returning.
-struct PendingRestoreGuard {
-    pending_restores: PendingRestores,
-    session_id: SessionId,
-    watch_tx: RestoreResultSender,
+/// An early error or cancellation leaves the result at `Failed`.
+struct PendingRestoreGuard<'a> {
+    pending_restores: &'a PendingRestores,
+    session_id: &'a SessionId,
     /// The value that will be broadcast to waiting tasks on drop.
-    result: bool,
+    result: RestoreStatus,
 }
 
-impl Drop for PendingRestoreGuard {
+impl Drop for PendingRestoreGuard<'_> {
     fn drop(&mut self) {
-        // `send` is synchronous — unblocks waiters immediately, no lock needed.
-        let _ = self.watch_tx.send(Some(self.result));
-        // Remove the map entry asynchronously (requires the async write lock).
-        let pending_restores = self.pending_restores.clone();
-        let session_id = self.session_id.clone();
-        tokio::spawn(async move {
-            pending_restores.write().await.remove(&session_id);
-        });
+        // Remove the entry before waking waiters. A new request must not
+        // reuse an AlreadyPresent result after the old handle is removed.
+        let sender = self
+            .pending_restores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(self.session_id);
+        if let Some(sender) = sender {
+            let _ = sender.send(Some(self.result));
+        }
     }
 }
 
@@ -1610,7 +1671,7 @@ where
         let pending_restores = config
             .session_store
             .is_some()
-            .then(|| Arc::new(tokio::sync::RwLock::new(HashMap::new())));
+            .then(|| Arc::new(Mutex::new(HashMap::new())));
         Self {
             config,
             session_manager,
@@ -1903,39 +1964,41 @@ where
             return Ok(false);
         };
 
-        // Serialize concurrent restores for the same session ID.
-        // Write-lock once: if another task is already restoring, subscribe and wait;
-        // otherwise, register ourselves as the restoring task.
-        // Channel value: None = in progress, Some(true) = restored, Some(false) = not found/failed.
-        let (watch_tx, _watch_rx) = tokio::sync::watch::channel(None::<bool>);
-        {
-            let mut pending = pending_restores.write().await;
-            if let Some(tx) = pending.get(session_id) {
-                let mut rx = tx.subscribe();
-                drop(pending);
-                // Wait for the restore to finish, then propagate the outcome.
-                let result = rx
-                    .wait_for(|r| r.is_some())
-                    .await
-                    .map(|r| r.unwrap_or(false))
-                    .unwrap_or(false);
-                return Ok(result);
+        // Only hold the lock while registering or joining a restore.
+        let waiter = {
+            let mut pending = pending_restores
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match pending.entry(session_id.clone()) {
+                Entry::Occupied(entry) => Some(entry.get().subscribe()),
+                Entry::Vacant(entry) => {
+                    entry.insert(RestoreResultSender::new(None));
+                    None
+                }
             }
-            pending.insert(session_id.clone(), watch_tx.clone());
+        };
+        if let Some(mut rx) = waiter {
+            let result = rx.wait_for(Option::is_some).await.ok().and_then(|r| *r);
+            return match result {
+                Some(RestoreStatus::Available) => Ok(true),
+                Some(RestoreStatus::Missing) => Ok(false),
+                Some(RestoreStatus::Failed) | None => {
+                    Err(std::io::Error::other("concurrent session restore failed"))
+                }
+            };
         }
 
-        // Guard: signals waiters and cleans up the map entry on drop
         let mut guard = PendingRestoreGuard {
-            pending_restores: pending_restores.clone(),
-            session_id: session_id.clone(),
-            watch_tx: watch_tx.clone(),
-            result: false,
+            pending_restores,
+            session_id,
+            result: RestoreStatus::Failed,
         };
 
         // --- Step 3: load from external store ---
         let state = match store.load(session_id.as_ref()).await {
             Ok(Some(s)) => s,
             Ok(None) => {
+                guard.result = RestoreStatus::Missing;
                 return Ok(false);
             }
             Err(e) => {
@@ -1957,13 +2020,14 @@ where
         {
             Ok(RestoreOutcome::Restored(t)) => t,
             Ok(RestoreOutcome::AlreadyPresent) => {
-                // Invariant violation: pending_restores ensures only one task can call
-                // restore_session per session ID, so AlreadyPresent is impossible here.
-                return Err(std::io::Error::other(
-                    "restore_session returned AlreadyPresent unexpectedly; session manager might have modified the session store outside of the restore_session API",
-                ));
+                // Another request may have restored the session, or the old
+                // worker's handle may still be awaiting cleanup. Let callers
+                // try it once without replacing it ahead of close_session.
+                guard.result = RestoreStatus::Available;
+                return Ok(true);
             }
             Ok(RestoreOutcome::NotSupported) => {
+                guard.result = RestoreStatus::Missing;
                 return Ok(false);
             }
             Err(e) => {
@@ -2031,7 +2095,7 @@ where
         }
 
         // Restore complete — wake any waiting concurrent requests.
-        guard.result = true;
+        guard.result = RestoreStatus::Available;
 
         tracing::debug!(
             session_id = session_id.as_ref(),
@@ -2039,6 +2103,52 @@ where
         );
         Ok(true)
     }
+
+    async fn restore_or_not_found(
+        &self,
+        session_id: &SessionId,
+        parts: &http::request::Parts,
+    ) -> HttpResult<()> {
+        if self
+            .try_restore_from_store(session_id, parts)
+            .await
+            .map_err(internal_error_response("restore session"))?
+        {
+            Ok(())
+        } else {
+            Err(session_not_found_response().into())
+        }
+    }
+
+    /// The session can close between the presence check and the operation.
+    /// If the check already triggered a restore, don't try another one.
+    async fn with_session_retry<I, T, F>(
+        &self,
+        session_id: &SessionId,
+        mut parts: http::request::Parts,
+        mut input: I,
+        was_present_at_check: bool,
+        context: &str,
+        run: impl Fn(I, http::request::Parts) -> F,
+    ) -> HttpResult<T>
+    where
+        I: Clone,
+        F: Future<Output = Result<T, M::Error>>,
+    {
+        let mut retry = (was_present_at_check && self.config.session_store.is_some())
+            .then(|| (input.clone(), parts.clone()));
+        loop {
+            match run(input, parts).await {
+                Ok(value) => return Ok(value),
+                Err(error) if self.session_manager.is_session_gone(&error) => {
+                    (input, parts) = retry.take().ok_or_else(session_not_found_response)?;
+                    self.restore_or_not_found(session_id, &parts).await?;
+                }
+                Err(error) => return Err(internal_error_response(context)(error).into()),
+            }
+        }
+    }
+
     pub async fn handle<B>(&self, request: Request<B>) -> Response<BoxBody<Bytes, Infallible>>
     where
         B: Body + Send + 'static,
@@ -2096,6 +2206,7 @@ where
                 )
                 .expect("valid response"));
         }
+        reject_duplicate_singleton_headers(request.headers(), None)?;
         let request_uses_legacy_protocol = is_legacy_request(None, request.headers())?;
         let legacy_request = self.config.legacy_session_mode && request_uses_legacy_protocol;
         if !legacy_request {
@@ -2139,18 +2250,7 @@ where
             .map_err(internal_error_response("check session"))?;
         let (parts, _) = request.into_parts();
         if !has_session {
-            // Attempt transparent cross-instance restore from external store.
-            let restored = self
-                .try_restore_from_store(&session_id, &parts)
-                .await
-                .map_err(internal_error_response("restore session"))?;
-            if !restored {
-                // MCP spec: server MUST respond with 404 Not Found for terminated/unknown sessions
-                return Ok(Response::builder()
-                    .status(http::StatusCode::NOT_FOUND)
-                    .body(Full::new(Bytes::from("Not Found: Session not found")).boxed())
-                    .expect("valid response"));
-            }
+            self.restore_or_not_found(&session_id, &parts).await?;
         }
         // Validate MCP-Protocol-Version header (per 2025-06-18 spec)
         validate_protocol_version_header(&parts.headers, false)?;
@@ -2190,10 +2290,15 @@ where
         }
         // No Last-Event-ID — create standalone stream
         let stream = self
-            .session_manager
-            .create_standalone_stream(&session_id)
-            .await
-            .map_err(internal_error_response("create standalone stream"))?;
+            .with_session_retry(
+                &session_id,
+                parts,
+                (),
+                has_session,
+                "create standalone stream",
+                |(), _| self.session_manager.create_standalone_stream(&session_id),
+            )
+            .await?;
         let stream = if let Some(retry) = self.config.sse_retry {
             let priming = if self.session_manager.event_store().is_some() {
                 ServerSseMessage::retry(retry)
@@ -2261,6 +2366,11 @@ where
             Ok(message) => message,
             Err(response) => return Ok(response),
         };
+        let request_id = match &message {
+            ClientJsonRpcMessage::Request(request) => Some(request.id.clone()),
+            _ => None,
+        };
+        reject_duplicate_singleton_headers(&part.headers, request_id)?;
 
         let use_session =
             self.config.legacy_session_mode && is_legacy_request(Some(&message), &part.headers)?;
@@ -2279,18 +2389,7 @@ where
                     .await
                     .map_err(internal_error_response("check session"))?;
                 if !has_session {
-                    // Attempt transparent cross-instance restore from external store.
-                    let restored = self
-                        .try_restore_from_store(&session_id, &part)
-                        .await
-                        .map_err(internal_error_response("restore session"))?;
-                    if !restored {
-                        // MCP spec: server MUST respond with 404 Not Found for terminated/unknown sessions
-                        return Ok(Response::builder()
-                            .status(http::StatusCode::NOT_FOUND)
-                            .body(Full::new(Bytes::from("Not Found: Session not found")).boxed())
-                            .expect("valid response"));
-                    }
+                    self.restore_or_not_found(&session_id, &part).await?;
                 }
 
                 // Validate MCP-Protocol-Version header (per 2025-06-18 spec)
@@ -2300,29 +2399,23 @@ where
                 // Validate SEP-2243 standard headers against the body
                 validate_standard_headers(&part.headers, &message, |name| self.tool_schema(name))?;
 
-                // inject request part to extensions
-                match &mut message {
-                    ClientJsonRpcMessage::Request(req) => {
-                        req.request.extensions_mut().insert(part);
-                    }
-                    ClientJsonRpcMessage::Notification(not) => {
-                        not.notification.extensions_mut().insert(part);
-                    }
-                    _ => {
-                        // skip
-                    }
-                }
-
                 match message {
                     ClientJsonRpcMessage::Request(_) => {
                         // Priming for request-wise streams is handled by the
-                        // session layer (SessionManager::create_stream) which
-                        // has access to the http_request_id for correct event IDs.
+                        // session layer, which knows the http_request_id.
                         let stream = self
-                            .session_manager
-                            .create_stream(&session_id, message)
-                            .await
-                            .map_err(internal_error_response("get session"))?;
+                            .with_session_retry(
+                                &session_id,
+                                part,
+                                message,
+                                has_session,
+                                "get session",
+                                |mut message, parts| {
+                                    message.insert_extension(parts);
+                                    self.session_manager.create_stream(&session_id, message)
+                                },
+                            )
+                            .await?;
                         Ok(sse_stream_response(
                             stream,
                             self.config.sse_keep_alive,
@@ -2332,11 +2425,18 @@ where
                     ClientJsonRpcMessage::Notification(_)
                     | ClientJsonRpcMessage::Response(_)
                     | ClientJsonRpcMessage::Error(_) => {
-                        // handle notification
-                        self.session_manager
-                            .accept_message(&session_id, message)
-                            .await
-                            .map_err(internal_error_response("accept message"))?;
+                        self.with_session_retry(
+                            &session_id,
+                            part,
+                            message,
+                            has_session,
+                            "accept message",
+                            |mut message, parts| {
+                                message.insert_extension(parts);
+                                self.session_manager.accept_message(&session_id, message)
+                            },
+                        )
+                        .await?;
                         Ok(accepted_response())
                     }
                 }
@@ -2597,6 +2697,7 @@ where
         B: Body + Send + 'static,
         B::Error: Display,
     {
+        reject_duplicate_singleton_headers(request.headers(), None)?;
         if !is_legacy_request(None, request.headers())? {
             return Ok(method_not_allowed_response());
         }
@@ -2628,10 +2729,7 @@ where
             };
             if !in_store {
                 // MCP spec: server MUST respond with 404 Not Found for terminated/unknown sessions
-                return Ok(Response::builder()
-                    .status(http::StatusCode::NOT_FOUND)
-                    .body(Full::new(Bytes::from("Not Found: Session not found")).boxed())
-                    .expect("valid response"));
+                return Ok(session_not_found_response());
             }
         }
         // Validate MCP-Protocol-Version header (per 2025-06-18 spec)

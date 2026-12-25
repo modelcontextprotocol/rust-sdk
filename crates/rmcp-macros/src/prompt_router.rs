@@ -3,6 +3,8 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::{ImplItem, ItemImpl, Visibility, parse_quote};
 
+use crate::common::{router_body, router_methods};
+
 #[derive(FromMeta, Debug, Default)]
 #[darling(default)]
 pub struct PromptRouterAttribute {
@@ -27,46 +29,15 @@ pub fn prompt_router(attr: TokenStream, input: TokenStream) -> syn::Result<Token
         .unwrap_or_else(|| format_ident!("prompt_router"));
     let vis = attribute.vis.unwrap_or(Visibility::Inherited);
 
-    let mut prompt_route_fn_calls = Vec::new();
-
-    for item in &mut impl_block.items {
-        if let ImplItem::Fn(fn_item) = item {
-            let has_prompt_attr = fn_item.attrs.iter().any(|attr| {
-                attr.path()
-                    .segments
-                    .last()
-                    .map(|seg| seg.ident == "prompt")
-                    .unwrap_or(false)
-            });
-
-            if has_prompt_attr {
-                let fn_ident = &fn_item.sig.ident;
-                let attr_fn_ident = format_ident!("{}_prompt_attr", fn_ident);
-
-                // Check what parameters the function takes
-                let mut param_names = Vec::new();
-                let mut param_types = Vec::new();
-
-                for input in &fn_item.sig.inputs {
-                    if let syn::FnArg::Typed(pat_type) = input {
-                        // Extract parameter pattern and type
-                        param_types.push(&*pat_type.ty);
-                        param_names.push(&*pat_type.pat);
-                    }
-                }
-
-                // Use the exact same pattern as tool_router
-                prompt_route_fn_calls.push(quote! {
-                    .with_route((Self::#attr_fn_ident(), Self::#fn_ident))
-                });
-            }
-        }
-    }
+    let body = router_body(
+        quote! { rmcp::handler::server::router::prompt::PromptRouter::new() },
+        router_methods(&impl_block, "prompt"),
+        "prompt",
+    )?;
 
     let router_fn: ImplItem = parse_quote! {
         #vis fn #router_fn_ident() -> rmcp::handler::server::router::prompt::PromptRouter<#self_ty> {
-            rmcp::handler::server::router::prompt::PromptRouter::new()
-                #(#prompt_route_fn_calls)*
+            #body
         }
     };
 

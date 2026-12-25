@@ -266,6 +266,11 @@ required-features = ["server", "client"]
 path = "tests/test_tool_macros.rs"
 
 [[test]]
+name = "test_cfg_routers"
+required-features = ["server", "macros"]
+path = "tests/test_cfg_routers.rs"
+
+[[test]]
 name = "test_with_python"
 required-features = [
   "reqwest",
@@ -463,6 +468,11 @@ path = "tests/test_trace_context.rs"
 name = "test_call_tool_contentless_reply"
 required-features = ["client"]
 path = "tests/test_call_tool_contentless_reply.rs"
+
+[[test]]
+name = "test_empty_result_reply"
+required-features = ["client"]
+path = "tests/test_empty_result_reply.rs"
 
 [[test]]
 name = "test_abandoned_request_cancel"

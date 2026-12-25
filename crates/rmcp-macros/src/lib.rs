@@ -353,6 +353,9 @@ pub fn prompt_router(attr: TokenStream, input: TokenStream) -> TokenStream {
 /// implementation block, using a `PromptRouter`. It also auto-generates `get_info()`
 /// with prompts capability enabled if not already provided.
 ///
+/// A `get_prompt` or `list_prompts` already written in the implementation block is kept,
+/// and only the missing one is generated.
+///
 /// ## Usage
 ///
 /// | field     | type   | usage |

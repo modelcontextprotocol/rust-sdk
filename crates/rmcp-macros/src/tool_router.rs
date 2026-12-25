@@ -9,6 +9,8 @@ use proc_macro2::TokenStream;
 use quote::{ToTokens, format_ident, quote};
 use syn::{Ident, ImplItem, ItemImpl, Visibility};
 
+use crate::common::{router_body, router_methods};
+
 #[derive(FromMeta)]
 #[darling(default)]
 pub struct ToolRouterAttribute {
@@ -41,27 +43,7 @@ pub fn tool_router(attr: TokenStream, input: TokenStream) -> syn::Result<TokenSt
         allow_empty,
     } = ToolRouterAttribute::from_list(&attr_args)?;
     let mut item_impl = syn::parse2::<ItemImpl>(input)?;
-    // find all function marked with `#[rmcp::tool]`
-    let tool_attr_fns: Vec<_> = item_impl
-        .items
-        .iter()
-        .filter_map(|item| {
-            if let syn::ImplItem::Fn(fn_item) = item {
-                fn_item
-                    .attrs
-                    .iter()
-                    .any(|attr| {
-                        attr.path()
-                            .segments
-                            .last()
-                            .is_some_and(|seg| seg.ident == "tool")
-                    })
-                    .then_some(&fn_item.sig.ident)
-            } else {
-                None
-            }
-        })
-        .collect();
+    let tool_attr_fns: Vec<_> = router_methods(&item_impl, "tool").collect();
     if tool_attr_fns.is_empty() && !allow_empty {
         return Err(syn::Error::new_spanned(
             &item_impl.self_ty,
@@ -75,17 +57,14 @@ pub fn tool_router(attr: TokenStream, input: TokenStream) -> syn::Result<TokenSt
             ),
         ));
     }
-    let mut routers = Vec::with_capacity(tool_attr_fns.len());
-    for handler in tool_attr_fns {
-        let tool_attr_fn_ident = format_ident!("{handler}_tool_attr");
-        routers.push(quote! {
-            .with_route((Self::#tool_attr_fn_ident(), Self::#handler))
-        })
-    }
+    let body = router_body(
+        quote! { rmcp::handler::server::router::tool::ToolRouter::<Self>::new() },
+        tool_attr_fns,
+        "tool",
+    )?;
     let router_fn = syn::parse2::<ImplItem>(quote! {
         #vis fn #router() -> rmcp::handler::server::router::tool::ToolRouter<Self> {
-            rmcp::handler::server::router::tool::ToolRouter::<Self>::new()
-                #(#routers)*
+            #body
         }
     })?;
     item_impl.items.push(router_fn);

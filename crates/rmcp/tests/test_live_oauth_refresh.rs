@@ -77,6 +77,7 @@ fn stored(client_id: &str, token: OAuthTokenResponse) -> StoredCredentials {
         vec!["openid".into(), "profile".into()],
         None,
     )
+    .with_issuer(Some(token_endpoint()))
 }
 
 /// A store that serializes refreshes the way a shared on-disk store would.

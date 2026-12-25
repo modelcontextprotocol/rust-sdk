@@ -372,9 +372,14 @@ impl<H: ServerHandler> Service<RoleServer> for H {
                 let client_declared_tasks = context
                     .client_capabilities()
                     .is_some_and(|caps| caps.supports_tasks());
-                let response = self.call_tool(request.params, context).await?;
-                reject_undeclared_task(&response, client_declared_tasks)?;
-                Ok(ServerResult::from(response))
+                // Chained rather than `?`, so handler errors still reach the
+                // protocol-version shaping below (SEP-2164 remap).
+                self.call_tool(request.params, context)
+                    .await
+                    .and_then(|response| {
+                        reject_undeclared_task(&response, client_declared_tasks)?;
+                        Ok(ServerResult::from(response))
+                    })
             }
             ClientRequest::ListToolsRequest(request) => self
                 .list_tools(request.params, context)
@@ -418,9 +423,12 @@ impl<H: ServerHandler> Service<RoleServer> for H {
             }
             ClientRequest::ListSkillsRequest(request) => {
                 validate_skills_capability::<ListSkillsRequestMethod, _>(self, false)?;
-                let result = self.list_skills(request.params, context).await?;
-                validate_skills(&result.skills).map_err(invalid_handler_result)?;
-                Ok(ServerResult::ListSkillsResult(result))
+                self.list_skills(request.params, context)
+                    .await
+                    .and_then(|result| {
+                        validate_skills(&result.skills).map_err(invalid_handler_result)?;
+                        Ok(ServerResult::ListSkillsResult(result))
+                    })
             }
             ClientRequest::GetSkillRequest(request) => {
                 validate_skills_capability::<GetSkillRequestMethod, _>(self, false)?;
@@ -431,15 +439,18 @@ impl<H: ServerHandler> Service<RoleServer> for H {
                     ));
                 }
                 let uri = request.params.uri.clone();
-                let result = self.get_skill(request.params, context).await?;
-                if result.skill.uri != uri {
-                    return Err(invalid_handler_result(format_args!(
-                        "skill uri {} does not match the request {uri}",
-                        result.skill.uri
-                    )));
-                }
-                result.skill.validate().map_err(invalid_handler_result)?;
-                Ok(ServerResult::GetSkillResult(result))
+                self.get_skill(request.params, context)
+                    .await
+                    .and_then(|result| {
+                        if result.skill.uri != uri {
+                            return Err(invalid_handler_result(format_args!(
+                                "skill uri {} does not match the request {uri}",
+                                result.skill.uri
+                            )));
+                        }
+                        result.skill.validate().map_err(invalid_handler_result)?;
+                        Ok(ServerResult::GetSkillResult(result))
+                    })
             }
             ClientRequest::ReadResourceDirectoryRequest(request) => {
                 validate_skills_capability::<ReadResourceDirectoryRequestMethod, _>(self, true)?;
@@ -494,6 +505,21 @@ macro_rules! server_handler_methods {
             std::future::ready(Ok(()))
         }
         // handle requests
+        /// Handle the `initialize` request.
+        ///
+        /// Nothing sent through `context.peer` reaches the client before the
+        /// response returned here, so the peer behaves differently until this
+        /// returns:
+        ///
+        /// - A notification sent through `context.peer` is queued and written
+        ///   right after the `InitializeResult`. `Ok` means it was queued, not
+        ///   yet sent.
+        /// - Queued notifications are dropped if this returns an error.
+        /// - A request sent through the peer fails at once with
+        ///   [`ServiceError::McpError`](crate::ServiceError::McpError) carrying
+        ///   [`ErrorCode::INVALID_REQUEST`], including one sent by a task spawned
+        ///   here. Send requests after initialization, for example from
+        ///   [`Self::on_initialized`].
         fn initialize(
             &self,
             request: InitializeRequestParams,

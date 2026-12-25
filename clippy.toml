@@ -1,2 +1,4 @@
 too-many-arguments-threshold = 10
 check-private-items = false
+# Public error types carry protocol messages; boxing them would break the API.
+large-error-threshold = 512

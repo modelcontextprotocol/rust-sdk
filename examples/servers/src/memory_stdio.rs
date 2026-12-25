@@ -9,7 +9,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let generic_service = GenericService::new(memory_service);
 
-    println!("start server, connect to standard input/output");
+    eprintln!("start server, connect to standard input/output");
 
     let io = (tokio::io::stdin(), tokio::io::stdout());
 

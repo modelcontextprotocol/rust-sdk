@@ -15,7 +15,11 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 /// Example: OAuth 2.0 Client Credentials flow (SEP-1046)
 ///
 /// Usage:
-///   cargo run -p mcp-client-examples --example clients_client_credentials -- <server_url> <client_id> <client_secret>
+///   cargo run -p mcp-client-examples --example clients_client_credentials -- <server_url> <client_id> <client_secret> [expected_issuer]
+///
+/// Pass `expected_issuer` when you know which authorization server the client
+/// is registered with. Authentication then fails unless the server's metadata
+/// names that issuer.
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::registry()
@@ -29,16 +33,17 @@ async fn main() -> Result<()> {
     let args: Vec<String> = env::args().collect();
     let server_url = args
         .get(1)
-        .context("Usage: <server_url> <client_id> <client_secret>")?
+        .context("Usage: <server_url> <client_id> <client_secret> [expected_issuer]")?
         .clone();
     let client_id = args
         .get(2)
-        .context("Usage: <server_url> <client_id> <client_secret>")?
+        .context("Usage: <server_url> <client_id> <client_secret> [expected_issuer]")?
         .clone();
     let client_secret = args
         .get(3)
-        .context("Usage: <server_url> <client_id> <client_secret>")?
+        .context("Usage: <server_url> <client_id> <client_secret> [expected_issuer]")?
         .clone();
+    let expected_issuer = args.get(4).cloned();
 
     tracing::info!("Connecting to MCP server at: {}", server_url);
     tracing::info!("Using client_id: {}", client_id);
@@ -47,6 +52,14 @@ async fn main() -> Result<()> {
     let mut oauth_state = OAuthState::new(&server_url, None)
         .await
         .context("Failed to initialize OAuth state")?;
+
+    // Only use the authorization server the client is registered with
+    if let Some(expected_issuer) = expected_issuer {
+        tracing::info!("Expecting authorization server issuer: {}", expected_issuer);
+        oauth_state
+            .set_expected_issuer(expected_issuer)
+            .context("Failed to set the expected issuer")?;
+    }
 
     let config = ClientCredentialsConfig::ClientSecret {
         client_id,
