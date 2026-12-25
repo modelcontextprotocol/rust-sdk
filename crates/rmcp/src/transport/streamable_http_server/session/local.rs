@@ -390,6 +390,9 @@ pub struct LocalSessionWorker {
     id: SessionId,
     next_http_request_id: HttpRequestId,
     tx_router: HashMap<HttpRequestId, HttpRequestWise>,
+    /// Completed channels and when they completed, oldest first. The TTL is the same for all of
+    /// them, so this is also the order in which they expire.
+    completed_channels: VecDeque<(Instant, HttpRequestId)>,
     resource_router: HashMap<ResourceKey, HttpRequestId>,
     common: CachedTx,
     /// Shadow senders for secondary SSE streams (e.g. from POST EventSource
@@ -463,7 +466,10 @@ impl LocalSessionWorker {
         };
         tracing::debug!(http_request_id, "close http request wise channel");
         let resources: Vec<_> = channel.resources.drain().collect();
-        channel.completed_at = Some(Instant::now());
+        let completed_at = Instant::now();
+        channel.completed_at = Some(completed_at);
+        self.completed_channels
+            .push_back((completed_at, http_request_id));
         // Close the sender so the client's SSE stream ends,
         // but keep the entry so the cache is available for
         // late resume requests.
@@ -543,16 +549,23 @@ impl LocalSessionWorker {
     }
     fn evict_expired_channels(&mut self) {
         let ttl = self.session_config.completed_cache_ttl;
-        self.tx_router
-            .retain(|_, rw| rw.completed_at.is_none_or(|at| at.elapsed() < ttl));
+        while let Some(&(completed_at, id)) = self.completed_channels.front()
+            && completed_at.elapsed() >= ttl
+        {
+            self.completed_channels.pop_front();
+            // The channel may have been closed, or have completed again, since then.
+            if self
+                .tx_router
+                .get(&id)
+                .is_some_and(|rw| rw.completed_at == Some(completed_at))
+            {
+                self.tx_router.remove(&id);
+            }
+        }
     }
     fn next_completed_eviction_deadline(&self) -> Option<Instant> {
-        let ttl = self.session_config.completed_cache_ttl;
-        self.tx_router
-            .values()
-            .filter_map(|rw| rw.completed_at)
-            .filter_map(|at| at.checked_add(ttl))
-            .min()
+        let (completed_at, _) = self.completed_channels.front()?;
+        completed_at.checked_add(self.session_config.completed_cache_ttl)
     }
     fn next_http_request_id(&mut self) -> HttpRequestId {
         let id = self.next_http_request_id;
@@ -1446,6 +1459,7 @@ fn create_local_session_with_event_store(
         next_http_request_id: 0,
         id,
         tx_router: HashMap::new(),
+        completed_channels: VecDeque::new(),
         resource_router: HashMap::new(),
         common,
         shadow_txs: Vec::new(),
@@ -1722,6 +1736,35 @@ mod completed_channel_resume_tests {
             .unwrap_err();
         assert!(matches!(err, SessionError::ChannelClosed(Some(0))));
         assert!(worker.tx_router.is_empty());
+    }
+
+    /// A request sent to a completed channel completes it again, which restarts the TTL.
+    #[tokio::test(start_paused = true)]
+    async fn completing_a_channel_again_restarts_its_ttl() {
+        const TTL: Duration = SessionConfig::DEFAULT_COMPLETED_CACHE_TTL;
+        let (_handle, mut worker) = create_local_session("test-session", SessionConfig::default());
+        let _receiver = worker.establish_request_wise_channel().await.unwrap();
+
+        for id in [1, 2] {
+            let req_id = RequestId::Number(id);
+            worker.register_resource(ResourceKey::McpRequestId(req_id.clone()), 0);
+            worker
+                .handle_server_message(ServerJsonRpcMessage::response(
+                    ServerResult::EmptyResult(EmptyResult {}),
+                    req_id,
+                ))
+                .await
+                .unwrap();
+            tokio::time::advance(TTL * 2 / 3).await;
+        }
+
+        // The first completion was 4/3 of the TTL ago, the second one 2/3.
+        let resumed = worker.resume("0/0".parse().unwrap()).await.unwrap();
+        assert_eq!(drain_receiver(resumed).await.len(), 2);
+
+        tokio::time::advance(TTL / 3).await;
+        let err = worker.resume("0/0".parse().unwrap()).await.unwrap_err();
+        assert!(matches!(err, SessionError::ChannelClosed(Some(0))));
     }
 
     struct DropDetector(Arc<std::sync::atomic::AtomicBool>);
@@ -2044,6 +2087,82 @@ mod completed_channel_resume_tests {
             .await
             .unwrap_err();
         assert!(matches!(err, SessionError::ChannelClosed(Some(id)) if id == http_request_id));
+    }
+
+    /// Answers a request. The returned reference is dead once the cached response is evicted.
+    async fn answer_request(
+        transport: &mut WorkerTransport<LocalSessionWorker>,
+        receiver: StreamableHttpMessageReceiver,
+        request_id: RequestId,
+    ) -> std::sync::Weak<ServerJsonRpcMessage> {
+        use crate::transport::Transport;
+
+        transport
+            .send(ServerJsonRpcMessage::response(
+                ServerResult::EmptyResult(EmptyResult {}),
+                request_id,
+            ))
+            .await
+            .unwrap();
+        let events = drain_receiver(receiver).await;
+        Arc::downgrade(events.last().unwrap().message.as_ref().unwrap())
+    }
+
+    /// Channels expire in the order in which their requests completed, not in the order in which
+    /// they were opened.
+    #[tokio::test(start_paused = true)]
+    async fn idle_session_evicts_each_completed_channel_at_its_own_ttl() {
+        let config = SessionConfig {
+            keep_alive: None,
+            completed_cache_ttl: Duration::from_secs(60),
+            ..SessionConfig::default()
+        };
+        let (handle, mut transport) = spawn_initialized_session(config).await;
+        let slow = start_ping_request(&handle, &mut transport, RequestId::Number(2)).await;
+        let late = start_ping_request(&handle, &mut transport, RequestId::Number(3)).await;
+        let early = start_ping_request(&handle, &mut transport, RequestId::Number(4)).await;
+
+        let early = answer_request(&mut transport, early, RequestId::Number(4)).await;
+        advance(Duration::from_secs(20)).await;
+        let late = answer_request(&mut transport, late, RequestId::Number(3)).await;
+
+        advance(Duration::from_secs(39)).await;
+        assert_eq!((early.strong_count(), late.strong_count()), (1, 1));
+        advance(Duration::from_secs(1)).await;
+        assert_eq!((early.strong_count(), late.strong_count()), (0, 1));
+        advance(Duration::from_secs(19)).await;
+        assert_eq!((early.strong_count(), late.strong_count()), (0, 1));
+        advance(Duration::from_secs(1)).await;
+        assert_eq!((early.strong_count(), late.strong_count()), (0, 0));
+
+        // The unanswered request has outlived the TTL and still gets its response.
+        let slow = answer_request(&mut transport, slow, RequestId::Number(2)).await;
+        assert_eq!(slow.strong_count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_a_completed_channel_early_does_not_affect_later_evictions() {
+        let config = SessionConfig {
+            keep_alive: None,
+            completed_cache_ttl: Duration::from_secs(60),
+            ..SessionConfig::default()
+        };
+        let (handle, mut transport) = spawn_initialized_session(config).await;
+        let closed = start_ping_request(&handle, &mut transport, RequestId::Number(2)).await;
+        let closed_id = closed.http_request_id.unwrap();
+        let kept = start_ping_request(&handle, &mut transport, RequestId::Number(3)).await;
+
+        let closed = answer_request(&mut transport, closed, RequestId::Number(2)).await;
+        advance(Duration::from_secs(20)).await;
+        let kept = answer_request(&mut transport, kept, RequestId::Number(3)).await;
+        handle.close_request_wise_channel(closed_id).await.unwrap();
+        assert_eq!((closed.strong_count(), kept.strong_count()), (0, 1));
+
+        // The closed channel would have expired after 40 of these 59 seconds.
+        advance(Duration::from_secs(59)).await;
+        assert_eq!(kept.strong_count(), 1);
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(kept.strong_count(), 0);
     }
 
     #[tokio::test(start_paused = true)]
