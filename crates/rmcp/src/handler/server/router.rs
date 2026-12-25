@@ -1,4 +1,10 @@
-use std::{borrow::Cow, sync::Arc};
+use std::{
+    borrow::Cow,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use prompt::{IntoPromptRoute, PromptRoute};
 use tool::{IntoToolRoute, ToolRoute};
@@ -25,6 +31,10 @@ pub struct Router<S> {
     pub prompt_router: prompt::PromptRouter<S>,
     pub service: Arc<S>,
     peer_slot: Arc<std::sync::OnceLock<crate::service::Peer<RoleServer>>>,
+    /// Tracks whether the wrapped handler has ever returned a paginated
+    /// result (`next_cursor: Some`). Used to distinguish handler-issued
+    /// cursors from unissued ones on the Ok branch of List*/List*.
+    has_paginated: AtomicBool,
 }
 
 impl<S> Router<S>
@@ -40,6 +50,7 @@ where
             prompt_router: prompt::PromptRouter::new(),
             service: Arc::new(service),
             peer_slot,
+            has_paginated: AtomicBool::new(false),
         }
     }
 
@@ -196,7 +207,22 @@ where
                     .handle_request(ClientRequest::ListToolsRequest(request), context)
                     .await
                 {
-                    Ok(ServerResult::ListToolsResult(result)) => result,
+                    Ok(ServerResult::ListToolsResult(result)) => {
+                        if result.next_cursor.is_some() {
+                            self.has_paginated.store(true, Ordering::Relaxed);
+                        }
+                        // If the wrapped handler has never paginated, reject
+                        // any cursor the client sent — it was not issued by
+                        // this handler. Otherwise an unissued cursor silently
+                        // drops routed items instead of returning -32602.
+                        // Once the handler has paginated at least once,
+                        // cursors are considered potentially valid (the
+                        // handler validates them).
+                        if !first_page && !self.has_paginated.load(Ordering::Relaxed) {
+                            cursor_check?;
+                        }
+                        result
+                    }
                     Err(error) if error.code == crate::model::ErrorCode::METHOD_NOT_FOUND => {
                         cursor_check?;
                         ListToolsResult::default()
@@ -250,7 +276,22 @@ where
                     .handle_request(ClientRequest::ListPromptsRequest(request), context)
                     .await
                 {
-                    Ok(ServerResult::ListPromptsResult(result)) => result,
+                    Ok(ServerResult::ListPromptsResult(result)) => {
+                        if result.next_cursor.is_some() {
+                            self.has_paginated.store(true, Ordering::Relaxed);
+                        }
+                        // If the wrapped handler has never paginated, reject
+                        // any cursor the client sent — it was not issued by
+                        // this handler. Otherwise an unissued cursor silently
+                        // drops routed items instead of returning -32602.
+                        // Once the handler has paginated at least once,
+                        // cursors are considered potentially valid (the
+                        // handler validates them).
+                        if !first_page && !self.has_paginated.load(Ordering::Relaxed) {
+                            cursor_check?;
+                        }
+                        result
+                    }
                     Err(error) if error.code == crate::model::ErrorCode::METHOD_NOT_FOUND => {
                         cursor_check?;
                         ListPromptsResult::default()

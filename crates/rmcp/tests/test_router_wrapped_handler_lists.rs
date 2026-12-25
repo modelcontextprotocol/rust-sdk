@@ -108,6 +108,42 @@ impl ServerHandler for DefaultDeclared {
     }
 }
 
+struct NonPaginatedPromptHandler;
+impl ServerHandler for NonPaginatedPromptHandler {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_prompts().build())
+    }
+    async fn list_prompts(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, McpError> {
+        Ok(ListPromptsResult {
+            prompts: vec![mk_prompt("handler-prompt", "h")],
+            next_cursor: None,
+            ..Default::default()
+        })
+    }
+}
+
+struct NonPaginatedToolHandler;
+impl ServerHandler for NonPaginatedToolHandler {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+    async fn list_tools(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        Ok(ListToolsResult {
+            tools: vec![mk_tool("handler-tool", "h")],
+            next_cursor: None,
+            ..Default::default()
+        })
+    }
+}
+
 fn mk_prompt(name: &str, desc: &str) -> Prompt {
     serde_json::from_value(serde_json::json!({ "name": name, "description": desc }))
         .expect("prompt")
@@ -254,4 +290,56 @@ async fn default_handler_and_router_reject_unissued_cursor() {
         err_code(c2.list_tools(bad_cursor()).await),
         ErrorCode::INVALID_PARAMS
     );
+}
+
+#[tokio::test]
+async fn router_rejects_unissued_cursor_on_non_paginating_handler_prompts() {
+    let r = Router::new(NonPaginatedPromptHandler).with_prompt(mk_route("routed", "r", "r"));
+    let c = connect(r).await;
+    assert_eq!(
+        err_code(c.list_prompts(bad_cursor()).await),
+        ErrorCode::INVALID_PARAMS
+    );
+}
+
+#[tokio::test]
+async fn router_rejects_unissued_cursor_on_non_paginating_handler_tools() {
+    let mut r = Router::new(NonPaginatedToolHandler).with_tool(mk_tool_route("routed", "r"));
+    r.tool_router.transparent_when_not_found = true;
+    let c = connect(r).await;
+    assert_eq!(
+        err_code(c.list_tools(bad_cursor()).await),
+        ErrorCode::INVALID_PARAMS
+    );
+}
+
+#[tokio::test]
+async fn router_accepts_handler_cursor_on_paginating_handler_prompts() {
+    let r = Router::new(PaginatedPromptHandler).with_prompt(mk_route("routed", "r", "r"));
+    let c = connect(r).await;
+    let p1 = c.list_prompts(None).await.expect("page 1");
+    let cursor = p1.next_cursor.expect("page-1 should issue a cursor");
+    let p2 = c
+        .list_prompts(Some(
+            PaginatedRequestParams::default().with_cursor(Some(cursor)),
+        ))
+        .await
+        .expect("page 2");
+    assert_eq!(p2.next_cursor, None);
+}
+
+#[tokio::test]
+async fn router_accepts_handler_cursor_on_paginating_handler_tools() {
+    let mut r = Router::new(PaginatedToolHandler).with_tool(mk_tool_route("routed", "r"));
+    r.tool_router.transparent_when_not_found = true;
+    let c = connect(r).await;
+    let p1 = c.list_tools(None).await.expect("page 1");
+    let cursor = p1.next_cursor.expect("page-1 should issue a cursor");
+    let p2 = c
+        .list_tools(Some(
+            PaginatedRequestParams::default().with_cursor(Some(cursor)),
+        ))
+        .await
+        .expect("page 2");
+    assert_eq!(p2.next_cursor, None);
 }
