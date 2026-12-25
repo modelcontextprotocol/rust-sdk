@@ -1,4 +1,10 @@
-use std::{borrow::Cow, sync::Arc};
+use std::{
+    borrow::Cow,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use prompt::{IntoPromptRoute, PromptRoute};
 use tool::{IntoToolRoute, ToolRoute};
@@ -25,6 +31,10 @@ pub struct Router<S> {
     pub prompt_router: prompt::PromptRouter<S>,
     pub service: Arc<S>,
     peer_slot: Arc<std::sync::OnceLock<crate::service::Peer<RoleServer>>>,
+    /// Tracks whether the wrapped handler has ever returned a paginated
+    /// result (`next_cursor: Some`). Used to distinguish handler-issued
+    /// cursors from unissued ones on the Ok branch of List*/List*.
+    has_paginated: AtomicBool,
 }
 
 impl<S> Router<S>
@@ -40,6 +50,7 @@ where
             prompt_router: prompt::PromptRouter::new(),
             service: Arc::new(service),
             peer_slot,
+            has_paginated: AtomicBool::new(false),
         }
     }
 
@@ -178,13 +189,60 @@ where
             }
             ClientRequest::ListToolsRequest(request) => {
                 validate_request_meta(self, &context, false)?;
-                reject_cursor(request.params.as_ref())?;
-                let tools = self.tool_router.list_all();
+                if !self.tool_router.transparent_when_not_found {
+                    reject_cursor(request.params.as_ref())?;
+                    let tools = self.tool_router.list_all();
+                    return shape_result_for_protocol_version(
+                        Ok(ServerResult::ListToolsResult(ListToolsResult {
+                            tools,
+                            ..Default::default()
+                        })),
+                        protocol_version.as_ref(),
+                    );
+                }
+                let cursor_check = reject_cursor(request.params.as_ref());
+                let first_page = cursor_check.is_ok();
+                let mut result = match self
+                    .service
+                    .handle_request(ClientRequest::ListToolsRequest(request), context)
+                    .await
+                {
+                    Ok(ServerResult::ListToolsResult(result)) => {
+                        if result.next_cursor.is_some() {
+                            self.has_paginated.store(true, Ordering::Relaxed);
+                        }
+                        // If the wrapped handler has never paginated, reject
+                        // any cursor the client sent — it was not issued by
+                        // this handler. Otherwise an unissued cursor silently
+                        // drops routed items instead of returning -32602.
+                        // Once the handler has paginated at least once,
+                        // cursors are considered potentially valid (the
+                        // handler validates them).
+                        if !first_page && !self.has_paginated.load(Ordering::Relaxed) {
+                            cursor_check?;
+                        }
+                        result
+                    }
+                    Err(error) if error.code == crate::model::ErrorCode::METHOD_NOT_FOUND => {
+                        cursor_check?;
+                        ListToolsResult::default()
+                    }
+                    other => return other,
+                };
+                let mut tools = if first_page {
+                    self.tool_router.list_all()
+                } else {
+                    Vec::new()
+                };
+                tools.extend(
+                    result
+                        .tools
+                        .into_iter()
+                        .filter(|tool| !self.tool_router.map.contains_key(tool.name.as_ref())),
+                );
+                result.tools = tools;
                 shape_result_for_protocol_version(
-                    Ok(ServerResult::ListToolsResult(ListToolsResult {
-                        tools,
-                        ..Default::default()
-                    })),
+                    Ok(ServerResult::ListToolsResult(result)),
                     protocol_version.as_ref(),
                 )
             }
@@ -211,13 +269,49 @@ where
             }
             ClientRequest::ListPromptsRequest(request) => {
                 validate_request_meta(self, &context, false)?;
-                reject_cursor(request.params.as_ref())?;
-                let prompts = self.prompt_router.list_all();
+                let cursor_check = reject_cursor(request.params.as_ref());
+                let first_page = cursor_check.is_ok();
+                let mut result = match self
+                    .service
+                    .handle_request(ClientRequest::ListPromptsRequest(request), context)
+                    .await
+                {
+                    Ok(ServerResult::ListPromptsResult(result)) => {
+                        if result.next_cursor.is_some() {
+                            self.has_paginated.store(true, Ordering::Relaxed);
+                        }
+                        // If the wrapped handler has never paginated, reject
+                        // any cursor the client sent — it was not issued by
+                        // this handler. Otherwise an unissued cursor silently
+                        // drops routed items instead of returning -32602.
+                        // Once the handler has paginated at least once,
+                        // cursors are considered potentially valid (the
+                        // handler validates them).
+                        if !first_page && !self.has_paginated.load(Ordering::Relaxed) {
+                            cursor_check?;
+                        }
+                        result
+                    }
+                    Err(error) if error.code == crate::model::ErrorCode::METHOD_NOT_FOUND => {
+                        cursor_check?;
+                        ListPromptsResult::default()
+                    }
+                    other => return other,
+                };
+                let mut prompts = if first_page {
+                    self.prompt_router.list_all()
+                } else {
+                    Vec::new()
+                };
+                prompts.extend(
+                    result
+                        .prompts
+                        .into_iter()
+                        .filter(|prompt| !self.prompt_router.has_route(prompt.name.as_ref())),
+                );
+                result.prompts = prompts;
                 shape_result_for_protocol_version(
-                    Ok(ServerResult::ListPromptsResult(ListPromptsResult {
-                        prompts,
-                        ..Default::default()
-                    })),
+                    Ok(ServerResult::ListPromptsResult(result)),
                     protocol_version.as_ref(),
                 )
             }
@@ -304,5 +398,111 @@ mod tests {
             recv_notification(&mut rx).await,
             ServerNotification::ToolListChangedNotification(_)
         ));
+    }
+
+    #[cfg(all(feature = "client", not(feature = "local")))]
+    #[tokio::test]
+    async fn test_router_lists_wrapped_handler_tools_when_transparent() {
+        use crate::{
+            ServiceExt,
+            model::{
+                CallToolRequestParams, CallToolResponse, ContentBlock, ErrorCode, ListToolsResult,
+                PaginatedRequestParams, ServerCapabilities, ServerConfig,
+            },
+            service::RequestContext,
+        };
+        struct ToolHandler(Vec<Tool>);
+        impl ServerHandler for ToolHandler {
+            fn get_info(&self) -> ServerConfig {
+                ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            }
+            async fn list_tools(
+                &self,
+                _: Option<PaginatedRequestParams>,
+                _: RequestContext<RoleServer>,
+            ) -> Result<ListToolsResult, crate::ErrorData> {
+                Ok(ListToolsResult {
+                    tools: self.0.clone(),
+                    ..Default::default()
+                })
+            }
+            async fn call_tool(
+                &self,
+                req: CallToolRequestParams,
+                _: RequestContext<RoleServer>,
+            ) -> Result<CallToolResponse, crate::ErrorData> {
+                let text = format!("from handler: {}", req.name);
+                Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into())
+            }
+        }
+        let mk =
+            |n: &str, d: &str| Tool::new(n.to_owned(), d.to_owned(), Arc::new(Default::default()));
+        let rt = |n: &str, d: &str| {
+            tool::ToolRoute::new_dyn(mk(n, d), |_| {
+                Box::pin(async { Ok(CallToolResult::default().into()) })
+            })
+        };
+        let opaque =
+            Router::new(ToolHandler(vec![mk("handler-tool", "h")])).with_tool(rt("routed", "r"));
+        let (st, ct) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let _ = opaque.serve(st).await.unwrap().waiting().await;
+        });
+        let oc = ().serve(ct).await.unwrap();
+        let onames: Vec<_> = oc
+            .list_tools(None)
+            .await
+            .unwrap()
+            .tools
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(onames, vec!["routed"]);
+
+        let mut r = Router::new(ToolHandler(vec![
+            mk("shared", "h"),
+            mk("handler-tool", "h"),
+        ]))
+        .with_tool(rt("routed", "r"))
+        .with_tool(rt("shared", "r"));
+        r.tool_router.transparent_when_not_found = true;
+        let (st, ct) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let _ = r.serve(st).await.unwrap().waiting().await;
+        });
+        let c = ().serve(ct).await.unwrap();
+        let listed = c.list_tools(None).await.unwrap();
+        let names: Vec<&str> = listed.tools.iter().map(|t| t.name.as_ref()).collect();
+        assert_eq!(names, vec!["routed", "shared", "handler-tool"]);
+        assert_eq!(listed.tools[1].description.as_deref(), Some("r"));
+        let res = c
+            .call_tool(CallToolRequestParams::new("handler-tool"))
+            .await
+            .unwrap();
+        assert!(
+            serde_json::to_value(&res)
+                .unwrap()
+                .to_string()
+                .contains("from handler: handler-tool")
+        );
+
+        struct DefaultTools;
+        impl ServerHandler for DefaultTools {
+            fn get_info(&self) -> ServerConfig {
+                ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            }
+        }
+        let mut dr = Router::new(DefaultTools);
+        dr.tool_router.transparent_when_not_found = true;
+        let (st, ct) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let _ = dr.serve(st).await.unwrap().waiting().await;
+        });
+        let dc = ().serve(ct).await.unwrap();
+        let cur = PaginatedRequestParams::default().with_cursor(Some("unissued".into()));
+        let err = dc.list_tools(Some(cur)).await.unwrap_err();
+        assert!(
+            matches!(err, crate::ServiceError::McpError(e) if e.code == ErrorCode::INVALID_PARAMS)
+        );
     }
 }

@@ -552,7 +552,8 @@ macro_rules! server_handler_methods {
             context: RequestContext<RoleServer>,
         ) -> impl Future<Output = Result<ListPromptsResult, McpError>> + MaybeSendFuture + '_ {
             std::future::ready(if self.get_info().capabilities.prompts.is_some() {
-                Ok(ListPromptsResult::default())
+                crate::handler::server::common::reject_cursor(request.as_ref())
+                    .map(|()| ListPromptsResult::default())
             } else {
                 Err(McpError::method_not_found::<ListPromptsRequestMethod>())
             })
@@ -680,7 +681,8 @@ macro_rules! server_handler_methods {
             context: RequestContext<RoleServer>,
         ) -> impl Future<Output = Result<ListToolsResult, McpError>> + MaybeSendFuture + '_ {
             std::future::ready(if self.get_info().capabilities.tools.is_some() {
-                Ok(ListToolsResult::default())
+                crate::handler::server::common::reject_cursor(request.as_ref())
+                    .map(|()| ListToolsResult::default())
             } else {
                 Err(McpError::method_not_found::<ListToolsRequestMethod>())
             })
