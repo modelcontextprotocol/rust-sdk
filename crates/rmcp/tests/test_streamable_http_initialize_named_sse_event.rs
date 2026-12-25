@@ -89,16 +89,9 @@ async fn initialize_skips_several_named_events_before_result() {
 async fn initialize_explicit_message_event_is_still_parsed() {
     let uri = spawn_server("event: message\ndata: not json\n\n").await;
     // The bad payload must not be skipped (a valid result follows it, so
-    // skipping would make initialize succeed). How the failure surfaces
-    // depends on the `local` feature: a transport error, or a closed
-    // connection once the worker stops on that error.
+    // skipping would make initialize succeed). The worker stops on the
+    // parse error, so initialize sees the connection close.
     match serve(uri).await {
-        Err(ClientInitializeError::TransportError { error, .. }) => {
-            assert!(
-                error.to_string().contains("Deserialize error"),
-                "expected a deserialize error, got: {error}"
-            );
-        }
         Err(ClientInitializeError::ConnectionClosed(_)) => {}
         other => panic!("expected initialize to fail on the malformed message, got: {other:?}"),
     }
