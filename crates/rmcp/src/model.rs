@@ -625,11 +625,20 @@ pub struct JsonRpcNotification<N = Notification> {
 ///
 /// These codes follow the JSON-RPC 2.0 specification and provide
 /// standardized error reporting across all MCP implementations.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
 #[serde(transparent)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[expect(clippy::exhaustive_structs, reason = "intentionally exhaustive")]
 pub struct ErrorCode(pub i32);
+
+impl<'de> Deserialize<'de> for ErrorCode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        serde_impl::json_integer::value(deserializer).map(Self)
+    }
+}
 
 impl ErrorCode {
     /// The request used a protocol version the server does not support.
