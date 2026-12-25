@@ -189,46 +189,36 @@ where
                         protocol_version.as_ref(),
                     );
                 }
-                let has_cursor = request
-                    .params
-                    .as_ref()
-                    .is_some_and(|params| params.cursor.is_some());
                 let cursor_check = reject_cursor(request.params.as_ref());
-                match self
+                let first_page = cursor_check.is_ok();
+                let mut result = match self
                     .service
                     .handle_request(ClientRequest::ListToolsRequest(request), context)
                     .await
                 {
-                    Ok(ServerResult::ListToolsResult(mut result)) => {
-                        let mut tools = if has_cursor {
-                            Vec::new()
-                        } else {
-                            self.tool_router.list_all()
-                        };
-                        tools.extend(
-                            result.tools.into_iter().filter(|tool| {
-                                !self.tool_router.map.contains_key(tool.name.as_ref())
-                            }),
-                        );
-                        result.tools = tools;
-                        shape_result_for_protocol_version(
-                            Ok(ServerResult::ListToolsResult(result)),
-                            protocol_version.as_ref(),
-                        )
-                    }
+                    Ok(ServerResult::ListToolsResult(result)) => result,
                     Err(error) if error.code == crate::model::ErrorCode::METHOD_NOT_FOUND => {
                         cursor_check?;
-                        let tools = self.tool_router.list_all();
-                        shape_result_for_protocol_version(
-                            Ok(ServerResult::ListToolsResult(ListToolsResult {
-                                tools,
-                                ..Default::default()
-                            })),
-                            protocol_version.as_ref(),
-                        )
+                        ListToolsResult::default()
                     }
-                    other => other,
-                }
+                    other => return other,
+                };
+                let mut tools = if first_page {
+                    self.tool_router.list_all()
+                } else {
+                    Vec::new()
+                };
+                tools.extend(
+                    result
+                        .tools
+                        .into_iter()
+                        .filter(|tool| !self.tool_router.map.contains_key(tool.name.as_ref())),
+                );
+                result.tools = tools;
+                shape_result_for_protocol_version(
+                    Ok(ServerResult::ListToolsResult(result)),
+                    protocol_version.as_ref(),
+                )
             }
             ClientRequest::GetPromptRequest(request) => {
                 if self.prompt_router.has_route(request.params.name.as_ref()) {
@@ -253,46 +243,36 @@ where
             }
             ClientRequest::ListPromptsRequest(request) => {
                 validate_request_meta(self, &context, false)?;
-                let has_cursor = request
-                    .params
-                    .as_ref()
-                    .is_some_and(|params| params.cursor.is_some());
                 let cursor_check = reject_cursor(request.params.as_ref());
-                match self
+                let first_page = cursor_check.is_ok();
+                let mut result = match self
                     .service
                     .handle_request(ClientRequest::ListPromptsRequest(request), context)
                     .await
                 {
-                    Ok(ServerResult::ListPromptsResult(mut result)) => {
-                        let mut prompts = if has_cursor {
-                            Vec::new()
-                        } else {
-                            self.prompt_router.list_all()
-                        };
-                        prompts.extend(
-                            result.prompts.into_iter().filter(|prompt| {
-                                !self.prompt_router.has_route(prompt.name.as_ref())
-                            }),
-                        );
-                        result.prompts = prompts;
-                        shape_result_for_protocol_version(
-                            Ok(ServerResult::ListPromptsResult(result)),
-                            protocol_version.as_ref(),
-                        )
-                    }
+                    Ok(ServerResult::ListPromptsResult(result)) => result,
                     Err(error) if error.code == crate::model::ErrorCode::METHOD_NOT_FOUND => {
                         cursor_check?;
-                        let prompts = self.prompt_router.list_all();
-                        shape_result_for_protocol_version(
-                            Ok(ServerResult::ListPromptsResult(ListPromptsResult {
-                                prompts,
-                                ..Default::default()
-                            })),
-                            protocol_version.as_ref(),
-                        )
+                        ListPromptsResult::default()
                     }
-                    other => other,
-                }
+                    other => return other,
+                };
+                let mut prompts = if first_page {
+                    self.prompt_router.list_all()
+                } else {
+                    Vec::new()
+                };
+                prompts.extend(
+                    result
+                        .prompts
+                        .into_iter()
+                        .filter(|prompt| !self.prompt_router.has_route(prompt.name.as_ref())),
+                );
+                result.prompts = prompts;
+                shape_result_for_protocol_version(
+                    Ok(ServerResult::ListPromptsResult(result)),
+                    protocol_version.as_ref(),
+                )
             }
             rest => self.service.handle_request(rest, context).await,
         }

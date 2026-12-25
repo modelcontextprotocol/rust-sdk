@@ -1,16 +1,19 @@
 #![cfg(not(feature = "local"))]
 #![cfg(all(feature = "client", feature = "server"))]
 
+use std::sync::Arc;
+
 use rmcp::{
     ErrorData as McpError, RoleClient, RoleServer, ServerHandler, Service, ServiceError,
     ServiceExt,
     handler::server::{
         prompt::IntoGetPromptResult,
-        router::{Router, prompt::PromptRoute},
+        router::{Router, prompt::PromptRoute, tool::ToolRoute},
     },
     model::{
-        ErrorCode, GetPromptRequestParams, GetPromptResponse, GetPromptResult, ListPromptsResult,
-        PaginatedRequestParams, Prompt, PromptMessage, Role, ServerCapabilities, ServerConfig,
+        CallToolResult, ErrorCode, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
+        ListPromptsResult, ListToolsResult, PaginatedRequestParams, Prompt, PromptMessage, Role,
+        ServerCapabilities, ServerConfig, Tool,
     },
     service::{RequestContext, RunningService},
 };
@@ -68,6 +71,31 @@ impl ServerHandler for PaginatedPromptHandler {
     }
 }
 
+struct PaginatedToolHandler;
+impl ServerHandler for PaginatedToolHandler {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+    async fn list_tools(
+        &self,
+        req: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        match req.and_then(|p| p.cursor) {
+            None => Ok(ListToolsResult {
+                tools: vec![mk_tool("page-1", "h")],
+                next_cursor: Some("page-2".into()),
+                ..Default::default()
+            }),
+            Some(c) if c == "page-2" => Ok(ListToolsResult {
+                tools: vec![mk_tool("shared", "h"), mk_tool("page-2", "h")],
+                ..Default::default()
+            }),
+            Some(_) => Err(McpError::invalid_params("unknown cursor", None)),
+        }
+    }
+}
+
 struct DefaultDeclared;
 impl ServerHandler for DefaultDeclared {
     fn get_info(&self) -> ServerConfig {
@@ -83,6 +111,18 @@ impl ServerHandler for DefaultDeclared {
 fn mk_prompt(name: &str, desc: &str) -> Prompt {
     serde_json::from_value(serde_json::json!({ "name": name, "description": desc }))
         .expect("prompt")
+}
+fn mk_tool(name: &str, desc: &str) -> Tool {
+    Tool::new(
+        name.to_owned(),
+        desc.to_owned(),
+        Arc::new(Default::default()),
+    )
+}
+fn mk_tool_route<S: Send + Sync + 'static>(name: &str, desc: &str) -> ToolRoute<S> {
+    ToolRoute::new_dyn(mk_tool(name, desc), |_| {
+        Box::pin(async { Ok(CallToolResult::default().into()) })
+    })
 }
 fn mk_route<S: Send + Sync + 'static>(
     name: &str,
@@ -166,6 +206,33 @@ async fn router_preserves_handler_prompt_pagination_without_repeating_routed() {
             .iter()
             .map(|p| p.name.as_str())
             .collect::<Vec<_>>(),
+        vec!["page-2"]
+    );
+    assert_eq!(p2.next_cursor, None);
+}
+
+#[tokio::test]
+async fn router_preserves_handler_tool_pagination_without_repeating_routed() {
+    let mut r = Router::new(PaginatedToolHandler)
+        .with_tool(mk_tool_route("routed", "r"))
+        .with_tool(mk_tool_route("shared", "r"));
+    r.tool_router.transparent_when_not_found = true;
+    let c = connect(r).await;
+    let p1 = c.list_tools(None).await.expect("page 1");
+    assert_eq!(
+        p1.tools.iter().map(|t| t.name.as_ref()).collect::<Vec<_>>(),
+        vec!["routed", "shared", "page-1"]
+    );
+    assert_eq!(p1.tools[1].description.as_deref(), Some("r"));
+    assert_eq!(p1.next_cursor.as_deref(), Some("page-2"));
+    let p2 = c
+        .list_tools(Some(
+            PaginatedRequestParams::default().with_cursor(p1.next_cursor),
+        ))
+        .await
+        .expect("page 2");
+    assert_eq!(
+        p2.tools.iter().map(|t| t.name.as_ref()).collect::<Vec<_>>(),
         vec!["page-2"]
     );
     assert_eq!(p2.next_cursor, None);
