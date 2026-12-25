@@ -19,11 +19,26 @@ impl<H: ClientHandler> Service<RoleClient> for H {
     ) -> Result<<RoleClient as ServiceRole>::Resp, McpError> {
         match request {
             ServerRequest::PingRequest(_) => self.ping(context).await.map(ClientResult::empty),
-            ServerRequest::CreateMessageRequest(request) => self
-                .create_message(request.params, context)
-                .await
-                .map(Box::new)
-                .map(ClientResult::CreateMessageResult),
+            ServerRequest::CreateMessageRequest(request) => {
+                // Spec 2025-11-25: `tools`/`toolChoice` without `sampling.tools` gets an error.
+                if (request.params.tools.is_some() || request.params.tool_choice.is_some())
+                    && self
+                        .get_info()
+                        .capabilities
+                        .sampling
+                        .and_then(|c| c.tools)
+                        .is_none()
+                {
+                    return Err(McpError::invalid_params(
+                        "client does not support sampling tools capability",
+                        None,
+                    ));
+                }
+                self.create_message(request.params, context)
+                    .await
+                    .map(Box::new)
+                    .map(ClientResult::CreateMessageResult)
+            }
             ServerRequest::ListRootsRequest(_) => self
                 .list_roots(context)
                 .await
