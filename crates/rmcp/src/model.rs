@@ -106,15 +106,18 @@ macro_rules! const_string {
             where
                 D: serde::Deserializer<'de>,
             {
-                let s: String = serde::Deserialize::deserialize(deserializer)?;
+                #[derive(serde::Deserialize)]
+                #[serde(transparent)]
+                struct Literal<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+                let Literal(s) = Literal::deserialize(deserializer)?;
                 if s == $value {
                     Ok($name)
                 } else {
-                    Err(serde::de::Error::custom(format!(concat!(
+                    Err(serde::de::Error::custom(concat!(
                         "expect const string value \"",
                         $value,
                         "\""
-                    ))))
+                    )))
                 }
             }
         }
@@ -5001,6 +5004,20 @@ macro_rules! ts_union {
     (@declare_variant $U:ident { $($declared:tt)* }  { ; }) => {
         ts_union!(@declare_end $U { $($declared)* } );
     };
+    (@declare_end ClientRequest { $($declared:tt)* }) => {
+        #[derive(Debug, Serialize, Deserialize, Clone)]
+        #[serde(untagged)]
+        #[allow(clippy::large_enum_variant)]
+        #[non_exhaustive]
+        #[cfg_attr(
+            feature = "schemars",
+            derive(schemars::JsonSchema),
+            schemars(with = "ClientRequestSchema")
+        )]
+        pub enum ClientRequest {
+            $($declared)*
+        }
+    };
     (@declare_end $U:ident { $($declared:tt)* }) => {
         #[derive(Debug, Serialize, Deserialize, Clone)]
         #[serde(untagged)]
@@ -5031,9 +5048,42 @@ macro_rules! ts_union {
     (@impl_from $U: ident  { }) => {};
 }
 
+#[cfg(feature = "schemars")]
+#[derive(schemars::JsonSchema)]
+#[schemars(untagged, rename = "ClientRequest")]
+#[allow(clippy::enum_variant_names)]
+#[allow(dead_code)]
+// Keep generated schemas stable while the runtime union prioritizes hot methods.
+enum ClientRequestSchema {
+    PingRequest(PingRequest),
+    InitializeRequest(InitializeRequest),
+    DiscoverRequest(DiscoverRequest),
+    CompleteRequest(CompleteRequest),
+    SetLevelRequest(SetLevelRequest),
+    GetPromptRequest(GetPromptRequest),
+    ListPromptsRequest(ListPromptsRequest),
+    ListResourcesRequest(ListResourcesRequest),
+    ListResourceTemplatesRequest(ListResourceTemplatesRequest),
+    ReadResourceRequest(ReadResourceRequest),
+    SubscriptionsListenRequest(SubscriptionsListenRequest),
+    SubscribeRequest(SubscribeRequest),
+    UnsubscribeRequest(UnsubscribeRequest),
+    CallToolRequest(CallToolRequest),
+    ListToolsRequest(ListToolsRequest),
+    GetTaskRequest(GetTaskRequest),
+    UpdateTaskRequest(UpdateTaskRequest),
+    CancelTaskRequest(CancelTaskRequest),
+    ListSkillsRequest(ListSkillsRequest),
+    GetSkillRequest(GetSkillRequest),
+    ReadResourceDirectoryRequest(ReadResourceDirectoryRequest),
+    CustomRequest(CustomRequest),
+}
+
 ts_union!(
     export type ClientRequest =
+    | CallToolRequest
     | PingRequest
+    | ListToolsRequest
     | InitializeRequest
     | DiscoverRequest
     | CompleteRequest
@@ -5046,8 +5096,6 @@ ts_union!(
     | SubscriptionsListenRequest
     | SubscribeRequest
     | UnsubscribeRequest
-    | CallToolRequest
-    | ListToolsRequest
     | GetTaskRequest
     | UpdateTaskRequest
     | CancelTaskRequest
@@ -6078,6 +6126,75 @@ mod tests {
 
         let json = serde_json::to_value(message).expect("valid json");
         assert_eq!(json, raw);
+    }
+
+    #[test]
+    fn client_request_method_dispatch_keeps_known_and_custom_shapes() {
+        let call = json!({
+            "jsonrpc": JsonRpcVersion2_0,
+            "id": 1,
+            "params": {
+                "name": "sum",
+                "arguments": {"left": 2, "right": 3}
+            },
+            "method": "tools/call",
+            "x-vendor-extension": {"trace": true},
+        });
+        let call: ClientJsonRpcMessage = serde_json::from_value(call).unwrap();
+        let (call, id) = call.into_request().expect("tools/call request");
+        assert_eq!(id, RequestId::Number(1));
+        let ClientRequest::CallToolRequest(call) = call else {
+            panic!("tools/call must use CallToolRequest");
+        };
+        assert_eq!(call.params.name, "sum");
+        assert_eq!(call.params.arguments.unwrap()["left"], 2);
+
+        let list = json!({
+            "jsonrpc": JsonRpcVersion2_0,
+            "id": 2,
+            "method": "tools/list",
+            "params": {"cursor": "next"},
+        });
+        let list: ClientJsonRpcMessage = serde_json::from_value(list).unwrap();
+        let (list, _) = list.into_request().expect("tools/list request");
+        assert!(matches!(list, ClientRequest::ListToolsRequest(_)));
+
+        let ping = json!({
+            "jsonrpc": JsonRpcVersion2_0,
+            "id": 3,
+            "method": "ping",
+            "params": {},
+        });
+        let ping: ClientJsonRpcMessage = serde_json::from_value(ping).unwrap();
+        let (ping, _) = ping.into_request().expect("ping request");
+        assert!(matches!(ping, ClientRequest::PingRequest(_)));
+
+        let custom = json!({
+            "jsonrpc": JsonRpcVersion2_0,
+            "id": 4,
+            "method": "vendor/custom",
+            "params": {"enabled": true},
+            "x-vendor-extension": {"trace": true},
+        });
+        let custom: ClientJsonRpcMessage = serde_json::from_value(custom).unwrap();
+        let (custom, _) = custom.into_request().expect("custom request");
+        let ClientRequest::CustomRequest(custom) = custom else {
+            panic!("unknown methods must use CustomRequest");
+        };
+        assert_eq!(custom.method, "vendor/custom");
+        assert_eq!(custom.params.unwrap()["enabled"], true);
+
+        // A known method with invalid typed params keeps its compatibility
+        // fallback instead of becoming a partially decoded CallToolRequest.
+        let malformed = json!({
+            "jsonrpc": JsonRpcVersion2_0,
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "sum", "arguments": null},
+        });
+        let malformed: ClientJsonRpcMessage = serde_json::from_value(malformed).unwrap();
+        let (malformed, _) = malformed.into_request().expect("malformed request");
+        assert!(matches!(malformed, ClientRequest::CustomRequest(_)));
     }
 
     #[test]
