@@ -654,6 +654,24 @@ struct PendingCancellation {
     completed: bool,
 }
 
+/// Forwards a shared transport error so coalesced cancellation waiters keep
+/// the original source chain (authorization detection, auth challenges)
+/// instead of a reconstruction from its display string.
+#[derive(Debug)]
+struct SharedTransportError(Arc<DynamicTransportError>);
+
+impl std::fmt::Display for SharedTransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0.error)
+    }
+}
+
+impl std::error::Error for SharedTransportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.error.as_ref())
+    }
+}
+
 /// Release awaited cancellations coalesced onto a pending write because the
 /// request completed without it. Response IDs get the same exact-first,
 /// numeric-string fallback matching as `remove_pending_request`; exact
@@ -675,11 +693,17 @@ fn release_pending_cancellations(
         }
     }
 }
+
 /// Shared with response waiters so timeout cleanup does not depend on a write.
 #[derive(Debug)]
 struct PeerState<T, N> {
     responses: std::sync::Mutex<HashMap<RequestId, PendingResponse<T>>>,
     in_flight_requests: std::sync::Mutex<HashSet<RequestId>>,
+    /// Lagged subscriptions whose waiter was already notified, mapped to
+    /// whether the consumer has finished with the subscription. Shared so
+    /// `Subscription::finish` can retire the retry markers; the service
+    /// loop still owns delivering or reclaiming them on write outcomes.
+    lagged_subscriptions: std::sync::Mutex<HashMap<RequestId, bool>>,
     subscription_channels: std::sync::RwLock<SubscriptionChannelMap<N>>,
     timeout_cancellation_semaphore: OnceLock<Arc<Semaphore>>,
 }
@@ -689,6 +713,7 @@ impl<T, N> PeerState<T, N> {
         Self {
             responses: Default::default(),
             in_flight_requests: Default::default(),
+            lagged_subscriptions: Default::default(),
             subscription_channels: Default::default(),
             timeout_cancellation_semaphore: OnceLock::new(),
         }
@@ -719,6 +744,52 @@ impl<T, N> PeerState<T, N> {
     fn clear_in_flight(&self) {
         self.lock_in_flight().clear();
     }
+
+    fn lock_lagged(&self) -> std::sync::MutexGuard<'_, HashMap<RequestId, bool>> {
+        match self.lagged_subscriptions.lock() {
+            Ok(lagged) => lagged,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn insert_lagged(&self, request_id: RequestId) {
+        self.lock_lagged().entry(request_id).or_insert(false);
+    }
+
+    /// `Some(finished)` when the subscription lagged, else `None`.
+    fn lagged_state(&self, request_id: &RequestId) -> Option<bool> {
+        self.lock_lagged().get(request_id).copied()
+    }
+
+    fn remove_lagged(&self, request_id: &RequestId) -> bool {
+        self.lock_lagged().remove(request_id).is_some()
+    }
+
+    fn remove_lagged_response(&self, response_id: &RequestId) {
+        let mut lagged = self.lock_lagged();
+        if lagged.remove(response_id).is_none()
+            && let Some(id) = response_id.numeric_string_value()
+        {
+            lagged.remove(&RequestId::Number(id));
+        }
+    }
+
+    fn clear_lagged(&self) {
+        self.lock_lagged().clear();
+    }
+
+    /// Mark a lagged subscription finished by its consumer. Returns false
+    /// when no lagged marker remains, meaning a cancellation already
+    /// delivered or the request already completed.
+    fn finish_lagged(&self, request_id: &RequestId) -> bool {
+        match self.lock_lagged().get_mut(request_id) {
+            Some(finished) => {
+                *finished = true;
+                true
+            }
+            None => false,
+        }
+    }
 }
 
 // Peer clones can outlive the service task, but must not keep its responders or
@@ -731,6 +802,8 @@ impl<T, N> Drop for PendingResponsesGuard<T, N> {
         drop(responses);
         let in_flight = std::mem::take(&mut *self.0.lock_in_flight());
         drop(in_flight);
+        let lagged = std::mem::take(&mut *self.0.lock_lagged());
+        drop(lagged);
     }
 }
 
@@ -1946,7 +2019,6 @@ where
     let current_span = tracing::Span::current();
     let handle = spawn_service_task(async move {
         let _responders_guard = PendingResponsesGuard(local_responder_pool.clone());
-        let mut lagged_subscriptions = HashSet::<RequestId>::new();
         let mut pending_cancellations = HashMap::<RequestId, PendingCancellation>::new();
         let mut transport = transport.into_transport();
         let mut batch_messages = initial_messages;
@@ -2086,12 +2158,12 @@ where
                     // Notifications and response sends still run through this loop.
                     local_responder_pool.lock().clear();
                     local_responder_pool.clear_in_flight();
-                    lagged_subscriptions.clear();
+                    local_responder_pool.clear_lagged();
                 }
                 Event::SendTaskResult(SendTaskResult::Request { id, result }) => {
                     if let Err(e) = result {
                         local_responder_pool.remove_in_flight_exact(&id);
-                        lagged_subscriptions.remove(&id);
+                        local_responder_pool.remove_lagged(&id);
                         release_pending_cancellations(&mut pending_cancellations, &id);
                         if let Some(responder) = local_responder_pool.lock().remove(&id) {
                             let _ = responder.responder.send(Err(ServiceError::TransportSend(e)));
@@ -2104,7 +2176,7 @@ where
                     cancellation_param,
                     cancellation_permit: _cancellation_permit,
                 }) => {
-                    let mut failure = result.err();
+                    let mut failure = result.err().map(Arc::new);
                     if let Some(param) = cancellation_param
                         && let Some(request_id) = &param.request_id
                     {
@@ -2116,6 +2188,13 @@ where
                         if let Some(pending) = pending_cancellations.get_mut(request_id) {
                             pending.writes = pending.writes.saturating_sub(1);
                             last_write = pending.writes == 0;
+                            if failure.is_none() {
+                                // One delivered cancellation completes the
+                                // request even while a redundant overlapping
+                                // write is still stalled; later awaited
+                                // cancellations must not join that write.
+                                pending.completed = true;
+                            }
                             if failure.is_none() || last_write {
                                 waiters = std::mem::take(&mut pending.waiters);
                             }
@@ -2135,8 +2214,12 @@ where
                             // can never retry, so reclaim it and its tracking
                             // once no overlapping write remains instead of
                             // retaining both until a reply or shutdown.
-                            let mut restore = lagged_subscriptions.contains(request_id);
-                            let mut completed = !restore;
+                            // A lagged subscription whose consumer already
+                            // finished has no live handle to retry with, so
+                            // reclaim its markers instead of restoring them.
+                            let lagged = local_responder_pool.lagged_state(request_id);
+                            let mut restore = lagged == Some(false);
+                            let mut completed = lagged.is_none();
                             {
                                 let mut responses = local_responder_pool.lock();
                                 match responses.get(request_id) {
@@ -2159,7 +2242,7 @@ where
                                     .insert(request_id.clone());
                             } else if last_write {
                                 local_responder_pool.remove_in_flight_exact(request_id);
-                                lagged_subscriptions.remove(request_id);
+                                local_responder_pool.remove_lagged(request_id);
                             }
                             for waiter in waiters {
                                 // The request already completed, so the
@@ -2173,8 +2256,8 @@ where
                                         DynamicTransportError {
                                             transport_name: error.transport_name.clone(),
                                             transport_type_id: error.transport_type_id,
-                                            error: Box::new(std::io::Error::other(
-                                                error.error.to_string(),
+                                            error: Box::new(SharedTransportError(
+                                                error.clone(),
                                             )),
                                         },
                                     ))
@@ -2186,7 +2269,7 @@ where
                             // failed cancellation write before this one
                             // succeeded.
                             local_responder_pool.remove_in_flight_exact(request_id);
-                            lagged_subscriptions.remove(request_id);
+                            local_responder_pool.remove_lagged(request_id);
                             if let Some(responder) = local_responder_pool.lock().remove(request_id) {
                                 tracing::info!(id = %request_id, reason = param.reason, "cancelled");
                                 let _response_result =
@@ -2203,7 +2286,13 @@ where
                     // is consistent, so a caller that observes the outcome
                     // can immediately retry or rely on the cancellation.
                     let response = match failure.take() {
-                        Some(e) => Err(ServiceError::TransportSend(e)),
+                        Some(e) => Err(ServiceError::TransportSend(
+                            Arc::try_unwrap(e).unwrap_or_else(|shared| DynamicTransportError {
+                                transport_name: shared.transport_name.clone(),
+                                transport_type_id: shared.transport_type_id,
+                                error: Box::new(SharedTransportError(shared)),
+                            }),
+                        )),
                         None => Ok(()),
                     };
                     let _ = responder.send(response);
@@ -2372,7 +2461,12 @@ where
                                 }
                                 continue;
                             }
-                            if !was_in_flight {
+                            // A lagged subscription authorizes its queued
+                            // cancellation even after the consumer finished
+                            // and retired the in-flight marker.
+                            if !was_in_flight
+                                && local_responder_pool.lagged_state(request_id).is_none()
+                            {
                                 tracing::debug!(%request_id, "dropping cancellation for request that is no longer in flight");
                                 let _ = responder.send(Ok(()));
                                 continue;
@@ -2490,7 +2584,7 @@ where
                                             reason: cancelled.reason.clone(),
                                         }));
                                         release_pending_cancellations(&mut pending_cancellations, request_id);
-                                    } else if lagged_subscriptions.remove(request_id) {
+                                    } else if local_responder_pool.remove_lagged(request_id) {
                                         local_responder_pool.remove_in_flight_exact(request_id);
                                         release_pending_cancellations(&mut pending_cancellations, request_id);
                                     } else {
@@ -2528,7 +2622,7 @@ where
                                     && let Some(responder) =
                                         local_responder_pool.lock().remove(&subscription_id)
                                 {
-                                    lagged_subscriptions.insert(subscription_id.clone());
+                                    local_responder_pool.insert_lagged(subscription_id.clone());
                                     let _ = responder.responder
                                         .send(Err(ServiceError::SubscriptionLagged { capacity }));
                                 }
@@ -2579,7 +2673,7 @@ where
                     ..
                 })) => {
                     local_responder_pool.remove_in_flight(&id);
-                    remove_in_flight_request(&mut lagged_subscriptions, &id);
+                    local_responder_pool.remove_lagged_response(&id);
                     release_pending_cancellations(&mut pending_cancellations, &id);
                     if let Some(responder) =
                         remove_pending_request(&mut local_responder_pool.lock(), &id)
@@ -2598,7 +2692,7 @@ where
                         continue;
                     };
                     local_responder_pool.remove_in_flight(&id);
-                    remove_in_flight_request(&mut lagged_subscriptions, &id);
+                    local_responder_pool.remove_lagged_response(&id);
                     release_pending_cancellations(&mut pending_cancellations, &id);
                     if let Some(responder) =
                         remove_pending_request(&mut local_responder_pool.lock(), &id)
@@ -3369,6 +3463,17 @@ mod request_timeout_tests {
             .await;
     }
 
+    #[derive(Debug)]
+    struct MarkerTransportError;
+
+    impl std::fmt::Display for MarkerTransportError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("marker transport error")
+        }
+    }
+
+    impl std::error::Error for MarkerTransportError {}
+
     /// Transport that fails the first cancellation write, then delivers.
     struct FailFirstCancelTransport {
         sent: mpsc::Sender<TxJsonRpcMessage<RoleServer>>,
@@ -3647,7 +3752,7 @@ mod request_timeout_tests {
                 }
 
                 impl Transport<RoleServer> for BlockingFailFirstCancelTransport {
-                    type Error = std::io::Error;
+                    type Error = MarkerTransportError;
 
                     fn send(
                         &mut self,
@@ -3670,11 +3775,9 @@ mod request_timeout_tests {
                             if fail {
                                 cancel_started.notify_one();
                                 release_cancel.notified().await;
-                                return Err(std::io::Error::other("cancellation write failed"));
+                                return Err(MarkerTransportError);
                             }
-                            sent.send(item)
-                                .await
-                                .map_err(|_| std::io::Error::other("sent channel closed"))
+                            sent.send(item).await.map_err(|_| MarkerTransportError)
                         }
                     }
 
@@ -3744,9 +3847,27 @@ mod request_timeout_tests {
                     matches!(public.await.unwrap(), Err(ServiceError::TransportSend(_))),
                     "public cancellation write should fail"
                 );
+                let awaited_result = awaited.await.unwrap();
                 assert!(
-                    matches!(awaited.await.unwrap(), Err(ServiceError::TransportSend(_))),
-                    "awaited cancel should observe the pending write failure"
+                    matches!(awaited_result, Err(ServiceError::TransportSend(_))),
+                    "awaited cancel should observe the pending write failure: {awaited_result:?}"
+                );
+                let Err(ServiceError::TransportSend(error)) = awaited_result else {
+                    unreachable!()
+                };
+                let mut source: Option<&(dyn std::error::Error + 'static)> =
+                    Some(error.error.as_ref());
+                let mut marker_found = false;
+                while let Some(current) = source {
+                    if current.downcast_ref::<MarkerTransportError>().is_some() {
+                        marker_found = true;
+                        break;
+                    }
+                    source = current.source();
+                }
+                assert!(
+                    marker_found,
+                    "coalesced waiter lost the original transport error source"
                 );
                 assert!(
                     peer.state.lock_in_flight().contains(&id),
@@ -3765,6 +3886,146 @@ mod request_timeout_tests {
                     Some(JsonRpcMessage::Notification(_))
                 ));
                 assert!(!peer.state.lock_in_flight().contains(&id));
+                running.cancel().await.unwrap();
+            })
+            .await;
+    }
+
+    /// When one of two overlapping public cancellation writes succeeds while
+    /// the other is still stalled, a subsequent awaited `handle.cancel()`
+    /// returns immediately instead of joining the redundant stalled write.
+    #[tokio::test]
+    async fn overlapping_cancel_success_releases_later_awaited_cancel() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                struct OverlappingSuccessTransport {
+                    sent: mpsc::Sender<TxJsonRpcMessage<RoleServer>>,
+                    incoming: mpsc::Receiver<RxJsonRpcMessage<RoleServer>>,
+                    cancel_count: Arc<std::sync::atomic::AtomicUsize>,
+                    first_started: Arc<tokio::sync::Notify>,
+                    second_started: Arc<tokio::sync::Notify>,
+                    release_second: Arc<tokio::sync::Notify>,
+                }
+
+                impl Transport<RoleServer> for OverlappingSuccessTransport {
+                    type Error = std::io::Error;
+
+                    fn send(
+                        &mut self,
+                        item: TxJsonRpcMessage<RoleServer>,
+                    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static
+                    {
+                        let sent = self.sent.clone();
+                        let is_cancel = match &item {
+                            JsonRpcMessage::Notification(notification) => {
+                                let cancelled: Result<CancelledNotification, _> =
+                                    notification.notification.clone().try_into();
+                                cancelled.is_ok()
+                            }
+                            _ => false,
+                        };
+                        let idx = if is_cancel {
+                            Some(self.cancel_count.fetch_add(1, Ordering::SeqCst))
+                        } else {
+                            None
+                        };
+                        let first_started = self.first_started.clone();
+                        let second_started = self.second_started.clone();
+                        let release_second = self.release_second.clone();
+                        async move {
+                            match idx {
+                                Some(0) => {
+                                    first_started.notify_one();
+                                    second_started.notified().await;
+                                }
+                                Some(1) => {
+                                    second_started.notify_one();
+                                    release_second.notified().await;
+                                }
+                                _ => {}
+                            }
+                            sent.send(item)
+                                .await
+                                .map_err(|_| std::io::Error::other("sent channel closed"))
+                        }
+                    }
+
+                    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
+                        self.incoming.recv().await
+                    }
+
+                    async fn close(&mut self) -> Result<(), Self::Error> {
+                        Ok(())
+                    }
+                }
+
+                let (peer, outbound) =
+                    Peer::<RoleServer>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+                let (sent_tx, mut sent_rx) = mpsc::channel(16);
+                let (_incoming_tx, incoming_rx) = mpsc::channel(16);
+                let first_started = Arc::new(tokio::sync::Notify::new());
+                let second_started = Arc::new(tokio::sync::Notify::new());
+                let release_second = Arc::new(tokio::sync::Notify::new());
+                let running = serve_inner(
+                    TestServer,
+                    OverlappingSuccessTransport {
+                        sent: sent_tx,
+                        incoming: incoming_rx,
+                        cancel_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        first_started: first_started.clone(),
+                        second_started,
+                        release_second: release_second.clone(),
+                    },
+                    peer.clone(),
+                    outbound,
+                    Default::default(),
+                    false,
+                    CancellationToken::new(),
+                );
+                let handle = peer
+                    .send_request_with_option(
+                        crate::model::ServerRequest::PingRequest(Default::default()),
+                        PeerRequestOptions::no_options(),
+                    )
+                    .await
+                    .unwrap();
+                let id = handle.id.clone();
+                assert!(matches!(
+                    sent_rx.recv().await,
+                    Some(JsonRpcMessage::Request(_))
+                ));
+
+                let first_peer = peer.clone();
+                let first_id = id.clone();
+                let first = tokio::task::spawn_local(async move {
+                    first_peer
+                        .notify_cancelled(CancelledNotificationParam::new(Some(first_id), None))
+                        .await
+                });
+                first_started.notified().await;
+                let second_peer = peer.clone();
+                let second_id = id.clone();
+                let second = tokio::task::spawn_local(async move {
+                    second_peer
+                        .notify_cancelled(CancelledNotificationParam::new(Some(second_id), None))
+                        .await
+                });
+                first.await.unwrap().unwrap();
+                assert!(matches!(
+                    sent_rx.recv().await,
+                    Some(JsonRpcMessage::Notification(_))
+                ));
+
+                let mut awaited = tokio::task::spawn_local(handle.cancel(None));
+                let awaited_result =
+                    tokio::time::timeout(Duration::from_millis(100), &mut awaited).await;
+                release_second.notify_one();
+                second.await.unwrap().unwrap();
+                assert!(
+                    matches!(awaited_result, Ok(Ok(Ok(())))),
+                    "awaited cancel joined the stalled redundant write after \
+                     an overlapping cancellation already succeeded"
+                );
                 running.cancel().await.unwrap();
             })
             .await;
@@ -3827,6 +4088,71 @@ mod request_timeout_tests {
                 assert!(
                     !peer.state.lock_in_flight().contains(&id),
                     "failed cancellation restored tracking for a closed waiter"
+                );
+                running.cancel().await.unwrap();
+            })
+            .await;
+    }
+    /// A lagged subscription whose consumer already finished has no live
+    /// handle to retry with: its queued cancellation is still authorized by
+    /// the lagged marker after the in-flight marker is retired, and a failed
+    /// write reclaims both markers instead of restoring them.
+    #[tokio::test]
+    async fn finished_lagged_subscription_reclaims_markers_on_cancel_failure() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (peer, outbound) =
+                    Peer::<RoleServer>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+                let (sent_tx, mut sent_rx) = mpsc::channel(16);
+                let (_incoming_tx, incoming_rx) = mpsc::channel(16);
+                let running = serve_inner(
+                    TestServer,
+                    FailFirstCancelTransport {
+                        sent: sent_tx,
+                        incoming: incoming_rx,
+                        fail_cancel: Arc::new(AtomicBool::new(true)),
+                    },
+                    peer.clone(),
+                    outbound,
+                    Default::default(),
+                    false,
+                    CancellationToken::new(),
+                );
+                let handle = peer
+                    .send_request_with_option(
+                        crate::model::ServerRequest::PingRequest(Default::default()),
+                        PeerRequestOptions::no_options(),
+                    )
+                    .await
+                    .unwrap();
+                let id = handle.id.clone();
+                assert!(matches!(
+                    sent_rx.recv().await,
+                    Some(JsonRpcMessage::Request(_))
+                ));
+                // Simulate overflow plus `Subscription::finish`: the waiter
+                // was notified and removed, the lagged marker remains, the
+                // consumer finished, and the in-flight marker was retired.
+                peer.state.lock().remove(&id);
+                peer.state.insert_lagged(id.clone());
+                assert!(peer.state.finish_lagged(&id));
+                peer.state.remove_in_flight_exact(&id);
+                drop(handle);
+
+                peer.try_cancel_request(
+                    id.clone(),
+                    Some("subscription notification buffer full".to_owned()),
+                );
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while peer.state.lagged_state(&id).is_some() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("finished lagged markers were retained after cancel failure");
+                assert!(
+                    !peer.state.lock_in_flight().contains(&id),
+                    "failed cancel restored tracking for a finished subscription"
                 );
                 running.cancel().await.unwrap();
             })

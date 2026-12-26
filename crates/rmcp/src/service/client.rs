@@ -749,6 +749,33 @@ impl Subscription {
     fn finish(&mut self, end: SubscriptionEnd) {
         if let Some(request) = self.request.take() {
             request.peer.unregister_subscription(&self.id);
+            if matches!(end, SubscriptionEnd::Lagged { .. })
+                && request.peer.state.finish_lagged(&self.id)
+            {
+                // No live subscription handle remains to retry the
+                // best-effort cancellation queued on overflow, which may
+                // have been dropped or may still fail. Retire the in-flight
+                // marker and drive one awaited cancellation (coalesced
+                // onto any pending write) so the lagged markers are
+                // delivered or reclaimed instead of retained until shutdown.
+                request.peer.state.remove_in_flight_exact(&self.id);
+                let peer = request.peer.clone();
+                let id = self.id.clone();
+                spawn_service_task(async move {
+                    let notification = CancelledNotification::new(CancelledNotificationParam::new(
+                        Some(id.clone()),
+                        Some("subscription notification buffer full".to_owned()),
+                    ));
+                    if peer
+                        .send_notification_inner(notification.into(), true)
+                        .await
+                        .is_err()
+                    {
+                        peer.state.remove_lagged(&id);
+                        peer.state.remove_in_flight_exact(&id);
+                    }
+                });
+            }
         }
         self.end = Some(end);
     }
