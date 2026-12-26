@@ -1912,6 +1912,7 @@ where
     let current_span = tracing::Span::current();
     let handle = spawn_service_task(async move {
         let _responders_guard = PendingResponsesGuard(local_responder_pool.clone());
+        let mut lagged_subscriptions = HashSet::<RequestId>::new();
         let mut transport = transport.into_transport();
         let mut batch_messages = initial_messages;
         let mut send_task_set = tokio::task::JoinSet::<SendTaskResult>::new();
@@ -2050,6 +2051,7 @@ where
                     // Notifications and response sends still run through this loop.
                     local_responder_pool.lock().clear();
                     local_responder_pool.clear_in_flight();
+                    lagged_subscriptions.clear();
                 }
                 Event::SendTaskResult(SendTaskResult::Request { id, result }) => {
                     if let Err(e) = result {
@@ -2078,24 +2080,33 @@ where
                         if write_failed {
                             // The marker was removed when the cancellation was
                             // queued, before delivery was confirmed. Restore it
-                            // while the request is still pending so the cancel
-                            // can be retried; a response that already arrived
-                            // removed the pending waiter, and restoring then
-                            // would allow a cancel after that response.
+                            // while the request is still pending (including a
+                            // lagged subscription whose waiter was already
+                            // notified) so the cancel can be retried; a
+                            // response that already arrived removed both, so
+                            // restoring then would allow a cancel after that
+                            // response.
                             let responses = local_responder_pool.lock();
-                            if responses.contains_key(request_id) {
+                            if responses.contains_key(request_id)
+                                || lagged_subscriptions.contains(request_id)
+                            {
                                 local_responder_pool
                                     .lock_in_flight()
                                     .insert(request_id.clone());
                             }
-                        } else if let Some(responder) =
-                            local_responder_pool.lock().remove(request_id)
-                        {
-                            tracing::info!(id = %request_id, reason = param.reason, "cancelled");
-                            let _response_result =
-                                responder.responder.send(Err(ServiceError::Cancelled {
-                                    reason: param.reason.clone(),
-                                }));
+                        } else {
+                            // Clear any tracking restored by an overlapping
+                            // failed cancellation write before this one
+                            // succeeded.
+                            local_responder_pool.remove_in_flight_exact(request_id);
+                            lagged_subscriptions.remove(request_id);
+                            if let Some(responder) = local_responder_pool.lock().remove(request_id) {
+                                tracing::info!(id = %request_id, reason = param.reason, "cancelled");
+                                let _response_result =
+                                    responder.responder.send(Err(ServiceError::Cancelled {
+                                        reason: param.reason.clone(),
+                                    }));
+                            }
                         }
                     }
                 }
@@ -2355,6 +2366,8 @@ where
                                         let _ = pending.responder.send(Err(ServiceError::Cancelled {
                                             reason: cancelled.reason.clone(),
                                         }));
+                                    } else if lagged_subscriptions.remove(request_id) {
+                                        local_responder_pool.remove_in_flight_exact(request_id);
                                     } else {
                                         tracing::debug!(%request_id, "ignoring cancellation of unknown subscription");
                                         continue;
@@ -2390,6 +2403,7 @@ where
                                     && let Some(responder) =
                                         local_responder_pool.lock().remove(&subscription_id)
                                 {
+                                    lagged_subscriptions.insert(subscription_id.clone());
                                     let _ = responder.responder
                                         .send(Err(ServiceError::SubscriptionLagged { capacity }));
                                 }
@@ -2440,6 +2454,7 @@ where
                     ..
                 })) => {
                     local_responder_pool.remove_in_flight(&id);
+                    remove_in_flight_request(&mut lagged_subscriptions, &id);
                     if let Some(responder) =
                         remove_pending_request(&mut local_responder_pool.lock(), &id)
                     {
@@ -2457,6 +2472,7 @@ where
                         continue;
                     };
                     local_responder_pool.remove_in_flight(&id);
+                    remove_in_flight_request(&mut lagged_subscriptions, &id);
                     if let Some(responder) =
                         remove_pending_request(&mut local_responder_pool.lock(), &id)
                     {
@@ -3274,61 +3290,217 @@ mod request_timeout_tests {
     /// retried cancellation actually reaches the transport.
     #[tokio::test]
     async fn failed_cancellation_write_restores_in_flight_tracking() {
-        let (peer, outbound) =
-            Peer::<RoleServer>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
-        let (sent_tx, mut sent_rx) = mpsc::channel(16);
-        let (_incoming_tx, incoming_rx) = mpsc::channel(16);
-        let running = serve_inner(
-            TestServer,
-            FailFirstCancelTransport {
-                sent: sent_tx,
-                incoming: incoming_rx,
-                fail_cancel: Arc::new(AtomicBool::new(true)),
-            },
-            peer.clone(),
-            outbound,
-            Default::default(),
-            false,
-            CancellationToken::new(),
-        );
-        let handle = peer
-            .send_request_with_option(
-                crate::model::ServerRequest::PingRequest(Default::default()),
-                PeerRequestOptions::no_options(),
-            )
-            .await
-            .unwrap();
-        let id = handle.id.clone();
-        assert!(matches!(sent_rx.recv().await, Some(JsonRpcMessage::Request(_))));
-        assert!(peer.state.lock_in_flight().contains(&id));
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (peer, outbound) =
+                    Peer::<RoleServer>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+                let (sent_tx, mut sent_rx) = mpsc::channel(16);
+                let (_incoming_tx, incoming_rx) = mpsc::channel(16);
+                let running = serve_inner(
+                    TestServer,
+                    FailFirstCancelTransport {
+                        sent: sent_tx,
+                        incoming: incoming_rx,
+                        fail_cancel: Arc::new(AtomicBool::new(true)),
+                    },
+                    peer.clone(),
+                    outbound,
+                    Default::default(),
+                    false,
+                    CancellationToken::new(),
+                );
+                let handle = peer
+                    .send_request_with_option(
+                        crate::model::ServerRequest::PingRequest(Default::default()),
+                        PeerRequestOptions::no_options(),
+                    )
+                    .await
+                    .unwrap();
+                let id = handle.id.clone();
+                assert!(matches!(
+                    sent_rx.recv().await,
+                    Some(JsonRpcMessage::Request(_))
+                ));
+                assert!(peer.state.lock_in_flight().contains(&id));
 
-        let result = peer
-            .notify_cancelled(CancelledNotificationParam::new(Some(id.clone()), None))
+                let result = peer
+                    .notify_cancelled(CancelledNotificationParam::new(Some(id.clone()), None))
+                    .await;
+                assert!(
+                    matches!(result, Err(ServiceError::TransportSend(_))),
+                    "first cancellation write should fail: {result:?}"
+                );
+                assert!(
+                    peer.state.lock_in_flight().contains(&id),
+                    "failed cancellation write removed in-flight tracking"
+                );
+                assert!(
+                    peer.state.lock().contains_key(&id),
+                    "failed cancellation write discarded the pending waiter"
+                );
+
+                handle.cancel(None).await.unwrap();
+                let retried = tokio::time::timeout(Duration::from_secs(5), sent_rx.recv()).await;
+                assert!(
+                    matches!(retried, Ok(Some(JsonRpcMessage::Notification(_)))),
+                    "retried cancel sent nothing: {retried:?}"
+                );
+                assert!(
+                    !peer.state.lock_in_flight().contains(&id),
+                    "delivered cancellation kept in-flight tracking"
+                );
+                running.cancel().await.unwrap();
+            })
             .await;
-        assert!(
-            matches!(result, Err(ServiceError::TransportSend(_))),
-            "first cancellation write should fail: {result:?}"
-        );
-        assert!(
-            peer.state.lock_in_flight().contains(&id),
-            "failed cancellation write removed in-flight tracking"
-        );
-        assert!(
-            peer.state.lock().contains_key(&id),
-            "failed cancellation write discarded the pending waiter"
-        );
+    }
 
-        handle.cancel(None).await.unwrap();
-        let retried = tokio::time::timeout(Duration::from_secs(5), sent_rx.recv()).await;
-        assert!(
-            matches!(retried, Ok(Some(JsonRpcMessage::Notification(_)))),
-            "retried cancel sent nothing: {retried:?}"
-        );
-        assert!(
-            !peer.state.lock_in_flight().contains(&id),
-            "delivered cancellation kept in-flight tracking"
-        );
-        running.cancel().await.unwrap();
+    /// When two public `notify_cancelled` calls overlap and the first write
+    /// fails while the second succeeds, the successful delivery clears the
+    /// in-flight tracking restored by the failure.
+    #[tokio::test]
+    async fn overlapping_cancel_success_clears_restored_in_flight_tracking() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                struct OverlappingCancelTransport {
+                    sent: mpsc::Sender<TxJsonRpcMessage<RoleServer>>,
+                    incoming: mpsc::Receiver<RxJsonRpcMessage<RoleServer>>,
+                    cancel_count: Arc<std::sync::atomic::AtomicUsize>,
+                    second_started: Arc<tokio::sync::Notify>,
+                    release_second: Arc<tokio::sync::Notify>,
+                }
+
+                impl Transport<RoleServer> for OverlappingCancelTransport {
+                    type Error = std::io::Error;
+
+                    fn send(
+                        &mut self,
+                        item: TxJsonRpcMessage<RoleServer>,
+                    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static
+                    {
+                        let sent = self.sent.clone();
+                        let is_cancel = match &item {
+                            JsonRpcMessage::Notification(notification) => {
+                                let cancelled: Result<CancelledNotification, _> =
+                                    notification.notification.clone().try_into();
+                                cancelled.is_ok()
+                            }
+                            _ => false,
+                        };
+                        let idx = if is_cancel {
+                            Some(self.cancel_count.fetch_add(1, Ordering::SeqCst))
+                        } else {
+                            None
+                        };
+                        let second_started = self.second_started.clone();
+                        let release_second = self.release_second.clone();
+                        async move {
+                            match idx {
+                                Some(0) => {
+                                    second_started.notified().await;
+                                    Err(std::io::Error::other("first cancel failed"))
+                                }
+                                Some(1) => {
+                                    second_started.notify_one();
+                                    release_second.notified().await;
+                                    sent.send(item)
+                                        .await
+                                        .map_err(|_| std::io::Error::other("sent channel closed"))
+                                }
+                                _ => sent
+                                    .send(item)
+                                    .await
+                                    .map_err(|_| std::io::Error::other("sent channel closed")),
+                            }
+                        }
+                    }
+
+                    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
+                        self.incoming.recv().await
+                    }
+
+                    async fn close(&mut self) -> Result<(), Self::Error> {
+                        Ok(())
+                    }
+                }
+
+                let (peer, outbound) =
+                    Peer::<RoleServer>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+                let (sent_tx, mut sent_rx) = mpsc::channel(16);
+                let (_incoming_tx, incoming_rx) = mpsc::channel(16);
+                let second_started = Arc::new(tokio::sync::Notify::new());
+                let release_second = Arc::new(tokio::sync::Notify::new());
+                let running = serve_inner(
+                    TestServer,
+                    OverlappingCancelTransport {
+                        sent: sent_tx,
+                        incoming: incoming_rx,
+                        cancel_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        second_started,
+                        release_second: release_second.clone(),
+                    },
+                    peer.clone(),
+                    outbound,
+                    Default::default(),
+                    false,
+                    CancellationToken::new(),
+                );
+                let handle = peer
+                    .send_request_with_option(
+                        crate::model::ServerRequest::PingRequest(Default::default()),
+                        PeerRequestOptions::no_options(),
+                    )
+                    .await
+                    .unwrap();
+                let id = handle.id.clone();
+                assert!(matches!(
+                    sent_rx.recv().await,
+                    Some(JsonRpcMessage::Request(_))
+                ));
+
+                let first_peer = peer.clone();
+                let first_id = id.clone();
+                let first = tokio::task::spawn_local(async move {
+                    first_peer
+                        .notify_cancelled(CancelledNotificationParam::new(Some(first_id), None))
+                        .await
+                });
+                let second_peer = peer.clone();
+                let second_id = id.clone();
+                let second = tokio::task::spawn_local(async move {
+                    second_peer
+                        .notify_cancelled(CancelledNotificationParam::new(Some(second_id), None))
+                        .await
+                });
+
+                let first_result = first.await.unwrap();
+                assert!(
+                    matches!(first_result, Err(ServiceError::TransportSend(_))),
+                    "first cancel should fail: {first_result:?}"
+                );
+                assert!(
+                    peer.state.lock_in_flight().contains(&id),
+                    "first failure should temporarily restore tracking"
+                );
+
+                release_second.notify_one();
+                second.await.unwrap().unwrap();
+                assert!(matches!(
+                    sent_rx.recv().await,
+                    Some(JsonRpcMessage::Notification(_))
+                ));
+                assert!(
+                    !peer.state.lock_in_flight().contains(&id),
+                    "second cancel success left restored ID in in_flight_requests"
+                );
+
+                handle.cancel(None).await.unwrap();
+                assert!(
+                    sent_rx.try_recv().is_err(),
+                    "retained handle sent a duplicate cancel after cancellation succeeded"
+                );
+                running.cancel().await.unwrap();
+            })
+            .await;
     }
 
     /// Retargeted handle, original receiver transferred to a live waiter,
@@ -3392,9 +3564,7 @@ mod request_timeout_tests {
                         ))
                     })
                     .clone()
-                    .try_acquire_many_owned(
-                        Peer::<RoleServer>::CLIENT_CHANNEL_BUFFER_SIZE as u32,
-                    )
+                    .try_acquire_many_owned(Peer::<RoleServer>::CLIENT_CHANNEL_BUFFER_SIZE as u32)
                     .unwrap();
                 assert!(matches!(
                     first.await_response().await,
@@ -3431,10 +3601,8 @@ mod request_timeout_tests {
     async fn dropped_retargeted_timeout_cancel_preserves_queued_live_original() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                let (peer, outbound) = Peer::<RoleServer>::new(
-                    Arc::new(AtomicU32RequestIdProvider::default()),
-                    None,
-                );
+                let (peer, outbound) =
+                    Peer::<RoleServer>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
                 let mut handle = peer
                     .send_request_with_option(
                         crate::model::ServerRequest::PingRequest(Default::default()),
@@ -3455,9 +3623,7 @@ mod request_timeout_tests {
                         ))
                     })
                     .clone()
-                    .try_acquire_many_owned(
-                        Peer::<RoleServer>::CLIENT_CHANNEL_BUFFER_SIZE as u32,
-                    )
+                    .try_acquire_many_owned(Peer::<RoleServer>::CLIENT_CHANNEL_BUFFER_SIZE as u32)
                     .unwrap();
                 assert!(matches!(
                     handle.await_response().await,
