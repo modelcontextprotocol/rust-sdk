@@ -227,6 +227,8 @@ pub struct TokioChildProcessBuilder {
     stderr: Stdio,
     max_line_length: usize,
     process_tree_cleanup: bool,
+    #[cfg(windows)]
+    creation_flags: Option<u32>,
 }
 
 impl TokioChildProcessBuilder {
@@ -238,6 +240,8 @@ impl TokioChildProcessBuilder {
             stderr: Stdio::inherit(),
             max_line_length: DEFAULT_MAX_LINE_LENGTH,
             process_tree_cleanup: true,
+            #[cfg(windows)]
+            creation_flags: None,
         }
     }
 
@@ -286,8 +290,26 @@ impl TokioChildProcessBuilder {
     /// On Unix a child in its own process group does not receive the terminal's `Ctrl+C`.
     /// A client that exits on `SIGINT` without running destructors leaves such a child to
     /// notice its closed stdin. Pass `false` to keep the child in the client's group.
+    ///
+    /// On Windows, assigning the child to a job object overwrites flags set with
+    /// `Command::creation_flags`. Set them with `TokioChildProcessBuilder::creation_flags`
+    /// instead.
     pub fn process_tree_cleanup(mut self, enabled: bool) -> Self {
         self.process_tree_cleanup = enabled;
+        self
+    }
+
+    /// Set the Windows [process creation flags], for example `CREATE_NO_WINDOW`
+    /// (`0x0800_0000`) to keep a GUI client from opening a console window for the server.
+    ///
+    /// These flags are kept whether or not [`process_tree_cleanup`](Self::process_tree_cleanup)
+    /// is enabled, and replace any set with `Command::creation_flags`. If the command already
+    /// carries a `CreationFlags` wrapper, that wrapper wins and this setting is ignored.
+    ///
+    /// [process creation flags]: https://learn.microsoft.com/windows/win32/procthread/process-creation-flags
+    #[cfg(windows)]
+    pub fn creation_flags(mut self, flags: u32) -> Self {
+        self.creation_flags = Some(flags);
         self
     }
 
@@ -304,6 +326,11 @@ impl TokioChildProcessBuilder {
         #[cfg(windows)]
         if self.process_tree_cleanup && !self.cmd.has_wrap::<process_wrap::tokio::JobObject>() {
             self.cmd.wrap(process_wrap::tokio::JobObject);
+        }
+        // `JobObject` sets the command's flags itself and only keeps those from this wrapper.
+        #[cfg(windows)]
+        if let Some(flags) = self.creation_flags {
+            self.cmd.wrap(process_wrap::tokio::CreationFlags(flags));
         }
 
         self.cmd
