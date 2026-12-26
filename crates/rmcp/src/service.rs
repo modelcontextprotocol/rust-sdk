@@ -641,6 +641,40 @@ struct PendingResponse<T> {
     responder: Responder<T>,
     is_subscription: bool,
 }
+
+/// Cancellation writes for one request that have been dequeued but not yet
+/// delivered, plus awaited cancellations coalesced onto their outcome.
+#[derive(Debug, Default)]
+struct PendingCancellation {
+    writes: usize,
+    waiters: Vec<Responder<Result<(), ServiceError>>>,
+    /// The request completed (response, error, incoming cancellation, or
+    /// request send failure) while a cancellation write is still pending,
+    /// so further awaited cancellations are moot and must not wait on it.
+    completed: bool,
+}
+
+/// Release awaited cancellations coalesced onto a pending write because the
+/// request completed without it. Response IDs get the same exact-first,
+/// numeric-string fallback matching as `remove_pending_request`; exact
+/// cancellation IDs simply never take the fallback branch.
+fn release_pending_cancellations(
+    pending_cancellations: &mut HashMap<RequestId, PendingCancellation>,
+    response_id: &RequestId,
+) {
+    let fallback = response_id.numeric_string_value().map(RequestId::Number);
+    let pending = if pending_cancellations.contains_key(response_id) {
+        pending_cancellations.get_mut(response_id)
+    } else {
+        fallback.and_then(|id| pending_cancellations.get_mut(&id))
+    };
+    if let Some(pending) = pending {
+        pending.completed = true;
+        for waiter in pending.waiters.drain(..) {
+            let _ = waiter.send(Ok(()));
+        }
+    }
+}
 /// Shared with response waiters so timeout cleanup does not depend on a write.
 #[derive(Debug)]
 struct PeerState<T, N> {
@@ -1913,6 +1947,7 @@ where
     let handle = spawn_service_task(async move {
         let _responders_guard = PendingResponsesGuard(local_responder_pool.clone());
         let mut lagged_subscriptions = HashSet::<RequestId>::new();
+        let mut pending_cancellations = HashMap::<RequestId, PendingCancellation>::new();
         let mut transport = transport.into_transport();
         let mut batch_messages = initial_messages;
         let mut send_task_set = tokio::task::JoinSet::<SendTaskResult>::new();
@@ -2056,6 +2091,8 @@ where
                 Event::SendTaskResult(SendTaskResult::Request { id, result }) => {
                     if let Err(e) = result {
                         local_responder_pool.remove_in_flight_exact(&id);
+                        lagged_subscriptions.remove(&id);
+                        release_pending_cancellations(&mut pending_cancellations, &id);
                         if let Some(responder) = local_responder_pool.lock().remove(&id) {
                             let _ = responder.responder.send(Err(ServiceError::TransportSend(e)));
                         }
@@ -2067,17 +2104,26 @@ where
                     cancellation_param,
                     cancellation_permit: _cancellation_permit,
                 }) => {
-                    let write_failed = result.is_err();
-                    let response = if let Err(e) = result {
-                        Err(ServiceError::TransportSend(e))
-                    } else {
-                        Ok(())
-                    };
-                    let _ = responder.send(response);
+                    let mut failure = result.err();
                     if let Some(param) = cancellation_param
                         && let Some(request_id) = &param.request_id
                     {
-                        if write_failed {
+                        // Awaited cancellations coalesced onto this write are
+                        // released by the first success, or by the last
+                        // failure once no overlapping write can still deliver.
+                        let mut waiters = Vec::new();
+                        let mut last_write = true;
+                        if let Some(pending) = pending_cancellations.get_mut(request_id) {
+                            pending.writes = pending.writes.saturating_sub(1);
+                            last_write = pending.writes == 0;
+                            if failure.is_none() || last_write {
+                                waiters = std::mem::take(&mut pending.waiters);
+                            }
+                        }
+                        if last_write {
+                            pending_cancellations.remove(request_id);
+                        }
+                        if let Some(error) = &failure {
                             // The marker was removed when the cancellation was
                             // queued, before delivery was confirmed. Restore it
                             // while the request is still pending (including a
@@ -2085,14 +2131,55 @@ where
                             // notified) so the cancel can be retried; a
                             // response that already arrived removed both, so
                             // restoring then would allow a cancel after that
-                            // response.
-                            let responses = local_responder_pool.lock();
-                            if responses.contains_key(request_id)
-                                || lagged_subscriptions.contains(request_id)
+                            // response. A closed waiter (abandoned request)
+                            // can never retry, so reclaim it and its tracking
+                            // once no overlapping write remains instead of
+                            // retaining both until a reply or shutdown.
+                            let mut restore = lagged_subscriptions.contains(request_id);
+                            let mut completed = !restore;
                             {
+                                let mut responses = local_responder_pool.lock();
+                                match responses.get(request_id) {
+                                    Some(pending) if !pending.responder.is_closed() => {
+                                        restore = true;
+                                        completed = false;
+                                    }
+                                    Some(_) => {
+                                        completed = false;
+                                        if last_write && !restore {
+                                            responses.remove(request_id);
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                            if restore {
                                 local_responder_pool
                                     .lock_in_flight()
                                     .insert(request_id.clone());
+                            } else if last_write {
+                                local_responder_pool.remove_in_flight_exact(request_id);
+                                lagged_subscriptions.remove(request_id);
+                            }
+                            for waiter in waiters {
+                                // The request already completed, so the
+                                // undelivered cancellation is moot; otherwise
+                                // propagate the write failure rather than
+                                // reporting a cancellation that never arrived.
+                                let outcome = if completed {
+                                    Ok(())
+                                } else {
+                                    Err(ServiceError::TransportSend(
+                                        DynamicTransportError {
+                                            transport_name: error.transport_name.clone(),
+                                            transport_type_id: error.transport_type_id,
+                                            error: Box::new(std::io::Error::other(
+                                                error.error.to_string(),
+                                            )),
+                                        },
+                                    ))
+                                };
+                                let _ = waiter.send(outcome);
                             }
                         } else {
                             // Clear any tracking restored by an overlapping
@@ -2107,8 +2194,19 @@ where
                                         reason: param.reason.clone(),
                                     }));
                             }
+                            for waiter in waiters {
+                                let _ = waiter.send(Ok(()));
+                            }
                         }
                     }
+                    // Signal completion only after the tracking state above
+                    // is consistent, so a caller that observes the outcome
+                    // can immediately retry or rely on the cancellation.
+                    let response = match failure.take() {
+                        Some(e) => Err(ServiceError::TransportSend(e)),
+                        None => Ok(()),
+                    };
+                    let _ = responder.send(response);
                 }
                 Event::SendTaskResult(SendTaskResult::ProgressDropped { responder, error }) => {
                     let _ = responder.send(Err(error));
@@ -2254,11 +2352,36 @@ where
                         .and_then(|param| param.request_id.as_ref())
                     {
                         let was_in_flight = local_responder_pool.remove_in_flight_exact(request_id);
-                        if only_if_in_flight && !was_in_flight {
-                            tracing::debug!(%request_id, "dropping cancellation for request that is no longer in flight");
-                            let _ = responder.send(Ok(()));
-                            continue;
+                        if only_if_in_flight {
+                            // A cancellation write for this request is still
+                            // pending: coalesce this awaited cancellation
+                            // onto its outcome instead of reporting success
+                            // for a write that may still fail. Best-effort
+                            // callers already dropped their receiver, so
+                            // there is nobody to propagate the outcome to.
+                            if let Some(pending) = pending_cancellations.get_mut(request_id) {
+                                if pending.completed {
+                                    // The request already completed; the
+                                    // still-pending write is moot and must
+                                    // not hold this cancellation hostage.
+                                    let _ = responder.send(Ok(()));
+                                } else if !responder.is_closed() {
+                                    // Bound retained waiters to live callers.
+                                    pending.waiters.retain(|waiter| !waiter.is_closed());
+                                    pending.waiters.push(responder);
+                                }
+                                continue;
+                            }
+                            if !was_in_flight {
+                                tracing::debug!(%request_id, "dropping cancellation for request that is no longer in flight");
+                                let _ = responder.send(Ok(()));
+                                continue;
+                            }
                         }
+                        pending_cancellations
+                            .entry(request_id.clone())
+                            .or_default()
+                            .writes += 1;
                     }
                     let send = transport.send(JsonRpcMessage::notification(notification));
                     let current_span = tracing::Span::current();
@@ -2366,8 +2489,10 @@ where
                                         let _ = pending.responder.send(Err(ServiceError::Cancelled {
                                             reason: cancelled.reason.clone(),
                                         }));
+                                        release_pending_cancellations(&mut pending_cancellations, request_id);
                                     } else if lagged_subscriptions.remove(request_id) {
                                         local_responder_pool.remove_in_flight_exact(request_id);
+                                        release_pending_cancellations(&mut pending_cancellations, request_id);
                                     } else {
                                         tracing::debug!(%request_id, "ignoring cancellation of unknown subscription");
                                         continue;
@@ -2455,6 +2580,7 @@ where
                 })) => {
                     local_responder_pool.remove_in_flight(&id);
                     remove_in_flight_request(&mut lagged_subscriptions, &id);
+                    release_pending_cancellations(&mut pending_cancellations, &id);
                     if let Some(responder) =
                         remove_pending_request(&mut local_responder_pool.lock(), &id)
                     {
@@ -2473,6 +2599,7 @@ where
                     };
                     local_responder_pool.remove_in_flight(&id);
                     remove_in_flight_request(&mut lagged_subscriptions, &id);
+                    release_pending_cancellations(&mut pending_cancellations, &id);
                     if let Some(responder) =
                         remove_pending_request(&mut local_responder_pool.lock(), &id)
                     {
@@ -3497,6 +3624,209 @@ mod request_timeout_tests {
                 assert!(
                     sent_rx.try_recv().is_err(),
                     "retained handle sent a duplicate cancel after cancellation succeeded"
+                );
+                running.cancel().await.unwrap();
+            })
+            .await;
+    }
+
+    /// A public cancellation write that is still pending must not make a
+    /// concurrent awaited `handle.cancel()` report success: if the pending
+    /// write then fails, the awaited cancellation observes that failure
+    /// instead of being silently suppressed.
+    #[tokio::test]
+    async fn pending_cancellation_failure_is_propagated_to_awaited_cancel() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                struct BlockingFailFirstCancelTransport {
+                    sent: mpsc::Sender<TxJsonRpcMessage<RoleServer>>,
+                    incoming: mpsc::Receiver<RxJsonRpcMessage<RoleServer>>,
+                    cancel_started: Arc<tokio::sync::Notify>,
+                    release_cancel: Arc<tokio::sync::Notify>,
+                    fail_first: Arc<AtomicBool>,
+                }
+
+                impl Transport<RoleServer> for BlockingFailFirstCancelTransport {
+                    type Error = std::io::Error;
+
+                    fn send(
+                        &mut self,
+                        item: TxJsonRpcMessage<RoleServer>,
+                    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static
+                    {
+                        let sent = self.sent.clone();
+                        let is_cancel = match &item {
+                            JsonRpcMessage::Notification(notification) => {
+                                let cancelled: Result<CancelledNotification, _> =
+                                    notification.notification.clone().try_into();
+                                cancelled.is_ok()
+                            }
+                            _ => false,
+                        };
+                        let fail = is_cancel && self.fail_first.swap(false, Ordering::SeqCst);
+                        let cancel_started = self.cancel_started.clone();
+                        let release_cancel = self.release_cancel.clone();
+                        async move {
+                            if fail {
+                                cancel_started.notify_one();
+                                release_cancel.notified().await;
+                                return Err(std::io::Error::other("cancellation write failed"));
+                            }
+                            sent.send(item)
+                                .await
+                                .map_err(|_| std::io::Error::other("sent channel closed"))
+                        }
+                    }
+
+                    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
+                        self.incoming.recv().await
+                    }
+
+                    async fn close(&mut self) -> Result<(), Self::Error> {
+                        Ok(())
+                    }
+                }
+
+                let (peer, outbound) =
+                    Peer::<RoleServer>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+                let (sent_tx, mut sent_rx) = mpsc::channel(16);
+                let (_incoming_tx, incoming_rx) = mpsc::channel(16);
+                let cancel_started = Arc::new(tokio::sync::Notify::new());
+                let release_cancel = Arc::new(tokio::sync::Notify::new());
+                let running = serve_inner(
+                    TestServer,
+                    BlockingFailFirstCancelTransport {
+                        sent: sent_tx,
+                        incoming: incoming_rx,
+                        cancel_started: cancel_started.clone(),
+                        release_cancel: release_cancel.clone(),
+                        fail_first: Arc::new(AtomicBool::new(true)),
+                    },
+                    peer.clone(),
+                    outbound,
+                    Default::default(),
+                    false,
+                    CancellationToken::new(),
+                );
+                let handle = peer
+                    .send_request_with_option(
+                        crate::model::ServerRequest::PingRequest(Default::default()),
+                        PeerRequestOptions::no_options(),
+                    )
+                    .await
+                    .unwrap();
+                let id = handle.id.clone();
+                assert!(matches!(
+                    sent_rx.recv().await,
+                    Some(JsonRpcMessage::Request(_))
+                ));
+
+                let public_peer = peer.clone();
+                let public_id = id.clone();
+                let public = tokio::task::spawn_local(async move {
+                    public_peer
+                        .notify_cancelled(CancelledNotificationParam::new(Some(public_id), None))
+                        .await
+                });
+                cancel_started.notified().await;
+
+                let mut awaited = tokio::task::spawn_local(handle.cancel(None));
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), &mut awaited)
+                        .await
+                        .is_err(),
+                    "awaited cancel reported success while the pending cancellation \
+                     write had not been delivered"
+                );
+
+                release_cancel.notify_one();
+                assert!(
+                    matches!(public.await.unwrap(), Err(ServiceError::TransportSend(_))),
+                    "public cancellation write should fail"
+                );
+                assert!(
+                    matches!(awaited.await.unwrap(), Err(ServiceError::TransportSend(_))),
+                    "awaited cancel should observe the pending write failure"
+                );
+                assert!(
+                    peer.state.lock_in_flight().contains(&id),
+                    "failed pending cancellation removed in-flight tracking"
+                );
+                assert!(
+                    peer.state.lock().contains_key(&id),
+                    "failed pending cancellation discarded the pending waiter"
+                );
+
+                peer.notify_cancelled(CancelledNotificationParam::new(Some(id.clone()), None))
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    sent_rx.recv().await,
+                    Some(JsonRpcMessage::Notification(_))
+                ));
+                assert!(!peer.state.lock_in_flight().contains(&id));
+                running.cancel().await.unwrap();
+            })
+            .await;
+    }
+
+    /// When the response waiter is already gone (abandoned request), a
+    /// failed cancellation write must reclaim the closed responder and its
+    /// in-flight tracking instead of retaining both until a reply or
+    /// shutdown that may never come.
+    #[tokio::test]
+    async fn failed_cancellation_write_reclaims_closed_waiter() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (peer, outbound) =
+                    Peer::<RoleServer>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+                let (sent_tx, mut sent_rx) = mpsc::channel(16);
+                let (_incoming_tx, incoming_rx) = mpsc::channel(16);
+                let running = serve_inner(
+                    TestServer,
+                    FailFirstCancelTransport {
+                        sent: sent_tx,
+                        incoming: incoming_rx,
+                        fail_cancel: Arc::new(AtomicBool::new(true)),
+                    },
+                    peer.clone(),
+                    outbound,
+                    Default::default(),
+                    false,
+                    CancellationToken::new(),
+                );
+                let mut handle = peer
+                    .send_request_with_option(
+                        crate::model::ServerRequest::PingRequest(Default::default()),
+                        PeerRequestOptions::no_options(),
+                    )
+                    .await
+                    .unwrap();
+                let id = handle.id.clone();
+                assert!(matches!(
+                    sent_rx.recv().await,
+                    Some(JsonRpcMessage::Request(_))
+                ));
+                // Abandon the response waiter, as a dropped `call_tool`
+                // future does; the registered responder is now closed.
+                let (_sender, receiver) = tokio::sync::oneshot::channel();
+                handle.rx = receiver;
+                drop(handle);
+
+                let result = peer
+                    .notify_cancelled(CancelledNotificationParam::new(Some(id.clone()), None))
+                    .await;
+                assert!(
+                    matches!(result, Err(ServiceError::TransportSend(_))),
+                    "cancellation write should fail: {result:?}"
+                );
+                assert!(
+                    !peer.state.lock().contains_key(&id),
+                    "failed cancellation retained the closed responder"
+                );
+                assert!(
+                    !peer.state.lock_in_flight().contains(&id),
+                    "failed cancellation restored tracking for a closed waiter"
                 );
                 running.cancel().await.unwrap();
             })
