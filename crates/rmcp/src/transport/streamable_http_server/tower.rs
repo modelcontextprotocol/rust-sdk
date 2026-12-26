@@ -1004,7 +1004,10 @@ fn header_mismatch_jsonrpc_response(
 /// headers only after the version has been negotiated. But like
 /// `validate_header_matches_init_body`, a *supplied* `Mcp-Method` header that
 /// contradicts the body is rejected — middleboxes route on the header without
-/// parsing the body. `tool_schema` supplies the called tool's input schema
+/// parsing the body. Notifications are exempt in the same way, because the spec
+/// defines these headers only for requests: a supplied `Mcp-Method` must match the
+/// body, while `Mcp-Name` and `Mcp-Param-*` are not checked.
+/// `tool_schema` supplies the called tool's input schema
 /// so annotated `Mcp-Param-*` headers can be checked (no schema => those are skipped).
 fn validate_standard_headers(
     headers: &HeaderMap,

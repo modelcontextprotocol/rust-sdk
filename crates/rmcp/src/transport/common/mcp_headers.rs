@@ -1085,7 +1085,10 @@ mod tests {
         fn rejects_notification_method_mismatch() {
             let notification = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled" });
             let headers = header_map(&[("Mcp-Method", "tools/list")]);
-            assert!(validate_request_headers(&headers, &notification, None).is_err());
+            assert_eq!(
+                validate_request_headers(&headers, &notification, None).unwrap_err(),
+                "Mcp-Method header `tools/list` does not match body method `notifications/cancelled`"
+            );
         }
 
         #[test]
