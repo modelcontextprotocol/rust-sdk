@@ -113,6 +113,14 @@ This example requires lookup support. A layer that only annotates known tools ca
 
 The default `ServerHandler::get_tool_for_request` calls `get_tool`, which `#[tool_handler]` generates. A custom handler can [override the async hook](../crates/rmcp/tests/test_extension_lookup.rs) to resolve the tool for this caller. Apply the same visibility rules as `list_tools` and authorize the actual call at dispatch. A lookup does not lock the catalog. Extensions that depend on a definition across rounds should check it again on each retry.
 
+Lookup returns the handler's own definition. If a layer edits `tools/list`, other layers still see the unedited tool here.
+
+## Hide data from the caller
+
+A layer that filters a tool's result has to cover every way out of the call: structured and text content, errors, `input_required`, task handles, and the progress and log messages that pass through `notify` while the tool runs. A later `tasks/get` does not name the tool. The [guard test](../crates/rmcp/tests/test_extension_guard.rs) fills an argument on the server, hides it from every `tools/list` page and checks each message the server sends.
+
+The SDK shapes what the outermost layer returns for the negotiated protocol version, as it does for a handler's result.
+
 ## Where middleware runs
 
 | SEP-3371 support | Client | Server |
