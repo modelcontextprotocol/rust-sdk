@@ -284,6 +284,25 @@ where
     }
 }
 
+/// Forwards a shared transport error so coalesced cancellation waiters keep
+/// the original source chain (authorization detection, auth challenges)
+/// instead of a reconstruction from its display string. `is`/`downcast`
+/// see through it to the concrete transport error.
+#[derive(Debug)]
+pub(crate) struct SharedTransportError(pub(crate) Arc<DynamicTransportError>);
+
+impl std::fmt::Display for SharedTransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0.error)
+    }
+}
+
+impl std::error::Error for SharedTransportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.error.as_ref())
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("Transport [{transport_name}] error: {error}")]
 #[non_exhaustive]
@@ -344,16 +363,41 @@ impl DynamicTransportError {
 
     pub fn downcast<T: Transport<R> + 'static, R: ServiceRole>(self) -> Result<T::Error, Self> {
         if !self.is::<T, R>() {
-            Err(self)
-        } else {
-            Ok(self
+            return Err(self);
+        }
+        if self.error.is::<T::Error>() {
+            return Ok(self
                 .error
                 .downcast::<T::Error>()
                 .map(|e| *e)
-                .expect("type is checked"))
+                .expect("type is checked"));
+        }
+        // Shared with coalesced cancellation waiters: extract the concrete
+        // error once this is the last owner, otherwise keep the shared
+        // representation (its source chain and `is` still recognize it).
+        let Self {
+            transport_name,
+            transport_type_id,
+            error,
+        } = self;
+        let shared = error
+            .downcast::<SharedTransportError>()
+            .expect("type is checked");
+        match Arc::try_unwrap(shared.0) {
+            Ok(dynamic) => dynamic.downcast::<T, R>(),
+            Err(shared) => Err(Self {
+                transport_name,
+                transport_type_id,
+                error: Box::new(SharedTransportError(shared)),
+            }),
         }
     }
     pub fn is<T: Transport<R> + 'static, R: ServiceRole>(&self) -> bool {
-        self.error.is::<T::Error>() && self.transport_type_id == std::any::TypeId::of::<T>()
+        (self.error.is::<T::Error>()
+            || self
+                .error
+                .downcast_ref::<SharedTransportError>()
+                .is_some_and(|shared| shared.0.error.is::<T::Error>()))
+            && self.transport_type_id == std::any::TypeId::of::<T>()
     }
 }

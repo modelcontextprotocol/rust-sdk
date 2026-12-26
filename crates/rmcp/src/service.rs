@@ -58,7 +58,7 @@ use crate::{
         JsonRpcRequest, JsonRpcResponse, NotificationMetaObject, NumberOrString, ProgressToken,
         ProtocolVersion, RequestId, RequestMetaObject,
     },
-    transport::{DynamicTransportError, IntoTransport, Transport},
+    transport::{DynamicTransportError, IntoTransport, SharedTransportError, Transport},
 };
 #[cfg(feature = "client")]
 mod client;
@@ -647,24 +647,6 @@ struct PendingCancellation {
     completed: bool,
 }
 
-/// Forwards a shared transport error so coalesced cancellation waiters keep
-/// the original source chain (authorization detection, auth challenges)
-/// instead of a reconstruction from its display string.
-#[derive(Debug)]
-struct SharedTransportError(Arc<DynamicTransportError>);
-
-impl std::fmt::Display for SharedTransportError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0.error)
-    }
-}
-
-impl std::error::Error for SharedTransportError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.0.error.as_ref())
-    }
-}
-
 /// Release awaited cancellations coalesced onto a pending write because the
 /// request completed without it. Callers pass the ID resolved from the
 /// actual pending request, so an unrelated pending cancellation for the
@@ -783,6 +765,24 @@ impl<T, N> PeerState<T, N> {
 
     fn clear_lagged(&self) {
         self.lock_lagged().clear();
+    }
+
+    /// Reclaim a registration whose response receiver is gone, together
+    /// with its in-flight and lagged markers. A live (possibly transferred)
+    /// waiter is left untouched so its cancellation can still be retried.
+    fn reclaim_closed_waiter(&self, request_id: &RequestId) {
+        {
+            let mut responses = self.lock();
+            if !responses
+                .get(request_id)
+                .is_some_and(|pending| pending.responder.is_closed())
+            {
+                return;
+            }
+            responses.remove(request_id);
+        }
+        self.remove_in_flight_exact(request_id);
+        self.remove_lagged(request_id);
     }
 
     /// Mark a lagged subscription finished by its consumer. Returns false
@@ -1242,9 +1242,21 @@ impl<R: ServiceRole> RequestHandle<R> {
             method: crate::model::CancelledNotificationMethod,
             extensions: Default::default(),
         };
-        self.peer
+        let result = self
+            .peer
             .send_notification_inner(notification.into(), true)
-            .await?;
+            .await;
+        if result.is_err() {
+            // This consuming cancel drops the response receiver on return,
+            // so a registration restored for retry would retain a closed
+            // responder and its markers until shutdown. Reclaim it unless
+            // the waiter was transferred to a live handle.
+            drop(self.rx);
+            if let Some(state) = self.registration.state.upgrade() {
+                state.reclaim_closed_waiter(&self.registration.id);
+            }
+        }
+        result?;
         Ok(())
     }
 
@@ -3859,9 +3871,10 @@ mod request_timeout_tests {
                 );
 
                 release_cancel.notify_one();
+                let public_result = public.await.unwrap();
                 assert!(
-                    matches!(public.await.unwrap(), Err(ServiceError::TransportSend(_))),
-                    "public cancellation write should fail"
+                    matches!(public_result, Err(ServiceError::TransportSend(_))),
+                    "public cancellation write should fail: {public_result:?}"
                 );
                 let awaited_result = awaited.await.unwrap();
                 assert!(
@@ -3885,13 +3898,30 @@ mod request_timeout_tests {
                     marker_found,
                     "coalesced waiter lost the original transport error source"
                 );
+                let Err(ServiceError::TransportSend(public_error)) = public_result else {
+                    unreachable!()
+                };
                 assert!(
-                    peer.state.lock_in_flight().contains(&id),
-                    "failed pending cancellation removed in-flight tracking"
+                    public_error.is::<BlockingFailFirstCancelTransport, RoleServer>(),
+                    "original caller lost typed transport error recognition"
+                );
+                drop(error);
+                assert!(
+                    public_error
+                        .downcast::<BlockingFailFirstCancelTransport, RoleServer>()
+                        .is_ok(),
+                    "original caller lost typed transport error downcast"
+                );
+                // The awaited cancellation consumed the handle, so its
+                // registration is reclaimed rather than retained for a
+                // retry nobody can make.
+                assert!(
+                    !peer.state.lock_in_flight().contains(&id),
+                    "failed pending cancellation retained in-flight tracking"
                 );
                 assert!(
-                    peer.state.lock().contains_key(&id),
-                    "failed pending cancellation discarded the pending waiter"
+                    !peer.state.lock().contains_key(&id),
+                    "failed pending cancellation retained the closed waiter"
                 );
 
                 peer.notify_cancelled(CancelledNotificationParam::new(Some(id.clone()), None))
@@ -4305,6 +4335,61 @@ mod request_timeout_tests {
                 assert!(
                     matches!(awaited_result, Ok(Ok(Ok(())))),
                     "stringified response did not release the numeric pending cancellation"
+                );
+                running.cancel().await.unwrap();
+            })
+            .await;
+    }
+    /// A consuming `handle.cancel()` whose write fails drops the response
+    /// receiver when it returns the error, so the registration must be
+    /// reclaimed instead of retaining a closed responder and its in-flight
+    /// marker until shutdown.
+    #[tokio::test]
+    async fn failed_consuming_cancel_reclaims_registration() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (peer, outbound) =
+                    Peer::<RoleServer>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+                let (sent_tx, mut sent_rx) = mpsc::channel(16);
+                let (_incoming_tx, incoming_rx) = mpsc::channel(16);
+                let running = serve_inner(
+                    TestServer,
+                    FailFirstCancelTransport {
+                        sent: sent_tx,
+                        incoming: incoming_rx,
+                        fail_cancel: Arc::new(AtomicBool::new(true)),
+                    },
+                    peer.clone(),
+                    outbound,
+                    Default::default(),
+                    false,
+                    CancellationToken::new(),
+                );
+                let handle = peer
+                    .send_request_with_option(
+                        crate::model::ServerRequest::PingRequest(Default::default()),
+                        PeerRequestOptions::no_options(),
+                    )
+                    .await
+                    .unwrap();
+                let id = handle.id.clone();
+                assert!(matches!(
+                    sent_rx.recv().await,
+                    Some(JsonRpcMessage::Request(_))
+                ));
+
+                let result = handle.cancel(None).await;
+                assert!(
+                    matches!(result, Err(ServiceError::TransportSend(_))),
+                    "consuming cancellation write should fail: {result:?}"
+                );
+                assert!(
+                    !peer.state.lock().contains_key(&id),
+                    "failed consuming cancel retained the closed responder"
+                );
+                assert!(
+                    !peer.state.lock_in_flight().contains(&id),
+                    "failed consuming cancel restored in-flight tracking"
                 );
                 running.cancel().await.unwrap();
             })
