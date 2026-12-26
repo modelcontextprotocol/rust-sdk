@@ -653,6 +653,42 @@ impl Drop for AbandonedRequestGuard<'_> {
     }
 }
 
+/// Retire a lagged subscription whose consumer finished or dropped it: no
+/// live handle remains to retry the best-effort cancellation queued on
+/// overflow, which may have been dropped or may still fail. Drive one
+/// awaited cancellation (coalesced onto any pending write) so the lagged
+/// markers are delivered or reclaimed instead of retained until shutdown.
+/// The cleanup future is `Send`, so it spawns on the runtime rather than
+/// the service loop's `LocalSet`, which a consumer task may not share.
+fn retire_lagged_subscription(peer: &Peer<RoleClient>, id: &RequestId) {
+    if !peer.state.finish_lagged(id) {
+        return;
+    }
+    peer.state.remove_in_flight_exact(id);
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        // No runtime to drive the cancellation (e.g. dropped after
+        // shutdown); reclaim the markers rather than retain them.
+        peer.state.remove_lagged(id);
+        return;
+    };
+    let peer = peer.clone();
+    let id = id.clone();
+    runtime.spawn(async move {
+        let notification = CancelledNotification::new(CancelledNotificationParam::new(
+            Some(id.clone()),
+            Some("subscription notification buffer full".to_owned()),
+        ));
+        if peer
+            .send_notification_inner(notification.into(), true)
+            .await
+            .is_err()
+        {
+            peer.state.remove_lagged(&id);
+            peer.state.remove_in_flight_exact(&id);
+        }
+    });
+}
+
 impl Subscription {
     /// Return the originating listen request ID.
     pub fn id(&self) -> &RequestId {
@@ -749,32 +785,8 @@ impl Subscription {
     fn finish(&mut self, end: SubscriptionEnd) {
         if let Some(request) = self.request.take() {
             request.peer.unregister_subscription(&self.id);
-            if matches!(end, SubscriptionEnd::Lagged { .. })
-                && request.peer.state.finish_lagged(&self.id)
-            {
-                // No live subscription handle remains to retry the
-                // best-effort cancellation queued on overflow, which may
-                // have been dropped or may still fail. Retire the in-flight
-                // marker and drive one awaited cancellation (coalesced
-                // onto any pending write) so the lagged markers are
-                // delivered or reclaimed instead of retained until shutdown.
-                request.peer.state.remove_in_flight_exact(&self.id);
-                let peer = request.peer.clone();
-                let id = self.id.clone();
-                spawn_service_task(async move {
-                    let notification = CancelledNotification::new(CancelledNotificationParam::new(
-                        Some(id.clone()),
-                        Some("subscription notification buffer full".to_owned()),
-                    ));
-                    if peer
-                        .send_notification_inner(notification.into(), true)
-                        .await
-                        .is_err()
-                    {
-                        peer.state.remove_lagged(&id);
-                        peer.state.remove_in_flight_exact(&id);
-                    }
-                });
+            if matches!(end, SubscriptionEnd::Lagged { .. }) {
+                retire_lagged_subscription(&request.peer, &self.id);
             }
         }
         self.end = Some(end);
@@ -858,11 +870,19 @@ impl Drop for Subscription {
         let Some(request) = self.request.take() else {
             return;
         };
+        // Close first so an overflow racing this drop records the lagged
+        // subscription as already finished instead of awaiting a retry
+        // from a handle that no longer exists.
+        self.notifications.close();
         request.peer.unregister_subscription(&self.id);
-        request.peer.try_cancel_request(
-            self.id.clone(),
-            Some("subscription handle dropped".to_owned()),
-        );
+        if request.peer.state.lagged_state(&self.id).is_some() {
+            retire_lagged_subscription(&request.peer, &self.id);
+        } else {
+            request.peer.try_cancel_request(
+                self.id.clone(),
+                Some("subscription handle dropped".to_owned()),
+            );
+        }
     }
 }
 

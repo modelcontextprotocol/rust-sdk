@@ -580,13 +580,6 @@ pub(crate) fn remove_pending_request<T>(
     })
 }
 
-fn remove_in_flight_request(in_flight: &mut HashSet<RequestId>, response_id: &RequestId) -> bool {
-    in_flight.remove(response_id)
-        || response_id
-            .numeric_string_value()
-            .is_some_and(|id| in_flight.remove(&RequestId::Number(id)))
-}
-
 #[derive(Debug, Default)]
 pub struct AtomicU32Provider {
     id: AtomicCounter,
@@ -673,20 +666,14 @@ impl std::error::Error for SharedTransportError {
 }
 
 /// Release awaited cancellations coalesced onto a pending write because the
-/// request completed without it. Response IDs get the same exact-first,
-/// numeric-string fallback matching as `remove_pending_request`; exact
-/// cancellation IDs simply never take the fallback branch.
+/// request completed without it. Callers pass the ID resolved from the
+/// actual pending request, so an unrelated pending cancellation for the
+/// stringified form of a numeric ID is never completed by its response.
 fn release_pending_cancellations(
     pending_cancellations: &mut HashMap<RequestId, PendingCancellation>,
-    response_id: &RequestId,
+    request_id: &RequestId,
 ) {
-    let fallback = response_id.numeric_string_value().map(RequestId::Number);
-    let pending = if pending_cancellations.contains_key(response_id) {
-        pending_cancellations.get_mut(response_id)
-    } else {
-        fallback.and_then(|id| pending_cancellations.get_mut(&id))
-    };
-    if let Some(pending) = pending {
+    if let Some(pending) = pending_cancellations.get_mut(request_id) {
         pending.completed = true;
         for waiter in pending.waiters.drain(..) {
             let _ = waiter.send(Ok(()));
@@ -733,10 +720,6 @@ impl<T, N> PeerState<T, N> {
         }
     }
 
-    fn remove_in_flight(&self, response_id: &RequestId) -> bool {
-        remove_in_flight_request(&mut self.lock_in_flight(), response_id)
-    }
-
     fn remove_in_flight_exact(&self, request_id: &RequestId) -> bool {
         self.lock_in_flight().remove(request_id)
     }
@@ -752,8 +735,41 @@ impl<T, N> PeerState<T, N> {
         }
     }
 
-    fn insert_lagged(&self, request_id: RequestId) {
-        self.lock_lagged().entry(request_id).or_insert(false);
+    fn insert_lagged(&self, request_id: RequestId, finished: bool) {
+        self.lock_lagged()
+            .entry(request_id)
+            .and_modify(|existing| *existing = *existing || finished)
+            .or_insert(finished);
+    }
+
+    /// Resolve a response ID to the pending request it completes, using the
+    /// same exact-first, numeric-string fallback matching as
+    /// `remove_pending_request`, then the lagged markers for a waiter that
+    /// was already notified. Cleanup keyed by any other form could retire
+    /// an unrelated request's tracking.
+    fn resolved_response_id(&self, response_id: &RequestId) -> RequestId {
+        let numeric = response_id.numeric_string_value().map(RequestId::Number);
+        {
+            let responses = self.lock();
+            if responses.contains_key(response_id) {
+                return response_id.clone();
+            }
+            if let Some(numeric) = &numeric
+                && responses.contains_key(numeric)
+            {
+                return numeric.clone();
+            }
+        }
+        let lagged = self.lock_lagged();
+        if lagged.contains_key(response_id) {
+            return response_id.clone();
+        }
+        if let Some(numeric) = numeric
+            && lagged.contains_key(&numeric)
+        {
+            return numeric;
+        }
+        response_id.clone()
     }
 
     /// `Some(finished)` when the subscription lagged, else `None`.
@@ -765,15 +781,6 @@ impl<T, N> PeerState<T, N> {
         self.lock_lagged().remove(request_id).is_some()
     }
 
-    fn remove_lagged_response(&self, response_id: &RequestId) {
-        let mut lagged = self.lock_lagged();
-        if lagged.remove(response_id).is_none()
-            && let Some(id) = response_id.numeric_string_value()
-        {
-            lagged.remove(&RequestId::Number(id));
-        }
-    }
-
     fn clear_lagged(&self) {
         self.lock_lagged().clear();
     }
@@ -781,6 +788,7 @@ impl<T, N> PeerState<T, N> {
     /// Mark a lagged subscription finished by its consumer. Returns false
     /// when no lagged marker remains, meaning a cancellation already
     /// delivered or the request already completed.
+    #[cfg(feature = "client")]
     fn finish_lagged(&self, request_id: &RequestId) -> bool {
         match self.lock_lagged().get_mut(request_id) {
             Some(finished) => {
@@ -2622,7 +2630,13 @@ where
                                     && let Some(responder) =
                                         local_responder_pool.lock().remove(&subscription_id)
                                 {
-                                    local_responder_pool.insert_lagged(subscription_id.clone());
+                                    // The consumer may already have dropped
+                                    // the subscription; then no live handle
+                                    // remains to retry this cancellation.
+                                    local_responder_pool.insert_lagged(
+                                        subscription_id.clone(),
+                                        sender.is_closed(),
+                                    );
                                     let _ = responder.responder
                                         .send(Err(ServiceError::SubscriptionLagged { capacity }));
                                 }
@@ -2672,9 +2686,10 @@ where
                     id,
                     ..
                 })) => {
-                    local_responder_pool.remove_in_flight(&id);
-                    local_responder_pool.remove_lagged_response(&id);
-                    release_pending_cancellations(&mut pending_cancellations, &id);
+                    let resolved_id = local_responder_pool.resolved_response_id(&id);
+                    local_responder_pool.remove_in_flight_exact(&resolved_id);
+                    local_responder_pool.remove_lagged(&resolved_id);
+                    release_pending_cancellations(&mut pending_cancellations, &resolved_id);
                     if let Some(responder) =
                         remove_pending_request(&mut local_responder_pool.lock(), &id)
                     {
@@ -2691,9 +2706,10 @@ where
                         tracing::debug!(?error, "received id-less peer error");
                         continue;
                     };
-                    local_responder_pool.remove_in_flight(&id);
-                    local_responder_pool.remove_lagged_response(&id);
-                    release_pending_cancellations(&mut pending_cancellations, &id);
+                    let resolved_id = local_responder_pool.resolved_response_id(&id);
+                    local_responder_pool.remove_in_flight_exact(&resolved_id);
+                    local_responder_pool.remove_lagged(&resolved_id);
+                    release_pending_cancellations(&mut pending_cancellations, &resolved_id);
                     if let Some(responder) =
                         remove_pending_request(&mut local_responder_pool.lock(), &id)
                     {
@@ -4134,7 +4150,7 @@ mod request_timeout_tests {
                 // was notified and removed, the lagged marker remains, the
                 // consumer finished, and the in-flight marker was retired.
                 peer.state.lock().remove(&id);
-                peer.state.insert_lagged(id.clone());
+                peer.state.insert_lagged(id.clone(), false);
                 assert!(peer.state.finish_lagged(&id));
                 peer.state.remove_in_flight_exact(&id);
                 drop(handle);
@@ -4153,6 +4169,142 @@ mod request_timeout_tests {
                 assert!(
                     !peer.state.lock_in_flight().contains(&id),
                     "failed cancel restored tracking for a finished subscription"
+                );
+                running.cancel().await.unwrap();
+            })
+            .await;
+    }
+    /// A stringified numeric response ID resolves to the numeric pending
+    /// request, so it must release awaited cancellations coalesced onto the
+    /// numeric cancellation even when an unrelated public cancellation for
+    /// the string ID is also pending.
+    #[tokio::test]
+    async fn stringified_response_releases_numeric_pending_cancellation() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                struct BlockingCancelTransport {
+                    sent: mpsc::Sender<TxJsonRpcMessage<RoleServer>>,
+                    incoming: mpsc::Receiver<RxJsonRpcMessage<RoleServer>>,
+                    cancel_started: Arc<tokio::sync::Notify>,
+                    release_cancels: Arc<tokio::sync::Notify>,
+                }
+
+                impl Transport<RoleServer> for BlockingCancelTransport {
+                    type Error = std::io::Error;
+
+                    fn send(
+                        &mut self,
+                        item: TxJsonRpcMessage<RoleServer>,
+                    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static
+                    {
+                        let sent = self.sent.clone();
+                        let is_cancel = match &item {
+                            JsonRpcMessage::Notification(notification) => {
+                                let cancelled: Result<CancelledNotification, _> =
+                                    notification.notification.clone().try_into();
+                                cancelled.is_ok()
+                            }
+                            _ => false,
+                        };
+                        let cancel_started = self.cancel_started.clone();
+                        let release_cancels = self.release_cancels.clone();
+                        async move {
+                            if is_cancel {
+                                cancel_started.notify_one();
+                                release_cancels.notified().await;
+                            }
+                            sent.send(item)
+                                .await
+                                .map_err(|_| std::io::Error::other("sent channel closed"))
+                        }
+                    }
+
+                    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
+                        self.incoming.recv().await
+                    }
+
+                    async fn close(&mut self) -> Result<(), Self::Error> {
+                        Ok(())
+                    }
+                }
+
+                let (peer, outbound) =
+                    Peer::<RoleServer>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+                let (sent_tx, mut sent_rx) = mpsc::channel(16);
+                let (incoming_tx, incoming_rx) = mpsc::channel(16);
+                let cancel_started = Arc::new(tokio::sync::Notify::new());
+                let release_cancels = Arc::new(tokio::sync::Notify::new());
+                let running = serve_inner(
+                    TestServer,
+                    BlockingCancelTransport {
+                        sent: sent_tx,
+                        incoming: incoming_rx,
+                        cancel_started: cancel_started.clone(),
+                        release_cancels: release_cancels.clone(),
+                    },
+                    peer.clone(),
+                    outbound,
+                    Default::default(),
+                    false,
+                    CancellationToken::new(),
+                );
+                let handle = peer
+                    .send_request_with_option(
+                        crate::model::ServerRequest::PingRequest(Default::default()),
+                        PeerRequestOptions::no_options(),
+                    )
+                    .await
+                    .unwrap();
+                let id = handle.id.clone();
+                assert!(matches!(
+                    sent_rx.recv().await,
+                    Some(JsonRpcMessage::Request(_))
+                ));
+                let string_id = RequestId::String(id.to_string().into());
+
+                let string_peer = peer.clone();
+                let string_cancel_id = string_id.clone();
+                let string_cancel = tokio::task::spawn_local(async move {
+                    string_peer
+                        .notify_cancelled(CancelledNotificationParam::new(
+                            Some(string_cancel_id),
+                            None,
+                        ))
+                        .await
+                });
+                cancel_started.notified().await;
+                let numeric_peer = peer.clone();
+                let numeric_id = id.clone();
+                let numeric_cancel = tokio::task::spawn_local(async move {
+                    numeric_peer
+                        .notify_cancelled(CancelledNotificationParam::new(Some(numeric_id), None))
+                        .await
+                });
+                cancel_started.notified().await;
+
+                let mut awaited = tokio::task::spawn_local(handle.cancel(None));
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), &mut awaited)
+                        .await
+                        .is_err(),
+                    "awaited cancel should coalesce onto the pending numeric write"
+                );
+
+                incoming_tx
+                    .send(JsonRpcMessage::error(
+                        crate::model::ErrorData::internal_error("boom", None),
+                        Some(string_id),
+                    ))
+                    .await
+                    .unwrap();
+                let awaited_result =
+                    tokio::time::timeout(Duration::from_millis(500), &mut awaited).await;
+                release_cancels.notify_waiters();
+                string_cancel.await.unwrap().unwrap();
+                numeric_cancel.await.unwrap().unwrap();
+                assert!(
+                    matches!(awaited_result, Ok(Ok(Ok(())))),
+                    "stringified response did not release the numeric pending cancellation"
                 );
                 running.cancel().await.unwrap();
             })
