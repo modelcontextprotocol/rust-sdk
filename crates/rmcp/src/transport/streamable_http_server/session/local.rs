@@ -252,6 +252,10 @@ type Delivery = oneshot::Receiver<Result<(), SessionError>>;
 enum Outgoing {
     Message(Box<ServerJsonRpcMessage>),
     Priming(Duration),
+    /// An event the event store already holds.
+    Stored(Box<ServerSseMessage>),
+    /// The event store rejected the event; the sender is told in its turn.
+    Failed(SessionError),
     /// Nothing to send; only the [`AfterSend`] step, in order with the messages before it.
     Nothing,
 }
@@ -352,6 +356,26 @@ impl CachedTx {
     async fn send_priming(&mut self, retry: Duration) -> Result<(), SessionError> {
         self.store_cache_and_send(ServerSseMessage::retry(retry))
             .await
+    }
+
+    /// With an event store, stores a message before it is queued, so a client that resumes
+    /// from the store gets it even while its stream is full.
+    async fn store(&mut self, outgoing: Outgoing) -> Outgoing {
+        let Some(event_store) = &self.event_store else {
+            return outgoing;
+        };
+        let mut event = match outgoing {
+            Outgoing::Message(message) => ServerSseMessage::from_message(*message),
+            Outgoing::Priming(retry) => ServerSseMessage::retry(retry),
+            other => return other,
+        };
+        match event_store.store_event(&self.stream_id, &event).await {
+            Ok(event_id) => {
+                event.event_id = Some(event_id);
+                Outgoing::Stored(Box::new(event))
+            }
+            Err(e) => Outgoing::Failed(SessionError::EventStore(e)),
+        }
     }
 
     async fn store_cache_and_send(
@@ -736,7 +760,7 @@ impl LocalSessionWorker {
         }
     }
     /// Queues a send for a stream, behind everything already waiting for it.
-    fn queue(
+    async fn queue(
         &mut self,
         key: StreamKey,
         outgoing: Outgoing,
@@ -748,6 +772,7 @@ impl LocalSessionWorker {
                 StreamKey::Request(id) => Some(id),
                 StreamKey::Common => None,
             }))?;
+        let outgoing = cached_tx.store(outgoing).await;
         let (done, delivery) = oneshot::channel();
         cached_tx.pending.push_back(Queued {
             outgoing,
@@ -765,8 +790,9 @@ impl LocalSessionWorker {
             let Some(front) = cached_tx.pending.front() else {
                 return;
             };
-            // Ending a stream sends nothing, so it needs no room.
-            if !matches!(front.outgoing, Outgoing::Nothing) && !cached_tx.has_room() {
+            // Ending a stream or reporting a failure sends nothing, so it needs no room.
+            let sends_nothing = matches!(front.outgoing, Outgoing::Nothing | Outgoing::Failed(_));
+            if !sends_nothing && !cached_tx.has_room() {
                 return;
             }
             let Some(Queued {
@@ -780,6 +806,11 @@ impl LocalSessionWorker {
             let result = match outgoing {
                 Outgoing::Message(message) => cached_tx.send(*message).await,
                 Outgoing::Priming(retry) => cached_tx.send_priming(retry).await,
+                Outgoing::Stored(event) => {
+                    cached_tx.cache_and_send(*event).await;
+                    Ok(())
+                }
+                Outgoing::Failed(e) => Err(e),
                 Outgoing::Nothing => Ok(()),
             };
             match after {
@@ -859,7 +890,9 @@ impl LocalSessionWorker {
             }
             OutboundChannel::Common => (StreamKey::Common, AfterSend::Nothing),
         };
-        let delivery = self.queue(key, Outgoing::Message(Box::new(message)), after)?;
+        let delivery = self
+            .queue(key, Outgoing::Message(Box::new(message)), after)
+            .await?;
         self.flush(key).await;
         Ok(delivery)
     }
@@ -986,7 +1019,9 @@ impl LocalSessionWorker {
             Some(interval) => Outgoing::Priming(interval),
             None => Outgoing::Nothing,
         };
-        let delivery = self.queue(key, outgoing, AfterSend::CloseStream(key))?;
+        let delivery = self
+            .queue(key, outgoing, AfterSend::CloseStream(key))
+            .await?;
         self.flush(key).await;
         Ok(delivery)
     }
@@ -1774,6 +1809,38 @@ mod completed_channel_resume_tests {
                 .get(&http_request_id)
                 .is_some_and(|ch| ch.completed_at.is_some())
         );
+    }
+
+    #[tokio::test]
+    async fn store_failure_behind_a_full_stream_completes_without_waiting_for_room() {
+        let store = Arc::new(FailingStore(std::sync::atomic::AtomicBool::new(false)));
+        let config = SessionConfig {
+            channel_capacity: 1,
+            ..Default::default()
+        };
+        let (_handle, mut worker) =
+            create_local_session_with_event_store("test-session", config, Some(store.clone()));
+        let receiver = worker.establish_request_wise_channel().await.unwrap();
+        let http_request_id = receiver.http_request_id.unwrap();
+        let req_id = RequestId::Number(2);
+        worker.register_resource(ResourceKey::McpRequestId(req_id.clone()), http_request_id);
+        // Fill the stream, unless opening it already did.
+        if worker.tx_router[&http_request_id].tx.has_room() {
+            let filler = ServerSseMessage::retry(Duration::from_secs(1));
+            let tx = &worker.tx_router[&http_request_id].tx.tx;
+            tx.try_send(filler).unwrap();
+        }
+
+        store.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut delivery = worker
+            .handle_server_message(ServerJsonRpcMessage::response(
+                ServerResult::EmptyResult(EmptyResult {}),
+                req_id,
+            ))
+            .await
+            .unwrap();
+        assert!(delivery.try_recv().unwrap().is_err());
+        assert!(worker.tx_router[&http_request_id].completed_at.is_some());
     }
 
     #[tokio::test]
@@ -2677,6 +2744,75 @@ mod resume_replay_tests {
         assert_eq!(take_delivered(&mut deliveries), 1);
         read.extend(replayed_ids(&mut resumed));
         assert_eq!(read, ["1/0", "2/0", "3/0"]);
+    }
+
+    /// Keeps every stored event and numbers it in the order it arrived.
+    #[derive(Default)]
+    struct RecordingStore(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl EventStore for RecordingStore {
+        async fn store_event(
+            &self,
+            _stream_id: &str,
+            _event: &ServerSseMessage,
+        ) -> Result<String, EventStoreError> {
+            let mut ids = self.0.lock().unwrap();
+            let id = format!("stored-{}", ids.len());
+            ids.push(id.clone());
+            Ok(id)
+        }
+
+        async fn replay_events_after(
+            &self,
+            _last_event_id: &str,
+        ) -> Result<crate::transport::streamable_http_server::session::EventStream, EventStoreError>
+        {
+            Err("not used".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_waiting_for_a_full_stream_are_already_stored() {
+        let store = Arc::new(RecordingStore::default());
+        let config = SessionConfig {
+            channel_capacity: 1,
+            ..small_stream_config()
+        };
+        let (_handle, mut worker) =
+            create_local_session_with_event_store("test-session", config, Some(store.clone()));
+        let mut receiver = worker.establish_request_wise_channel().await.unwrap();
+        let http_request_id = receiver.http_request_id.unwrap();
+        let token = ProgressToken(NumberOrString::Number(9));
+        worker.register_resource(ResourceKey::ProgressToken(token.clone()), http_request_id);
+        let request_id = RequestId::Number(2);
+        worker.register_resource(
+            ResourceKey::McpRequestId(request_id.clone()),
+            http_request_id,
+        );
+        let response =
+            ServerJsonRpcMessage::response(ServerResult::EmptyResult(EmptyResult {}), request_id);
+
+        let mut deliveries = Vec::new();
+        for message in [progress(&token, 1.0), progress(&token, 2.0), response] {
+            deliveries.push(worker.handle_server_message(message).await.unwrap());
+        }
+        // One fits in the stream. All three are stored, so a client that reconnects through
+        // the event store gets the response even if it never reads this stream again.
+        assert_eq!(take_delivered(&mut deliveries), 1);
+        assert_eq!(
+            *store.0.lock().unwrap(),
+            ["stored-0", "stored-1", "stored-2"]
+        );
+
+        let mut read = Vec::new();
+        for _ in 0..3 {
+            read.push(receiver.inner.recv().await.unwrap().event_id.unwrap());
+            worker.flush(StreamKey::Request(http_request_id)).await;
+        }
+        // Delivery sends the stored event and does not store it again.
+        assert_eq!(read, ["stored-0", "stored-1", "stored-2"]);
+        assert_eq!(*store.0.lock().unwrap(), read);
     }
 
     #[tokio::test]
