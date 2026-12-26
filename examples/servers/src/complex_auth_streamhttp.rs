@@ -14,6 +14,8 @@
 //! authorization request and the consent form carries only a one-time request
 //! id, so the form cannot change the client, redirect URI or challenge. The
 //! demo has no login, so the form is not tied to a browser session.
+//! Abandoned consent requests, unused authorization codes and all access
+//! tokens remain in memory until restart.
 
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 

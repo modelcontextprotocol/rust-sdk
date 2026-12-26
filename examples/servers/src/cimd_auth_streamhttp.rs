@@ -10,7 +10,8 @@
 //! It does check what an authorization code flow needs: the redirect URI
 //! against the client metadata, PKCE (`S256`), and a code that works once and
 //! only for the client and redirect URI it was issued for. `/mcp` needs a
-//! bearer token issued by this server.
+//! bearer token issued by this server. Unused authorization codes and all
+//! access tokens remain in memory until restart, even after expiry.
 
 use std::{
     collections::HashMap,
