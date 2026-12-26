@@ -53,6 +53,14 @@ pub trait Role:
     fn normalize_outbound(_request: &mut Self::Req) {}
     #[doc(hidden)]
     fn advertise(_reply: &mut Self::Resp, _entries: &ExtensionCapabilities) {}
+    /// Shape what the outermost layer returns for the negotiated version.
+    #[doc(hidden)]
+    fn shape(
+        reply: Result<Self::Resp, ErrorData>,
+        _ctx: &RequestContext<Self>,
+    ) -> Result<Self::Resp, ErrorData> {
+        reply
+    }
     #[doc(hidden)]
     fn validate<S: Service<Self>>(
         _service: &S,
@@ -109,6 +117,15 @@ impl Role for crate::RoleServer {
                 .get_or_insert_default()
                 .extend(entries.clone());
         }
+    }
+    fn shape(
+        reply: Result<Self::Resp, ErrorData>,
+        ctx: &RequestContext<Self>,
+    ) -> Result<Self::Resp, ErrorData> {
+        crate::handler::server::shape_result_for_protocol_version(
+            reply,
+            ctx.protocol_version().as_ref(),
+        )
     }
     fn validate<S: Service<Self>>(
         service: &S,

@@ -392,7 +392,8 @@ impl<R: Role, S: Service<R>> Service<R> for Wrapped<R, S> {
                 ErrorData::internal_error("middleware changed result contract", None)
             });
         }
-        next.run(request).await
+        // The handler shaped its own result, but a layer can replace it.
+        R::shape(next.run(request).await, &ctx)
     }
 
     async fn handle_notification(
