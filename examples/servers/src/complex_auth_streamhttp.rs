@@ -1,3 +1,22 @@
+//! Demo OAuth 2.0 authorization server for an MCP server.
+//!
+//! This example is for learning and local testing only. It is not meant to run
+//! as a real authorization server. It keeps everything in memory, does not
+//! check client secrets, does not enforce access token expiry, ignores the
+//! `resource` parameter (RFC 8707), and has no refresh grant (it returns a
+//! refresh token value but rejects the refresh grant). Read it to see how the
+//! pieces fit, then use a maintained OAuth server.
+//!
+//! It does check what an authorization code flow needs: the client and
+//! redirect URI, PKCE (`S256`), and a code that works once, for ten minutes, and
+//! only for the client and redirect URI of the authorization request. A consent
+//! request also expires after ten minutes. The server keeps the
+//! authorization request and the consent form carries only a one-time request
+//! id, so the form cannot change the client, redirect URI or challenge. The
+//! demo has no login, so the form is not tied to a browser session.
+//! Abandoned consent requests, unused authorization codes and all access
+//! tokens remain in memory until restart.
+
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
 use anyhow::Result;
@@ -11,7 +30,10 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use base64::{Engine, prelude::BASE64_STANDARD};
+use base64::{
+    Engine,
+    prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD},
+};
 use rand::{RngExt, distr::Alphanumeric};
 use rmcp::transport::{
     StreamableHttpServerConfig,
@@ -19,10 +41,12 @@ use rmcp::transport::{
     streamable_http_server::{session::local::LocalSessionManager, tower::StreamableHttpService},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use url::Url;
 use uuid::Uuid;
 // Import Counter tool for MCP service
 mod common;
@@ -32,6 +56,9 @@ const BIND_ADDRESS: &str = "127.0.0.1:3000";
 // RFC 9728 path-suffixed location for the protected resource at `/mcp`.
 const RESOURCE_METADATA_PATH: &str = "/.well-known/oauth-protected-resource/mcp";
 const INDEX_HTML: &str = include_str!("html/mcp_oauth_index.html");
+// How long an authorization request and an authorization code stay valid
+// (RFC 6749 section 4.1.2 recommends at most 10 minutes for a code).
+const REQUEST_LIFETIME_MINUTES: i64 = 10;
 
 // Local registration request - only uses fields needed for this demo
 #[derive(Debug, Deserialize)]
@@ -45,6 +72,7 @@ struct LocalClientRegistrationRequest {
 struct McpOAuthStore {
     clients: Arc<RwLock<HashMap<String, OAuthClientConfig>>>,
     auth_sessions: Arc<RwLock<HashMap<String, AuthSession>>>,
+    pending_approvals: Arc<RwLock<HashMap<String, PendingApproval>>>,
     access_tokens: Arc<RwLock<HashMap<String, McpAccessToken>>>,
 }
 
@@ -61,6 +89,7 @@ impl McpOAuthStore {
         Self {
             clients: Arc::new(RwLock::new(clients)),
             auth_sessions: Arc::new(RwLock::new(HashMap::new())),
+            pending_approvals: Arc::new(RwLock::new(HashMap::new())),
             access_tokens: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -79,18 +108,40 @@ impl McpOAuthStore {
         None
     }
 
+    // Keep an authorization request until the user answers the consent form.
+    // The id is the only thing the form carries, so it can be used once and
+    // cannot be guessed or forged from another site.
+    async fn create_pending_approval(&self, pending: PendingApproval) -> String {
+        let request_id = generate_random_string(32);
+        self.pending_approvals
+            .write()
+            .await
+            .insert(request_id.clone(), pending);
+        request_id
+    }
+
+    async fn take_pending_approval(&self, request_id: &str) -> Option<PendingApproval> {
+        let pending = self.pending_approvals.write().await.remove(request_id)?;
+        let age = chrono::Utc::now() - pending.created_at;
+        (age <= chrono::Duration::minutes(REQUEST_LIFETIME_MINUTES)).then_some(pending)
+    }
+
     async fn create_auth_session(
         &self,
         client_id: String,
+        redirect_uri: String,
+        code_challenge: String,
         scope: Option<String>,
         state: Option<String>,
         session_id: String,
     ) -> String {
         let session = AuthSession {
             client_id,
+            redirect_uri,
+            code_challenge,
             scope,
             _state: state,
-            _created_at: chrono::Utc::now(),
+            created_at: chrono::Utc::now(),
             auth_token: None,
         };
 
@@ -115,31 +166,31 @@ impl McpOAuthStore {
         }
     }
 
-    async fn create_mcp_token(&self, session_id: &str) -> Result<McpAccessToken, String> {
-        let sessions = self.auth_sessions.read().await;
-        if let Some(session) = sessions.get(session_id) {
-            if let Some(auth_token) = &session.auth_token {
-                let access_token = format!("mcp-token-{}", Uuid::new_v4());
-                let token = McpAccessToken {
-                    access_token: access_token.clone(),
-                    token_type: "Bearer".to_string(),
-                    expires_in: 3600,
-                    refresh_token: format!("mcp-refresh-{}", Uuid::new_v4()),
-                    scope: session.scope.clone(),
-                    auth_token: auth_token.clone(),
-                    client_id: session.client_id.clone(),
-                };
+    // Remove a session when its code is used, so a code works once.
+    async fn take_auth_session(&self, session_id: &str) -> Option<AuthSession> {
+        self.auth_sessions.write().await.remove(session_id)
+    }
 
-                self.access_tokens
-                    .write()
-                    .await
-                    .insert(access_token.clone(), token.clone());
-                Ok(token)
-            } else {
-                Err("No third-party token available for session".to_string())
-            }
+    async fn create_mcp_token(&self, session: &AuthSession) -> Result<McpAccessToken, String> {
+        if let Some(auth_token) = &session.auth_token {
+            let access_token = format!("mcp-token-{}", Uuid::new_v4());
+            let token = McpAccessToken {
+                access_token: access_token.clone(),
+                token_type: "Bearer".to_string(),
+                expires_in: 3600,
+                refresh_token: format!("mcp-refresh-{}", Uuid::new_v4()),
+                scope: session.scope.clone(),
+                auth_token: auth_token.clone(),
+                client_id: session.client_id.clone(),
+            };
+
+            self.access_tokens
+                .write()
+                .await
+                .insert(access_token.clone(), token.clone());
+            Ok(token)
         } else {
-            Err("Session not found".to_string())
+            Err("No third-party token available for session".to_string())
         }
     }
 
@@ -152,10 +203,24 @@ impl McpOAuthStore {
 #[derive(Clone, Debug)]
 struct AuthSession {
     client_id: String,
+    redirect_uri: String,
+    // PKCE challenge (S256) from the authorization request
+    code_challenge: String,
     scope: Option<String>,
     _state: Option<String>,
-    _created_at: chrono::DateTime<chrono::Utc>,
+    created_at: chrono::DateTime<chrono::Utc>,
     auth_token: Option<AuthToken>,
+}
+
+// an authorization request waiting for the user's answer on the consent form
+#[derive(Clone, Debug)]
+struct PendingApproval {
+    created_at: chrono::DateTime<chrono::Utc>,
+    client_id: String,
+    redirect_uri: String,
+    scope: String,
+    state: String,
+    code_challenge: String,
 }
 
 // a simple token record for auth token
@@ -190,6 +255,8 @@ struct AuthorizeQuery {
     redirect_uri: String,
     scope: Option<String>,
     state: Option<String>,
+    code_challenge: Option<String>,
+    code_challenge_method: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -209,6 +276,50 @@ struct TokenRequest {
     refresh_token: String,
 }
 
+/// A PKCE code verifier is 43 to 128 characters from the unreserved set
+/// (RFC 7636 section 4.1).
+fn is_valid_code_verifier(verifier: &str) -> bool {
+    (43..=128).contains(&verifier.len())
+        && verifier
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
+/// The PKCE S256 challenge for a verifier (RFC 7636 section 4.2).
+fn pkce_s256_challenge(verifier: &str) -> String {
+    BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+/// A 400 in the OAuth error format.
+fn oauth_error(error: &str, description: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({
+            "error": error,
+            "error_description": description
+        })),
+    )
+        .into_response()
+}
+
+/// Redirect back to the client's redirect URI. Parameters are URL-encoded.
+/// Only call this with a redirect URI that was checked against the client.
+fn redirect_to_client(redirect_uri: &str, params: &[(&str, &str)], state: &str) -> Response {
+    let Ok(mut url) = Url::parse(redirect_uri) else {
+        return oauth_error("invalid_request", "invalid redirect uri");
+    };
+    {
+        let mut query = url.query_pairs_mut();
+        for (key, value) in params {
+            query.append_pair(key, value);
+        }
+        if !state.is_empty() {
+            query.append_pair("state", state);
+        }
+    }
+    Redirect::to(url.as_str()).into_response()
+}
+
 fn generate_random_string(length: usize) -> String {
     rand::rng()
         .sample_iter(&Alphanumeric)
@@ -226,9 +337,7 @@ async fn index() -> Html<&'static str> {
 #[template(path = "mcp_oauth_authorize.html")]
 struct OAuthAuthorizeTemplate {
     client_id: String,
-    redirect_uri: String,
-    scope: String,
-    state: String,
+    request_id: String,
     scopes: String,
 }
 
@@ -242,15 +351,44 @@ async fn oauth_authorize(
         .validate_client(&params.client_id, &params.redirect_uri)
         .await
     {
+        let request_state = params.state.clone().unwrap_or_default();
+
+        // PKCE is required, and only S256 is supported (see the server
+        // metadata). The client and redirect URI are valid here, so the error
+        // goes back to the client (RFC 7636 section 4.4.1).
+        let code_challenge = params.code_challenge.clone().unwrap_or_default();
+        if code_challenge.is_empty() || params.code_challenge_method.as_deref() != Some("S256") {
+            return redirect_to_client(
+                &params.redirect_uri,
+                &[
+                    ("error", "invalid_request"),
+                    (
+                        "error_description",
+                        "code_challenge with code_challenge_method=S256 is required",
+                    ),
+                ],
+                &request_state,
+            );
+        }
+
+        let scopes = params
+            .scope
+            .clone()
+            .unwrap_or_else(|| "Basic scope".to_string());
+        let request_id = state
+            .create_pending_approval(PendingApproval {
+                created_at: chrono::Utc::now(),
+                client_id: params.client_id.clone(),
+                redirect_uri: params.redirect_uri,
+                scope: params.scope.unwrap_or_default(),
+                state: request_state,
+                code_challenge,
+            })
+            .await;
         let template = OAuthAuthorizeTemplate {
             client_id: params.client_id,
-            redirect_uri: params.redirect_uri,
-            scope: params.scope.clone().unwrap_or_default(),
-            state: params.state.clone().unwrap_or_default(),
-            scopes: params
-                .scope
-                .clone()
-                .unwrap_or_else(|| "Basic scope".to_string()),
+            request_id,
+            scopes,
         };
 
         Html(template.render().unwrap()).into_response()
@@ -269,10 +407,7 @@ async fn oauth_authorize(
 // handle approval of authorization
 #[derive(Debug, Deserialize)]
 struct ApprovalForm {
-    client_id: String,
-    redirect_uri: String,
-    scope: String,
-    state: String,
+    request_id: String,
     approved: String,
 }
 
@@ -280,19 +415,30 @@ async fn oauth_approve(
     State(state): State<Arc<McpOAuthStore>>,
     Form(form): Form<ApprovalForm>,
 ) -> impl IntoResponse {
+    // The request id comes from our own consent form and works once. The
+    // client, redirect URI and challenge come from the stored request, never
+    // from the form. This does not tie the form to a browser session: the demo
+    // has no login.
+    let Some(pending) = state.take_pending_approval(&form.request_id).await else {
+        return oauth_error(
+            "invalid_request",
+            "unknown or expired authorization request",
+        );
+    };
+
     if form.approved != "true" {
         // user rejected the authorization request
-        let redirect_url = format!(
-            "{}?error=access_denied&error_description={}{}",
-            form.redirect_uri,
-            "user rejected the authorization request",
-            if form.state.is_empty() {
-                "".to_string()
-            } else {
-                format!("&state={}", form.state)
-            }
+        return redirect_to_client(
+            &pending.redirect_uri,
+            &[
+                ("error", "access_denied"),
+                (
+                    "error_description",
+                    "user rejected the authorization request",
+                ),
+            ],
+            &pending.state,
         );
-        return Redirect::to(&redirect_url).into_response();
     }
 
     // user approved the authorization request, generate authorization code
@@ -302,9 +448,11 @@ async fn oauth_approve(
     // create new session record authorization information
     let session_id = state
         .create_auth_session(
-            form.client_id.clone(),
-            Some(form.scope.clone()),
-            Some(form.state.clone()),
+            pending.client_id.clone(),
+            pending.redirect_uri.clone(),
+            pending.code_challenge.clone(),
+            Some(pending.scope.clone()),
+            Some(pending.state.clone()),
             session_id.clone(),
         )
         .await;
@@ -315,7 +463,7 @@ async fn oauth_approve(
         token_type: "Bearer".to_string(),
         expires_in: 3600,
         refresh_token: format!("tp-refresh-{}", Uuid::new_v4()),
-        scope: Some(form.scope),
+        scope: Some(pending.scope.clone()),
     };
 
     // update session token
@@ -327,19 +475,12 @@ async fn oauth_approve(
     }
 
     // redirect back to client, with authorization code
-    let redirect_url = format!(
-        "{}?code={}{}",
-        form.redirect_uri,
-        auth_code,
-        if form.state.is_empty() {
-            "".to_string()
-        } else {
-            format!("&state={}", form.state)
-        }
-    );
-
-    info!("authorization approved, redirecting to: {}", redirect_url);
-    Redirect::to(&redirect_url).into_response()
+    info!("authorization approved for client {}", pending.client_id);
+    redirect_to_client(
+        &pending.redirect_uri,
+        &[("code", &auth_code)],
+        &pending.state,
+    )
 }
 
 // Handle token request from the MCP client
@@ -365,12 +506,12 @@ async fn oauth_token(
         }
     };
 
-    let body_str = String::from_utf8_lossy(&bytes);
-    info!("request body: {}", body_str);
-
     let token_req = match serde_urlencoded::from_bytes::<TokenRequest>(&bytes) {
         Ok(form) => {
-            info!("successfully parsed form data: {:?}", form);
+            info!(
+                "parsed token request: grant_type={} client_id={}",
+                form.grant_type, form.client_id
+            );
             form
         }
         Err(e) => {
@@ -410,7 +551,7 @@ async fn oauth_token(
 
     // get session_id from code
     if !token_req.code.starts_with("mcp-code-") {
-        info!("invalid authorization code: {}", token_req.code);
+        info!("invalid authorization code");
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -429,17 +570,55 @@ async fn oauth_token(
         token_req.client_id.clone()
     };
 
-    // validate client
-    match state
-        .validate_client(&client_id, &token_req.redirect_uri)
-        .await
-    {
+    // Only look up the client here. A wrong redirect URI is checked below
+    // against the stored request, so it spends the code and returns
+    // `invalid_grant` (RFC 6749 section 5.2).
+    let client = state.clients.read().await.get(&client_id).cloned();
+    match client {
         Some(_) => {
-            let session_id = token_req.code.replace("mcp-code-", "");
-            info!("got session id: {}", session_id);
+            let session_id = token_req.code.replacen("mcp-code-", "", 1);
+
+            // A code works once. Take it out of the store before checking
+            // anything else, so a failed attempt cannot be retried.
+            let Some(session) = state.take_auth_session(&session_id).await else {
+                info!("unknown or already used authorization code");
+                return oauth_error("invalid_grant", "invalid authorization code");
+            };
+
+            if chrono::Utc::now() - session.created_at
+                > chrono::Duration::minutes(REQUEST_LIFETIME_MINUTES)
+            {
+                info!("authorization code expired");
+                return oauth_error("invalid_grant", "authorization code expired");
+            }
+
+            // The code must be redeemed by the client it was issued to. OAuth
+            // 2.1 clients do not send a redirect URI here, but one that is
+            // sent must match the authorization request. An empty value counts
+            // as not sent (RFC 6749 section 3.2).
+            if session.client_id != client_id
+                || (!token_req.redirect_uri.is_empty()
+                    && session.redirect_uri != token_req.redirect_uri)
+            {
+                info!("authorization code used by another client or redirect uri");
+                return oauth_error(
+                    "invalid_grant",
+                    "authorization code was not issued to this client and redirect uri",
+                );
+            }
+
+            // PKCE (RFC 7636 section 4.6): the verifier must match the
+            // challenge from the authorization request.
+            let verifier = token_req.code_verifier.as_deref().unwrap_or_default();
+            if !is_valid_code_verifier(verifier)
+                || pkce_s256_challenge(verifier) != session.code_challenge
+            {
+                info!("code_verifier missing or does not match");
+                return oauth_error("invalid_grant", "code_verifier does not match");
+            }
 
             // create mcp access token
-            match state.create_mcp_token(&session_id).await {
+            match state.create_mcp_token(&session).await {
                 Ok(token) => {
                     info!("successfully created access token");
                     (
@@ -468,15 +647,12 @@ async fn oauth_token(
             }
         }
         None => {
-            info!(
-                "invalid client id or redirect uri: {} / {}",
-                client_id, token_req.redirect_uri
-            );
+            info!("unknown client id: {}", client_id);
             (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
                     "error": "invalid_client",
-                    "error_description": "invalid client id or redirect uri"
+                    "error_description": "unknown client id"
                 })),
             )
                 .into_response()
@@ -496,6 +672,14 @@ fn basic_auth_client_id(headers: &HeaderMap) -> Option<String> {
     Some(client_id.to_string())
 }
 
+/// The token of an `Authorization: Bearer <token>` header. The scheme name is
+/// case-insensitive (RFC 9110 section 11.1). The token itself is not.
+fn bearer_token(authorization: &str) -> Option<&str> {
+    let (scheme, token) = authorization.split_once(' ')?;
+    let token = token.trim_start();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
 // Auth middleware for MCP connections
 async fn validate_token_middleware(
     State(token_store): State<Arc<McpOAuthStore>>,
@@ -508,7 +692,7 @@ async fn validate_token_middleware(
     let token = match auth_header {
         Some(header) => {
             let header_str = header.to_str().unwrap_or("");
-            if let Some(stripped) = header_str.strip_prefix("Bearer ") {
+            if let Some(stripped) = bearer_token(header_str) {
                 stripped.to_string()
             } else {
                 return unauthorized();
@@ -613,7 +797,15 @@ async fn log_request(request: Request<Body>, next: Next) -> Response {
     let headers = request.headers().clone();
     let mut header_log = String::new();
     for (key, value) in headers.iter() {
-        let value_str = value.to_str().unwrap_or("<binary>");
+        // Never log credentials.
+        let sensitive = key == header::AUTHORIZATION
+            || key == header::PROXY_AUTHORIZATION
+            || key == header::COOKIE;
+        let value_str = if sensitive {
+            "<redacted>"
+        } else {
+            value.to_str().unwrap_or("<binary>")
+        };
         header_log.push_str(&format!("\n  {}: {}", key, value_str));
     }
 
@@ -726,4 +918,328 @@ async fn main() -> Result<()> {
         .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::to_bytes;
+
+    use super::*;
+
+    const REDIRECT: &str = "http://localhost:8080/callback";
+    // RFC 7636 appendix B
+    const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+    #[test]
+    fn pkce_challenge_matches_rfc_7636_example() {
+        assert_eq!(pkce_s256_challenge(VERIFIER), CHALLENGE);
+    }
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive_and_needs_a_token() {
+        assert_eq!(bearer_token("Bearer abc"), Some("abc"));
+        assert_eq!(bearer_token("bearer abc"), Some("abc"));
+        assert_eq!(bearer_token("BEARER abc"), Some("abc"));
+        assert_eq!(bearer_token("Bearer   abc"), Some("abc"));
+        // the token keeps its case
+        assert_eq!(bearer_token("bearer AbC"), Some("AbC"));
+        for bad in ["Bearer", "Bearer ", "Basic abc", "Bearerx abc", "abc", ""] {
+            assert_eq!(bearer_token(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn code_verifier_must_use_the_rfc_7636_length_and_characters() {
+        assert!(is_valid_code_verifier(VERIFIER));
+        assert!(!is_valid_code_verifier(&"a".repeat(42)));
+        assert!(is_valid_code_verifier(&"a".repeat(128)));
+        assert!(!is_valid_code_verifier(&"a".repeat(129)));
+        assert!(!is_valid_code_verifier(&format!("{}!", "a".repeat(50))));
+        assert!(!is_valid_code_verifier(&format!("{} ", "a".repeat(50))));
+    }
+
+    fn authorize_query(challenge: Option<&str>, method: Option<&str>) -> AuthorizeQuery {
+        AuthorizeQuery {
+            response_type: "code".into(),
+            client_id: "mcp-client".into(),
+            redirect_uri: REDIRECT.into(),
+            scope: None,
+            state: Some("xyz".into()),
+            code_challenge: challenge.map(Into::into),
+            code_challenge_method: method.map(Into::into),
+        }
+    }
+
+    // Run the authorize step and return the request id from the consent page.
+    async fn start_request(store: &Arc<McpOAuthStore>) -> String {
+        let response = oauth_authorize(
+            Query(authorize_query(Some(CHALLENGE), Some("S256"))),
+            State(store.clone()),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let page = String::from_utf8(
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let marker = r#"name="request_id" value=""#;
+        let start = page.find(marker).unwrap() + marker.len();
+        page[start..start + page[start..].find('"').unwrap()].to_string()
+    }
+
+    // Run the authorize and approve steps and return the authorization code.
+    async fn issue_code(store: &Arc<McpOAuthStore>) -> String {
+        let request_id = start_request(store).await;
+
+        let response = oauth_approve(
+            State(store.clone()),
+            Form(ApprovalForm {
+                request_id,
+                approved: "true".into(),
+            }),
+        )
+        .await
+        .into_response();
+        let location = response
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let url = Url::parse(&location).unwrap();
+        assert!(location.starts_with(REDIRECT));
+        assert_eq!(
+            url.query_pairs().find(|(k, _)| k == "state").unwrap().1,
+            "xyz"
+        );
+        url.query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .to_string()
+    }
+
+    async fn redeem(
+        store: &Arc<McpOAuthStore>,
+        code: &str,
+        client_id: &str,
+        verifier: Option<&str>,
+    ) -> StatusCode {
+        redeem_with(store, code, client_id, Some(REDIRECT), verifier)
+            .await
+            .0
+    }
+
+    // Returns the status and the `error` field of the response body.
+    async fn redeem_with(
+        store: &Arc<McpOAuthStore>,
+        code: &str,
+        client_id: &str,
+        redirect_uri: Option<&str>,
+        verifier: Option<&str>,
+    ) -> (StatusCode, String) {
+        let mut fields = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("client_id", client_id),
+        ];
+        if let Some(redirect_uri) = redirect_uri {
+            fields.push(("redirect_uri", redirect_uri));
+        }
+        let mut body = serde_urlencoded::to_string(fields).unwrap();
+        if let Some(verifier) = verifier {
+            body.push_str(&format!("&code_verifier={verifier}"));
+        }
+        let request = Request::builder()
+            .method("POST")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap();
+        let response = oauth_token(State(store.clone()), request)
+            .await
+            .into_response();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let error = json["error"].as_str().unwrap_or_default().to_string();
+        (status, error)
+    }
+
+    #[tokio::test]
+    async fn code_is_redeemed_with_the_right_verifier_once() {
+        let store = Arc::new(McpOAuthStore::new());
+        let code = issue_code(&store).await;
+        assert_eq!(
+            redeem(&store, &code, "mcp-client", Some(VERIFIER)).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            redeem(&store, &code, "mcp-client", Some(VERIFIER)).await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_or_missing_verifier_is_refused_and_spends_the_code() {
+        let store = Arc::new(McpOAuthStore::new());
+        for verifier in [None, Some("too-short"), Some(&"a".repeat(60)[..])] {
+            let code = issue_code(&store).await;
+            assert_eq!(
+                redeem(&store, &code, "mcp-client", verifier).await,
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                redeem(&store, &code, "mcp-client", Some(VERIFIER)).await,
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_code_is_refused() {
+        let store = Arc::new(McpOAuthStore::new());
+        let code = issue_code(&store).await;
+        let session_id = code.replacen("mcp-code-", "", 1);
+        store
+            .auth_sessions
+            .write()
+            .await
+            .get_mut(&session_id)
+            .unwrap()
+            .created_at = chrono::Utc::now() - chrono::Duration::minutes(11);
+        assert_eq!(
+            redeem(&store, &code, "mcp-client", Some(VERIFIER)).await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_consent_request_is_refused() {
+        let store = Arc::new(McpOAuthStore::new());
+        let request_id = start_request(&store).await;
+        store
+            .pending_approvals
+            .write()
+            .await
+            .get_mut(&request_id)
+            .unwrap()
+            .created_at = chrono::Utc::now() - chrono::Duration::minutes(11);
+        let response = oauth_approve(
+            State(store),
+            Form(ApprovalForm {
+                request_id,
+                approved: "true".into(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(response.headers().get(header::LOCATION).is_none());
+    }
+
+    #[tokio::test]
+    async fn wrong_redirect_is_invalid_grant_and_spends_the_code() {
+        let store = Arc::new(McpOAuthStore::new());
+        let code = issue_code(&store).await;
+        let attempt = redeem_with(
+            &store,
+            &code,
+            "mcp-client",
+            Some("http://localhost:8080/other"),
+            Some(VERIFIER),
+        )
+        .await;
+        assert_eq!(attempt, (StatusCode::BAD_REQUEST, "invalid_grant".into()));
+        // the failed attempt used the code up
+        assert_eq!(
+            redeem(&store, &code, "mcp-client", Some(VERIFIER)).await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn redirect_uri_may_be_left_out() {
+        let store = Arc::new(McpOAuthStore::new());
+        let code = issue_code(&store).await;
+        let attempt = redeem_with(&store, &code, "mcp-client", None, Some(VERIFIER)).await;
+        assert_eq!(attempt.0, StatusCode::OK);
+        // an empty value counts as left out
+        let code = issue_code(&store).await;
+        let attempt = redeem_with(&store, &code, "mcp-client", Some(""), Some(VERIFIER)).await;
+        assert_eq!(attempt.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn code_is_refused_for_another_client() {
+        let store = Arc::new(McpOAuthStore::new());
+        store.clients.write().await.insert(
+            "other".to_string(),
+            OAuthClientConfig::new("other", REDIRECT),
+        );
+        let code = issue_code(&store).await;
+        assert_eq!(
+            redeem(&store, &code, "other", Some(VERIFIER)).await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn authorize_without_s256_challenge_is_an_error_redirect() {
+        let store = Arc::new(McpOAuthStore::new());
+        for query in [
+            authorize_query(None, None),
+            authorize_query(Some(CHALLENGE), None),
+            authorize_query(Some(CHALLENGE), Some("plain")),
+        ] {
+            let response = oauth_authorize(Query(query), State(store.clone()))
+                .await
+                .into_response();
+            let location = response
+                .headers()
+                .get(header::LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(location.starts_with(REDIRECT));
+            assert!(location.contains("error=invalid_request"));
+            assert!(location.contains("state=xyz"));
+            assert!(!location.contains("code="));
+        }
+    }
+
+    #[tokio::test]
+    async fn authorize_with_unregistered_redirect_does_not_redirect() {
+        let store = Arc::new(McpOAuthStore::new());
+        let mut query = authorize_query(Some(CHALLENGE), Some("S256"));
+        query.redirect_uri = "http://attacker.invalid/cb".into();
+        let response = oauth_authorize(Query(query), State(store))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(response.headers().get(header::LOCATION).is_none());
+    }
+
+    #[tokio::test]
+    async fn approval_needs_a_request_id_from_the_consent_form() {
+        let store = Arc::new(McpOAuthStore::new());
+        let response = oauth_approve(
+            State(store),
+            Form(ApprovalForm {
+                request_id: "guessed".into(),
+                approved: "true".into(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(response.headers().get(header::LOCATION).is_none());
+    }
 }

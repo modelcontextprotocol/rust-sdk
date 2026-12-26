@@ -26,6 +26,8 @@
             <li><code>redirect_uri</code> - URI to redirect after authorization</li>
             <li><code>scope</code> - Optional requested scope</li>
             <li><code>state</code> - Optional state value for CSRF prevention</li>
+            <li><code>code_challenge</code> - Required PKCE challenge, the SHA-256 digest of your code verifier encoded as Base64url without padding</li>
+            <li><code>code_challenge_method</code> - Must be "S256"</li>
         </ul>
     </div>
     
@@ -37,8 +39,9 @@
             <li><code>grant_type</code> - Must be "authorization_code"</li>
             <li><code>code</code> - The authorization code</li>
             <li><code>client_id</code> - Client identifier</li>
-            <li><code>client_secret</code> - Client secret</li>
-            <li><code>redirect_uri</code> - Redirect URI used in authorization request</li>
+            <li><code>client_secret</code> - Client secret (this demo does not check it)</li>
+            <li><code>redirect_uri</code> - Redirect URI used in authorization request (optional; if sent, it must match)</li>
+            <li><code>code_verifier</code> - Required PKCE verifier (43 to 128 characters of A-Z, a-z, 0-9, "-", ".", "_", "~")</li>
         </ul>
     </div>
     

@@ -274,7 +274,23 @@ impl ServerHandler for Counter {
         context: RequestContext<RoleServer>,
     ) -> Result<InitializeResult, McpError> {
         if let Some(http_request_part) = context.extensions.get::<axum::http::request::Parts>() {
-            let initialize_headers = &http_request_part.headers;
+            // Never log credentials.
+            let initialize_headers: Vec<(&str, &str)> = http_request_part
+                .headers
+                .iter()
+                .map(|(name, value)| {
+                    let sensitive = matches!(
+                        name.as_str(),
+                        "authorization" | "proxy-authorization" | "cookie"
+                    );
+                    let value = if sensitive {
+                        "<redacted>"
+                    } else {
+                        value.to_str().unwrap_or("<binary>")
+                    };
+                    (name.as_str(), value)
+                })
+                .collect();
             let initialize_uri = &http_request_part.uri;
             tracing::info!(?initialize_headers, %initialize_uri, "initialize from http server");
         }
