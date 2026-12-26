@@ -357,6 +357,29 @@ async fn lookup(&self, Parameters(args): Parameters<LookupArgs>) -> Result<CallT
 }
 ```
 
+#### Tools that work with private data
+
+A `ToolGuard` puts a contract around a tool that is already in the router. The
+tool itself does not change:
+
+```rust,ignore
+use rmcp::handler::server::router::tool::ToolGuard;
+
+let router = Billing::tool_router().with_guard(
+    "invoice",
+    ToolGuard::new()
+        // Filled by the server from the request extensions, hidden from the caller.
+        .inject("customer_id", |request| request.get::<Customer>().map(|c| c.0.clone()))
+        // Only these result fields leave the server.
+        .expose(["paid", "amount"])
+        // Fail at startup if a remaining argument accepts arbitrary text.
+        .closed_input(),
+)?;
+```
+
+The tool has to return structured content. Its errors reach the caller as a
+generic message, because their text can quote private values.
+
 ### Client-side
 
 ```rust,ignore
