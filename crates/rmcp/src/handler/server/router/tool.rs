@@ -434,16 +434,31 @@ where
     }
 
     pub fn add_route(&mut self, item: ToolRoute<S>) {
+        let changed = self.insert_route(item);
+        self.notify_if_changed(changed);
+    }
+
+    fn insert_route(&mut self, item: ToolRoute<S>) -> bool {
         let new_name = &item.attr.name;
         validate_and_warn_tool_name(new_name);
+        let changed = self.notifier.is_some()
+            && !self.disabled.contains(new_name)
+            && self
+                .map
+                .get(new_name)
+                .is_none_or(|old| old.attr != item.attr);
         self.map.insert(new_name.clone(), item);
+        changed
     }
 
     pub fn merge(&mut self, other: ToolRouter<S>) {
+        let mut changed =
+            self.notifier.is_some() && other.disabled.iter().any(|name| self.has_route(name));
         self.disabled.extend(other.disabled);
         for item in other.map.into_values() {
-            self.add_route(item);
+            changed |= self.insert_route(item);
         }
+        self.notify_if_changed(changed);
     }
 
     /// Remove a tool route from the router.
@@ -454,7 +469,8 @@ where
     /// disabled state. To also clear the disabled marker, call
     /// [`enable_route`](Self::enable_route) afterwards.
     pub fn remove_route(&mut self, name: &str) {
-        self.map.remove(name);
+        let removed = self.map.remove(name).is_some();
+        self.notify_if_changed(removed && !self.disabled.contains(name));
     }
 
     /// Returns `true` if the tool is registered **and** not currently
@@ -471,10 +487,7 @@ where
     /// added later will inherit the disabled state.
     pub fn disable_route(&mut self, name: impl Into<Cow<'static, str>>) -> bool {
         let name = name.into();
-        let was_visible = self.map.contains_key(&name) && !self.disabled.contains(&name);
-        if was_visible {
-            self.notify_if_visible(&name);
-        }
+        self.notify_if_changed(self.notifier.is_some() && self.has_route(&name));
         self.disabled.insert(name)
     }
 
@@ -482,9 +495,7 @@ where
     /// was in the disabled set.
     pub fn enable_route(&mut self, name: &str) -> bool {
         let removed = self.disabled.remove(name);
-        if removed {
-            self.notify_if_visible(name);
-        }
+        self.notify_if_changed(removed && self.map.contains_key(name));
         removed
     }
 
@@ -501,7 +512,7 @@ where
     /// so it can be called before [`with_route`](Self::with_route) in a
     /// builder chain.
     pub fn with_disabled(mut self, name: impl Into<Cow<'static, str>>) -> Self {
-        self.disabled.insert(name.into());
+        self.disable_route(name);
         self
     }
 
@@ -549,10 +560,8 @@ where
         (notifier, peer_slot)
     }
 
-    fn notify_if_visible(&self, name: &str) {
-        if self.map.contains_key(name)
-            && let Some(notifier) = &self.notifier
-        {
+    fn notify_if_changed(&self, changed: bool) {
+        if changed && let Some(notifier) = &self.notifier {
             notifier();
         }
     }

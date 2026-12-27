@@ -7,7 +7,11 @@ use std::{
 use futures::future::BoxFuture;
 use rmcp::{
     ServerHandler,
-    handler::server::{router::tool::ToolRouter, tool::CallToolHandler, wrapper::Parameters},
+    handler::server::{
+        router::tool::{ToolRoute, ToolRouter},
+        tool::CallToolHandler,
+        wrapper::Parameters,
+    },
 };
 
 #[derive(Debug, Default)]
@@ -299,6 +303,59 @@ fn test_notifier_fires_on_disable_and_enable() {
 
     assert!(!router.enable_route("async_function"));
     assert_eq!(counter.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn test_notifier_tracks_visible_definitions() {
+    let (notifier, counter) = counter_notifier();
+    let mut router = ToolRouter::<TestHandler>::new();
+    router.set_notifier(notifier);
+    let mut attr = async_function_tool_attr();
+
+    router.add_route(ToolRoute::new(attr.clone(), async_function));
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+    router.add_route(ToolRoute::new(attr.clone(), async_function2));
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+    attr.description = Some("updated".into());
+    router.add_route(ToolRoute::new(attr, async_function2));
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
+
+    router.remove_route("async_function");
+    assert_eq!(counter.load(Ordering::SeqCst), 3);
+    router.remove_route("async_function");
+    assert_eq!(counter.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn test_notifier_batches_merge_and_tracks_disabled_names() {
+    let (notifier, counter) = counter_notifier();
+    let mut router = ToolRouter::new();
+    router.set_notifier(notifier);
+
+    router.merge(build_router());
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+    router.merge(build_router());
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+    router.merge(ToolRouter::new().with_disabled("async_function"));
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
+    router.remove_route("async_function");
+    router.merge(build_router());
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn test_notifier_with_disabled_after_registration() {
+    let (notifier, counter) = counter_notifier();
+    let mut router = build_router();
+    router.set_notifier(notifier);
+
+    let router = router.with_disabled("async_function");
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+    let _ = router.with_disabled("async_function");
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
 }
 
 #[test]
