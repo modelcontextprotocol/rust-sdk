@@ -249,7 +249,9 @@ impl Driver {
         if result.events.iter().any(|event| event.name != self.name) {
             return Err(EventsError::UnexpectedResponse);
         }
-        self.max_age_ms = None;
+        if !result.has_more {
+            self.max_age_ms = None;
+        }
         self.retry = 0;
         let progressed = result.cursor.is_some() && self.cursor != result.cursor;
         if !result.has_more || !progressed {

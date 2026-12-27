@@ -885,11 +885,11 @@ impl ServerHandler for ScriptedPeer {
             (Scenario::PushActivation | Scenario::Poll, 1) => std::future::pending().await,
             (Scenario::PushActivation | Scenario::Poll, 2) => Err(problem(-32603, "transient")),
             (Scenario::PushActivation, 3) => Err(problem(-32024, "denied")),
-            (Scenario::Poll, 3..=5) => Ok(CustomResult(json!({
-                "resultType":"complete", "events":[], "cursor": if call == 5 { "next" } else { "head" },
-                "hasMore":true, "nextPollMs":999_999
+            (Scenario::Poll, 3..=6) => Ok(CustomResult(json!({
+                "resultType":"complete", "events":[], "cursor": if call >= 5 { "next" } else { "head" },
+                "hasMore":call < 6, "nextPollMs":if call == 6 { 1_000 } else { 999_999 }
             }))),
-            (Scenario::Poll, 6) => Err(problem(-32023, "removed")),
+            (Scenario::Poll, 7) => Err(problem(-32023, "removed")),
             (Scenario::Watchdog | Scenario::Overflow, _) => {
                 let cursor = params["cursor"].clone();
                 self.opens
@@ -1085,20 +1085,17 @@ events_test!(managed_poll_retries_times_out_and_falls_back_to_poll, 22, {
     ));
     assert!(events.next().await.is_none());
     let calls = fixture.calls.lock().unwrap();
-    assert_eq!(calls.len(), 6);
+    assert_eq!(calls.len(), 7);
     assert_eq!(calls[2].0, calls[3].0);
     assert_eq!(calls[4].0 - calls[3].0, Duration::from_secs(1));
     assert_eq!(calls[4].0, calls[5].0);
+    assert_eq!(calls[6].0 - calls[5].0, Duration::from_secs(1));
     assert!(
-        calls[..3]
+        calls[..6]
             .iter()
             .all(|(_, params)| params["maxAgeMs"] == 5_000)
     );
-    assert!(
-        calls[3..]
-            .iter()
-            .all(|(_, params)| params["maxAgeMs"].is_null())
-    );
+    assert!(calls[6].1["maxAgeMs"].is_null());
 });
 
 impl ScriptedPeer {
@@ -1427,6 +1424,52 @@ events_test!(
         client.cancel().await.unwrap();
     }
 );
+
+events_test!(managed_poll_keeps_age_limit_across_replay_pages, {
+    let runtime = EventsServer::new();
+    let emit = runtime.register_emit(descriptor("emit")).unwrap();
+    let client = exchange(
+        App {
+            events: Some(runtime),
+            ..App::default()
+        },
+        modern(),
+    )
+    .await;
+    let events = EventsClient::new(client.peer().clone());
+    let now = Timestamp::now();
+    let mut options = SubscriptionOptions::default();
+    options.cursor = events.poll(PollParams::new("emit")).await.unwrap().cursor;
+    options.max_age_ms = Some(3_600_000);
+    for (id, time) in [
+        ("first", now),
+        ("old", now - Duration::from_secs(7_200)),
+        ("last", now),
+    ] {
+        emit.emit(Some(id.into()), time.to_string(), JsonObject::new())
+            .unwrap();
+    }
+    let mut subscription = events.subscribe("emit", None, options).await.unwrap();
+    assert!(matches!(
+        subscription.next().await,
+        Some(EventUpdate::Occurrence(event)) if event.event_id == "first"
+    ));
+    assert!(matches!(
+        subscription.next().await,
+        Some(EventUpdate::Checkpoint(_))
+    ));
+    let update = subscription.next().await;
+    assert!(matches!(update, Some(EventUpdate::Gap)), "{update:?}");
+    assert!(matches!(
+        subscription.next().await,
+        Some(EventUpdate::Checkpoint(_))
+    ));
+    assert!(matches!(
+        subscription.next().await,
+        Some(EventUpdate::Occurrence(event)) if event.event_id == "last"
+    ));
+    client.cancel().await.unwrap();
+});
 
 events_test!(runtime_off_preserves_app_advertisement_and_handlers, {
     let client = exchange(
