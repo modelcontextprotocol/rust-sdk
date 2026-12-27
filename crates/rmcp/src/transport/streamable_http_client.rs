@@ -1268,7 +1268,12 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
             if !self.config.allow_stateless {
                 if matches!(message, ServerJsonRpcMessage::Error(_)) {
                     context.send_to_handler(message).await?;
-                    let _ = context.recv_from_handler().await?;
+                    tokio::select! {
+                        _ = transport_task_ct.cancelled() => return Ok(()),
+                        res = context.recv_from_handler() => {
+                            let _ = res?;
+                        }
+                    }
                 }
                 return Err(WorkerQuitReason::fatal(
                     StreamableHttpError::<C::Error>::MissingSessionIdInResponse,
@@ -1677,7 +1682,12 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                         if session_id.is_none() && !config.allow_stateless {
                             if matches!(initialize_response, ServerJsonRpcMessage::Error(_)) {
                                 context.send_to_handler(initialize_response).await?;
-                                let _ = context.recv_from_handler().await?;
+                                tokio::select! {
+                                    _ = transport_task_ct.cancelled() => return Ok(()),
+                                    res = context.recv_from_handler() => {
+                                        let _ = res?;
+                                    }
+                                }
                             }
                             return Err(WorkerQuitReason::fatal(
                                 StreamableHttpError::<C::Error>::MissingSessionIdInResponse,

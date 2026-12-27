@@ -21,7 +21,7 @@ use rmcp::{
     },
     service::{ClientInitializeError, RequestContext},
     transport::{
-        StreamableHttpClientTransport,
+        StreamableHttpClientTransport, Transport,
         streamable_http_client::StreamableHttpClientTransportConfig,
         streamable_http_server::{
             StreamableHttpServerConfig, StreamableHttpService,
@@ -1266,5 +1266,35 @@ async fn test_client_requiring_session_preserves_initialize_jsonrpc_error() -> a
 
     ct_ver.cancel();
     server_ver.await?;
+
+    // Direct Transport usage: receiving a sessionless initialize error and calling close()
+    // must honor transport cancellation without hanging.
+    let ct_direct = CancellationToken::new();
+    let (addr_direct, server_direct) = spawn_handler_server(
+        RejectingInitializeHandler::default,
+        Some(store.clone()),
+        Arc::new(RecordingSessionManager::default()),
+        &ct_direct,
+    );
+    let mut direct_cfg =
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{addr_direct}/mcp"));
+    direct_cfg.allow_stateless = false;
+    let mut direct_transport = StreamableHttpClientTransport::from_config(direct_cfg);
+    let init_msg: ClientJsonRpcMessage = serde_json::from_str(INITIALIZE_BODY)?;
+    direct_transport.send(init_msg).await?;
+    let reply = direct_transport
+        .receive()
+        .await
+        .expect("transport should yield initialize JSON-RPC error");
+    assert!(
+        matches!(reply, ServerJsonRpcMessage::Error(ref err) if err.error.code == ErrorCode::INVALID_REQUEST),
+        "expected INVALID_REQUEST JSON-RPC error, got: {reply:?}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(2), direct_transport.close())
+        .await
+        .expect("Transport::close() must not hang after sessionless initialize error")?;
+
+    ct_direct.cancel();
+    server_direct.await?;
     Ok(())
 }
