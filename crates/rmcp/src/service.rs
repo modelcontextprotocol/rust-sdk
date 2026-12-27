@@ -742,12 +742,28 @@ impl<T, N> PeerState<T, N> {
                 return numeric.clone();
             }
         }
-        let lagged = self.lock_lagged();
-        if lagged.contains_key(response_id) {
+        {
+            let lagged = self.lock_lagged();
+            if lagged.contains_key(response_id) {
+                return response_id.clone();
+            }
+            if let Some(numeric) = &numeric
+                && lagged.contains_key(numeric)
+            {
+                return numeric.clone();
+            }
+        }
+        // Timeout retirement may have removed the responder while the
+        // numeric in-flight marker remains; a stringified reply must
+        // still retire that marker (and release its pending cancel)
+        // instead of leaving it for a queued cancellation to send
+        // after the reply. Exact tracking wins over numeric fallback.
+        let in_flight = self.lock_in_flight();
+        if in_flight.contains(response_id) {
             return response_id.clone();
         }
         if let Some(numeric) = numeric
-            && lagged.contains_key(&numeric)
+            && in_flight.contains(&numeric)
         {
             return numeric;
         }
@@ -777,19 +793,25 @@ impl<T, N> PeerState<T, N> {
     /// queued by the dropping guard still needs them to pass the service
     /// loop's dequeue gate, and its write outcome removes them.
     fn reclaim_closed_waiter_keeping_markers(&self, request_id: &RequestId, keep_markers: bool) {
+        let mut responses = self.lock();
+        // Recheck lagged under the responses lock: overflow publishes
+        // the lagged marker under the same lock when it removes the
+        // responder, so a marker inserted while this reclaim was
+        // parked cannot be missed and left ownerless.
         let lagged = self.lagged_state(request_id).is_some();
-        {
-            let mut responses = self.lock();
-            match responses.get(request_id) {
-                Some(pending) if !pending.responder.is_closed() => return,
-                Some(_) => {
-                    responses.remove(request_id);
-                }
-                None if !lagged => return,
-                None => {}
+        match responses.get(request_id) {
+            Some(pending) if !pending.responder.is_closed() => return,
+            Some(_) => {
+                responses.remove(request_id);
             }
+            None if !lagged => return,
+            None => {}
         }
         if !keep_markers {
+            // Remove markers under the responses lock so a failed-cancel
+            // restore rechecking lagged under the same lock either runs
+            // entirely before this reclaim (markers then removed here)
+            // or entirely after (sees no lagged marker, restores none).
             self.remove_in_flight_exact(request_id);
             self.remove_lagged(request_id);
         }
@@ -2343,11 +2365,18 @@ where
                             // A lagged subscription whose consumer already
                             // finished has no live handle to retry with, so
                             // reclaim its markers instead of restoring them.
-                            let lagged = local_responder_pool.lagged_state(request_id);
-                            let mut restore = lagged == Some(false);
-                            let mut completed = lagged.is_none();
+                            let mut restore;
+                            let mut completed;
                             {
                                 let mut responses = local_responder_pool.lock();
+                                // Recheck lagged under the responses lock:
+                                // lagged retirement/reclaim removes markers
+                                // under the same lock, so a stale
+                                // Some(false) snapshot cannot resurrect an
+                                // orphan in-flight ID after retirement.
+                                let lagged = local_responder_pool.lagged_state(request_id);
+                                restore = lagged == Some(false);
+                                completed = lagged.is_none();
                                 match responses.get(request_id) {
                                     Some(pending) if !pending.responder.is_closed() => {
                                         restore = true;
@@ -2360,6 +2389,10 @@ where
                                         }
                                     }
                                     None => {}
+                                }
+                                if !restore && last_write {
+                                    local_responder_pool.remove_in_flight_exact(request_id);
+                                    local_responder_pool.remove_lagged(request_id);
                                 }
                                 if restore {
                                     // Restore under the responses lock:
@@ -2374,10 +2407,6 @@ where
                                         .lock_in_flight()
                                         .insert(request_id.clone());
                                 }
-                            }
-                            if !restore && last_write {
-                                local_responder_pool.remove_in_flight_exact(request_id);
-                                local_responder_pool.remove_lagged(request_id);
                             }
                             for waiter in waiters {
                                 // The request already completed, so the
@@ -2785,33 +2814,35 @@ where
                                     "subscription notification buffer full"
                                 );
                                 let mut finished_lagged = false;
-                                if R::IS_CLIENT
-                                    && let Some(responder) =
-                                        local_responder_pool.lock().remove(&subscription_id)
-                                {
-                                    // The consumer may already have dropped
-                                    // the subscription; then no live handle
-                                    // remains to retry this cancellation.
-                                    finished_lagged = sender.is_closed();
-                                    local_responder_pool.insert_lagged(
-                                        subscription_id.clone(),
-                                        finished_lagged,
-                                    );
-                                    // The consumer may drop the subscription
-                                    // between the closure check above and
-                                    // publishing the marker; its drop then
-                                    // finds no marker and only tries a
-                                    // best-effort cancel. Recheck after
-                                    // publishing so the finished state (and
-                                    // the awaited cleanup below when the
-                                    // queue is full) is not missed.
-                                    if !finished_lagged && sender.is_closed() {
-                                        finished_lagged = true;
-                                        local_responder_pool
-                                            .insert_lagged(subscription_id.clone(), true);
+                                if R::IS_CLIENT {
+                                    // Remove responder and publish lagged
+                                    // marker atomically under the responses
+                                    // lock, matching reclaim's recheck
+                                    // under the same lock.
+                                    let responder = {
+                                        let mut responses = local_responder_pool.lock();
+                                        let responder = responses.remove(&subscription_id);
+                                        if responder.is_some() {
+                                            finished_lagged = sender.is_closed();
+                                            local_responder_pool.insert_lagged(
+                                                subscription_id.clone(),
+                                                finished_lagged,
+                                            );
+                                            if !finished_lagged && sender.is_closed() {
+                                                finished_lagged = true;
+                                                local_responder_pool.insert_lagged(
+                                                    subscription_id.clone(),
+                                                    true,
+                                                );
+                                            }
+                                        }
+                                        responder
+                                    };
+                                    if let Some(responder) = responder {
+                                        let _ = responder.responder.send(Err(
+                                            ServiceError::SubscriptionLagged { capacity },
+                                        ));
                                     }
-                                    let _ = responder.responder
-                                        .send(Err(ServiceError::SubscriptionLagged { capacity }));
                                 }
                                 peer.unregister_subscription(&subscription_id);
                                 let queued = peer.try_cancel_request(
@@ -5394,5 +5425,127 @@ mod request_timeout_tests {
                 }
             })
             .await;
+    }
+
+    #[test]
+    fn string_reply_resolves_to_numeric_in_flight_after_waiter_retired() {
+        let (peer, _outbound) =
+            Peer::<RoleServer>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        // Timeout retired the responder; only numeric in-flight remains.
+        peer.state.lock_in_flight().insert(RequestId::Number(7));
+        assert_eq!(
+            peer.state
+                .resolved_response_id(&RequestId::String("7".into())),
+            RequestId::Number(7)
+        );
+        // Exact string tracking wins over numeric fallback.
+        peer.state
+            .lock_in_flight()
+            .insert(RequestId::String("7".into()));
+        assert_eq!(
+            peer.state
+                .resolved_response_id(&RequestId::String("7".into())),
+            RequestId::String("7".into())
+        );
+    }
+
+    #[test]
+    fn reclaim_rechecks_lagged_under_responses_lock() {
+        let (peer, _outbound) =
+            Peer::<RoleServer>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        let id = RequestId::Number(9);
+        peer.state.lock_in_flight().insert(id.clone());
+        // Hold responses lock so reclaim snapshots lagged (absent), then
+        // parks; overflow publishes lagged meanwhile.
+        let responses = peer.state.lock();
+        let state = peer.state.clone();
+        let reclaim_id = id.clone();
+        let reclaim = std::thread::spawn(move || {
+            state.reclaim_closed_waiter_keeping_markers(&reclaim_id, false)
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        peer.state.insert_lagged(id.clone(), true);
+        drop(responses);
+        reclaim.join().unwrap();
+        assert_eq!(
+            peer.state.lagged_state(&id),
+            None,
+            "lagged marker ownerless"
+        );
+        assert!(!peer.state.lock_in_flight().contains(&id));
+    }
+
+    #[tokio::test]
+    async fn failed_cancel_restore_rechecks_lagged_retirement() {
+        let (peer, outbound) =
+            Peer::<RoleServer>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        let (sent_tx, mut sent_rx) = mpsc::channel(16);
+        let (_incoming_tx, incoming_rx) = mpsc::channel(16);
+        let ct = CancellationToken::new();
+        let service_thread = {
+            let peer = peer.clone();
+            let ct = ct.clone();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                tokio::task::LocalSet::new().block_on(&runtime, async move {
+                    let running = serve_inner(
+                        TestServer,
+                        FailFirstCancelTransport {
+                            sent: sent_tx,
+                            incoming: incoming_rx,
+                            fail_cancel: Arc::new(AtomicBool::new(true)),
+                        },
+                        peer,
+                        outbound,
+                        Default::default(),
+                        false,
+                        ct.clone(),
+                    );
+                    ct.cancelled().await;
+                    let _ = running.cancel().await;
+                });
+            })
+        };
+        let handle = peer
+            .send_request_with_option(
+                crate::model::ServerRequest::PingRequest(Default::default()),
+                PeerRequestOptions::no_options(),
+            )
+            .await
+            .unwrap();
+        let id = handle.id.clone();
+        assert!(matches!(
+            sent_rx.recv().await,
+            Some(JsonRpcMessage::Request(_))
+        ));
+        peer.state.lock().remove(&id);
+        peer.state.insert_lagged(id.clone(), false);
+        drop(handle);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let state = peer.state.clone();
+        let holder = std::thread::spawn(move || {
+            let _responses = state.lock();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+        assert!(peer.try_cancel_request(id.clone(), None));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        peer.state.remove_lagged(&id);
+        peer.state.remove_in_flight_exact(&id);
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !peer.state.lock_in_flight().contains(&id),
+            "stale restore reinserted orphan in-flight ID"
+        );
+        assert_eq!(peer.state.lagged_state(&id), None);
+        ct.cancel();
+        service_thread.join().unwrap();
     }
 }
