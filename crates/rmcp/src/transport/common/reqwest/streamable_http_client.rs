@@ -1,10 +1,7 @@
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use futures::stream::BoxStream;
-use http::{
-    HeaderMap, HeaderName, HeaderValue, StatusCode,
-    header::{RETRY_AFTER, WWW_AUTHENTICATE},
-};
+use http::{HeaderName, HeaderValue, header::WWW_AUTHENTICATE};
 use reqwest::header::ACCEPT;
 use sse_stream::Sse;
 
@@ -13,8 +10,9 @@ use crate::{
     transport::{
         common::{
             client_side_http::{
-                extract_scope_from_header, json_rpc_parse_error_message, legacy_discover_response,
-                media_type_is, read_bounded_body, read_truncated_body, validate_custom_header,
+                extract_scope_from_header, http_status_error, json_rpc_parse_error_message,
+                legacy_discover_response, media_type_is, read_bounded_body, read_truncated_body,
+                validate_custom_header,
             },
             client_side_sse::{DEFAULT_MAX_SSE_EVENT_SIZE, bounded_sse_stream},
             http_header::{
@@ -79,19 +77,6 @@ fn parse_json_rpc_error(body: &str) -> Option<ServerJsonRpcMessage> {
         Ok(message @ JsonRpcMessage::Error(_)) => Some(message),
         _ => None,
     }
-}
-
-// Retain only status and bounded Retry-After metadata for HTTP failures.
-fn http_status_error(status: StatusCode, headers: &HeaderMap) -> Option<HttpStatusError> {
-    if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
-        return None;
-    }
-    let retry_after = headers
-        .get(RETRY_AFTER)
-        .filter(|value| value.as_bytes().len() <= MAX_RETRY_AFTER_BYTES)
-        .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
-        .map(str::to_owned);
-    Some(HttpStatusError::new(status.as_u16(), retry_after))
 }
 
 impl StreamableHttpClient for reqwest::Client {

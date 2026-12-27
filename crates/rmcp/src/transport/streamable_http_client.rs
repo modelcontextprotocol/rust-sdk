@@ -204,7 +204,7 @@ pub(crate) const MAX_RETRY_AFTER_BYTES: usize = 128;
 
 /// Body-free HTTP failure metadata.
 ///
-/// The built-in reqwest client returns this for HTTP 429 and 5xx responses.
+/// The built-in clients return this for HTTP 429 and 5xx responses.
 /// HTTP 429 is classified without reading the body. JSON POST 5xx responses
 /// containing a valid JSON-RPC error retain that error instead.
 /// No response body, request URL, credentials, or other headers are retained.
@@ -212,7 +212,7 @@ pub(crate) const MAX_RETRY_AFTER_BYTES: usize = 128;
 #[error("HTTP {status}")]
 #[non_exhaustive]
 pub struct HttpStatusError {
-    /// HTTP status code (429 or 500..=599 for the built-in reqwest client).
+    /// HTTP status code (429 or 500..=599 for the built-in clients).
     pub status: u16,
     /// First raw `Retry-After` value, if valid UTF-8 and at most 128 bytes.
     ///

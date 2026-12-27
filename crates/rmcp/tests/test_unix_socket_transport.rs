@@ -8,12 +8,13 @@ use std::{collections::HashMap, sync::Arc};
 
 use axum::{
     Router,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::State,
     http::StatusCode,
     response::IntoResponse,
     routing::{get, post},
 };
+use futures::{StreamExt, stream};
 use http::{HeaderName, HeaderValue};
 use hyper_util::rt::TokioIo;
 use rmcp::{
@@ -544,10 +545,8 @@ async fn test_unix_socket_notification_server_error_is_rejected() -> anyhow::Res
     let _ = std::fs::remove_dir(&dir);
 
     match result {
-        Err(StreamableHttpError::UnexpectedServerResponse(msg)) => {
-            assert!(msg.contains("500"), "expected 500 in error, got: {msg}");
-        }
-        other => panic!("expected UnexpectedServerResponse(500), got: {other:?}"),
+        Err(StreamableHttpError::HttpStatus(error)) => assert_eq!(error.status, 500),
+        other => panic!("expected HttpStatus(500), got: {other:?}"),
     }
     Ok(())
 }
@@ -601,5 +600,86 @@ async fn test_unix_socket_get_404_maps_to_session_expired_only_with_session() ->
         Err(other) => panic!("expected UnexpectedServerResponse(404), got: {other:?}"),
         Ok(_) => panic!("expected UnexpectedServerResponse(404), got an SSE stream"),
     }
+    Ok(())
+}
+
+/// 429 and 5xx keep their status and `Retry-After`, like the reqwest client.
+/// The 429 and text bodies are left open, so a client that waits for them times out.
+#[tokio::test]
+async fn test_unix_socket_http_status_metadata() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("rmcp-test-unix-status-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let socket_path = dir.join("mcp.sock");
+    let _ = std::fs::remove_file(&socket_path);
+
+    fn open_body() -> Body {
+        let start = stream::iter([Ok::<_, std::io::Error>("busy")]);
+        Body::from_stream(start.chain(stream::pending()))
+    }
+    async fn rate_limited() -> impl IntoResponse {
+        let headers = [("retry-after", "17"), ("content-type", "application/json")];
+        (StatusCode::TOO_MANY_REQUESTS, headers, open_body())
+    }
+    async fn unavailable() -> impl IntoResponse {
+        let headers = [("retry-after", "17"), ("content-type", "text/plain")];
+        (StatusCode::SERVICE_UNAVAILABLE, headers, open_body())
+    }
+    async fn bad_gateway() -> impl IntoResponse {
+        let headers = [("retry-after", "17"), ("content-type", "application/json")];
+        (StatusCode::BAD_GATEWAY, headers, r#"{"error":"down"}"#)
+    }
+    async fn json_rpc_error() -> impl IntoResponse {
+        let error = json!({"code": -32603, "message": "server error"});
+        let body = json!({"jsonrpc": "2.0", "id": 1, "error": error});
+        let headers = [("content-type", "application/json")];
+        (StatusCode::INTERNAL_SERVER_ERROR, headers, body.to_string())
+    }
+
+    let app = Router::new()
+        .route("/429", post(rate_limited))
+        .route("/503", post(unavailable).get(unavailable))
+        .route("/502", post(bad_gateway))
+        .route("/500", post(json_rpc_error));
+    let listener = tokio::net::UnixListener::bind(&socket_path)?;
+    let server_handle = spawn_unix_server(listener, app);
+
+    let client = UnixSocketHttpClient::new(socket_path.to_str().unwrap(), "http://localhost");
+    let post_ping = |path: &str| {
+        let ping = ClientRequest::PingRequest(PingRequest::default());
+        let ping = ClientJsonRpcMessage::request(ping, RequestId::Number(1));
+        client.post_message(path.into(), ping, None, None, HashMap::new())
+    };
+    let results = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        [
+            (429, post_ping("/429").await.err()),
+            (503, post_ping("/503").await.err()),
+            (502, post_ping("/502").await.err()),
+            (
+                503,
+                client
+                    .get_stream("/503".into(), None, None, None, HashMap::new())
+                    .await
+                    .err(),
+            ),
+        ]
+    })
+    .await;
+    let json_rpc = post_ping("/500").await;
+
+    server_handle.abort();
+    let _ = std::fs::remove_file(&socket_path);
+    let _ = std::fs::remove_dir(&dir);
+
+    for (status, error) in results.expect("client waited for the end of the body") {
+        match error {
+            Some(StreamableHttpError::HttpStatus(error)) => {
+                assert_eq!(error.status, status);
+                assert_eq!(error.retry_after.as_deref(), Some("17"));
+            }
+            other => panic!("expected HttpStatus({status}), got: {other:?}"),
+        }
+    }
+    // a JSON-RPC error in a 5xx response is still returned as such
+    assert!(matches!(json_rpc, Ok(StreamableHttpPostResponse::Json(..))));
     Ok(())
 }
