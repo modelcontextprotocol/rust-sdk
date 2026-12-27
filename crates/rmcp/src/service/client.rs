@@ -685,9 +685,18 @@ fn retire_lagged_subscription(peer: &Peer<RoleClient>, id: &RequestId) {
     }
     peer.state.remove_in_flight_exact(id);
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        // No runtime to drive the cancellation (e.g. dropped after
-        // shutdown); reclaim the markers rather than retain them.
-        peer.state.remove_lagged(id);
+        // No runtime to drive an awaited cancellation (e.g. dropped on a
+        // plain thread while the service still runs), but the outbound
+        // queue is runtime-independent: queue a best-effort cancellation
+        // while the lagged marker still authorizes it. Its write outcome
+        // removes the markers; only reclaim them here when the
+        // cancellation cannot be queued at all.
+        if !peer.try_cancel_request(
+            id.clone(),
+            Some("subscription notification buffer full".to_owned()),
+        ) {
+            peer.state.remove_lagged(id);
+        }
         return;
     };
     let peer = peer.clone();
@@ -2951,6 +2960,43 @@ mod tests {
         assert!(
             !peer.state.lock_in_flight().contains(&id),
             "dropped establishment guard retained in-flight tracking"
+        );
+    }
+
+    /// A lagged subscription dropped on a plain thread (no current Tokio
+    /// runtime) must still queue its cancellation through the peer's
+    /// outbound channel while the lagged marker authorizes it, instead of
+    /// clearing the markers without attempting a notification.
+    #[test]
+    fn lagged_drop_without_runtime_queues_cancellation() {
+        let (peer, mut outbound) =
+            Peer::<RoleClient>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        let id = RequestId::Number(7);
+        peer.state.insert_lagged(id.clone(), false);
+        peer.state.lock_in_flight().insert(id.clone());
+
+        let peer_for_thread = peer.clone();
+        let id_for_thread = id.clone();
+        std::thread::spawn(move || {
+            retire_lagged_subscription(&peer_for_thread, &id_for_thread);
+        })
+        .join()
+        .unwrap();
+
+        assert!(
+            matches!(
+                outbound.try_recv(),
+                Ok(PeerSinkMessage::Notification {
+                    only_if_in_flight: true,
+                    ..
+                })
+            ),
+            "lagged drop without a runtime did not queue a cancellation"
+        );
+        assert_eq!(
+            peer.state.lagged_state(&id),
+            Some(true),
+            "queued lagged cancellation lost its authorizing marker"
         );
     }
 
