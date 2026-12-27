@@ -621,9 +621,13 @@ impl PendingSubscriptionRequest {
 
 impl Drop for PendingSubscriptionRequest {
     fn drop(&mut self) {
-        let Some(handle) = self.handle.take() else {
+        let Some(mut handle) = self.handle.take() else {
             return;
         };
+        // Close the receiver before queueing any cancellation, so a
+        // fast-failing write reclaims the markers instead of restoring
+        // them for an establishment owner that no longer exists.
+        handle.rx.close();
         handle.peer.unregister_subscription(&handle.id);
         if handle.peer.state.lagged_state(&handle.id).is_some() {
             // Overflow already removed the responder and no `Subscription`
@@ -895,13 +899,16 @@ impl Subscription {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        let Some(request) = self.request.take() else {
+        let Some(mut request) = self.request.take() else {
             return;
         };
         // Close first so an overflow racing this drop records the lagged
         // subscription as already finished instead of awaiting a retry
-        // from a handle that no longer exists.
+        // from a handle that no longer exists. Closing the response
+        // receiver before queueing the cancellation likewise keeps a
+        // fast-failing write from restoring tracking for a dead owner.
         self.notifications.close();
+        request.rx.close();
         request.peer.unregister_subscription(&self.id);
         if request.peer.state.lagged_state(&self.id).is_some() {
             retire_lagged_subscription(&request.peer, &self.id);
@@ -1778,6 +1785,10 @@ impl Peer<RoleClient> {
         let handle = self
             .send_request_with_option(request, PeerRequestOptions::no_options())
             .await?;
+        // The awaited future is created after the guard, so abandoning
+        // this future drops the response receiver before the guard
+        // queues its cancellation: a fast-failing write then reclaims
+        // the tracking instead of restoring it for a dead owner.
         let mut guard = AbandonedRequestGuard::new(self, handle.id.clone());
         let result = handle.await_response().await;
         guard.disarm();
