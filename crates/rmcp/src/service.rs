@@ -2506,9 +2506,25 @@ where
                                 continue;
                             }
                         }
+                        // A public cancellation dequeued after the request
+                        // already completed (response processed, no live
+                        // waiter, no lagged marker) is redundant: mark its
+                        // pending entry completed so a retained handle's
+                        // awaited cancellation takes the no-op path instead
+                        // of coalescing onto this write while it stalls.
+                        // The public notification itself is still sent.
+                        let completed = !was_in_flight
+                            && local_responder_pool.lagged_state(request_id).is_none()
+                            && local_responder_pool
+                                .lock()
+                                .get(request_id)
+                                .is_none_or(|pending| pending.responder.is_closed());
                         pending_cancellations
                             .entry(request_id.clone())
-                            .or_default()
+                            .or_insert_with(|| PendingCancellation {
+                                completed,
+                                ..Default::default()
+                            })
                             .writes += 1;
                     }
                     let send = transport.send(JsonRpcMessage::notification(notification));
@@ -2665,6 +2681,19 @@ where
                                         subscription_id.clone(),
                                         finished_lagged,
                                     );
+                                    // The consumer may drop the subscription
+                                    // between the closure check above and
+                                    // publishing the marker; its drop then
+                                    // finds no marker and only tries a
+                                    // best-effort cancel. Recheck after
+                                    // publishing so the finished state (and
+                                    // the awaited cleanup below when the
+                                    // queue is full) is not missed.
+                                    if !finished_lagged && sender.is_closed() {
+                                        finished_lagged = true;
+                                        local_responder_pool
+                                            .insert_lagged(subscription_id.clone(), true);
+                                    }
                                     let _ = responder.responder
                                         .send(Err(ServiceError::SubscriptionLagged { capacity }));
                                 }
@@ -4129,6 +4158,121 @@ mod request_timeout_tests {
                     matches!(awaited_result, Ok(Ok(Ok(())))),
                     "awaited cancel joined the stalled redundant write after \
                      an overlapping cancellation already succeeded"
+                );
+                running.cancel().await.unwrap();
+            })
+            .await;
+    }
+
+    /// A public cancellation dequeued after the response was already
+    /// processed is redundant: a retained handle's `cancel()` must take the
+    /// completed-request no-op path instead of coalescing onto that write
+    /// and blocking while it stalls.
+    #[tokio::test]
+    async fn public_cancel_after_response_does_not_block_handle_cancel() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                struct StallingCancelTransport {
+                    sent: mpsc::Sender<TxJsonRpcMessage<RoleServer>>,
+                    incoming: mpsc::Receiver<RxJsonRpcMessage<RoleServer>>,
+                    cancel_started: Arc<tokio::sync::Notify>,
+                    release_cancel: Arc<tokio::sync::Notify>,
+                }
+
+                impl Transport<RoleServer> for StallingCancelTransport {
+                    type Error = std::io::Error;
+
+                    fn send(
+                        &mut self,
+                        item: TxJsonRpcMessage<RoleServer>,
+                    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static
+                    {
+                        let sent = self.sent.clone();
+                        let is_cancel = match &item {
+                            JsonRpcMessage::Notification(notification) => {
+                                let cancelled: Result<CancelledNotification, _> =
+                                    notification.notification.clone().try_into();
+                                cancelled.is_ok()
+                            }
+                            _ => false,
+                        };
+                        let cancel_started = self.cancel_started.clone();
+                        let release_cancel = self.release_cancel.clone();
+                        async move {
+                            if is_cancel {
+                                cancel_started.notify_one();
+                                release_cancel.notified().await;
+                            }
+                            sent.send(item)
+                                .await
+                                .map_err(|_| std::io::Error::other("sent channel closed"))
+                        }
+                    }
+
+                    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
+                        self.incoming.recv().await
+                    }
+
+                    async fn close(&mut self) -> Result<(), Self::Error> {
+                        Ok(())
+                    }
+                }
+
+                let (peer, outbound) =
+                    Peer::<RoleServer>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+                let (sent_tx, mut sent_rx) = mpsc::channel(16);
+                let (_incoming_tx, incoming_rx) = mpsc::channel(16);
+                let cancel_started = Arc::new(tokio::sync::Notify::new());
+                let release_cancel = Arc::new(tokio::sync::Notify::new());
+                let running = serve_inner(
+                    TestServer,
+                    StallingCancelTransport {
+                        sent: sent_tx,
+                        incoming: incoming_rx,
+                        cancel_started: cancel_started.clone(),
+                        release_cancel: release_cancel.clone(),
+                    },
+                    peer.clone(),
+                    outbound,
+                    Default::default(),
+                    false,
+                    CancellationToken::new(),
+                );
+                let handle = peer
+                    .send_request_with_option(
+                        crate::model::ServerRequest::PingRequest(Default::default()),
+                        PeerRequestOptions::no_options(),
+                    )
+                    .await
+                    .unwrap();
+                let id = handle.id.clone();
+                assert!(matches!(
+                    sent_rx.recv().await,
+                    Some(JsonRpcMessage::Request(_))
+                ));
+                // Simulate the response being processed before the public
+                // cancellation is dequeued.
+                peer.state.lock().remove(&id);
+                peer.state.remove_in_flight_exact(&id);
+
+                let public_peer = peer.clone();
+                let public_id = id.clone();
+                let public = tokio::task::spawn_local(async move {
+                    public_peer
+                        .notify_cancelled(CancelledNotificationParam::new(Some(public_id), None))
+                        .await
+                });
+                cancel_started.notified().await;
+
+                let mut awaited = tokio::task::spawn_local(handle.cancel(None));
+                let awaited_result =
+                    tokio::time::timeout(Duration::from_millis(100), &mut awaited).await;
+                release_cancel.notify_one();
+                public.await.unwrap().unwrap();
+                assert!(
+                    matches!(awaited_result, Ok(Ok(Ok(())))),
+                    "handle cancel coalesced onto a redundant public write \
+                     after the response was already processed"
                 );
                 running.cancel().await.unwrap();
             })
