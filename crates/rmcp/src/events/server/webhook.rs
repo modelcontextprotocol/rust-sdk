@@ -566,6 +566,11 @@ impl EventsServer {
             url,
             key,
         };
+        let initial = ReadPage {
+            descriptor,
+            revision: 0,
+            result: Ok(initial),
+        };
         spawn_service_task(worker.run(query, initial));
         Ok(response)
     }
@@ -707,7 +712,7 @@ impl Worker {
             .expect("configured dispatcher")
     }
 
-    async fn run(self, query: CheckQuery, initial: PollResult) {
+    async fn run(self, query: CheckQuery, initial: ReadPage) {
         let error = tokio::select! {
             biased;
             () = self.grant.stop.cancelled() => lock(&self.grant.data).termination.clone(),
@@ -857,7 +862,7 @@ impl Worker {
         sequence
     }
 
-    async fn deliver(&self, mut query: CheckQuery, initial: PollResult) -> EventsError {
+    async fn deliver(&self, mut query: CheckQuery, initial: ReadPage) -> EventsError {
         let emitted = self.source.emitted();
         let mut wake = emitted.as_ref().map(|emitted| Box::pin(emitted.notified()));
         let mut attempts = FuturesUnordered::new();
@@ -866,22 +871,45 @@ impl Worker {
         let mut sequence = 0_u64;
         let mut read_at = Some(Instant::now());
         let mut activating = true;
-        loop {
+        'deliver: loop {
             let updated = self.grant.policy_changed.notified();
             let changed = self.source.server.0.changes.notified();
+            let refreshed = self.grant.changed.notified();
             let descriptor = match self.source.current() {
                 Ok(current) => current,
                 Err(error) => return error,
             };
-            let permitted = Shared::ptr_eq(&lock(&self.grant.data).permitted, &descriptor);
+            let (revision, permitted) = {
+                let data = lock(&self.grant.data);
+                (
+                    data.context_revision,
+                    Shared::ptr_eq(&data.permitted, &descriptor),
+                )
+            };
+            if page.as_ref().is_some_and(|page| {
+                page.revision != revision || !Shared::ptr_eq(&page.descriptor, &descriptor)
+            }) {
+                page = None;
+                read_at = Some(Instant::now());
+            }
             // A gap cannot publish a cursor past an earlier unresolved event.
             let ready = permitted
                 && pending.len() < MAX_PENDING
                 && !pending.iter().any(|item| item.gap)
-                && page
-                    .as_ref()
-                    .is_none_or(|page| !page.truncated || pending.is_empty());
-            if ready && let Some(mut current) = page.take() {
+                && page.as_ref().is_none_or(|page| {
+                    pending.is_empty() || !page.result.as_ref().is_ok_and(|result| result.truncated)
+                });
+            if ready && let Some(read) = page.take() {
+                let mut current = match read.result {
+                    Ok(result) => result,
+                    Err(error @ (EventsError::Forbidden { .. } | EventsError::NotFound { .. })) => {
+                        return error;
+                    }
+                    Err(_) => {
+                        read_at = Some(Instant::now() + Duration::from_secs(1));
+                        continue;
+                    }
+                };
                 let cursor = current.cursor.take();
                 let mut gap = current.truncated;
                 let mut body = None;
@@ -904,7 +932,10 @@ impl Worker {
                     if !pending.is_empty() {
                         current.cursor = cursor;
                         current.truncated = true;
-                        page = Some(current);
+                        page = Some(ReadPage {
+                            result: Ok(current),
+                            ..read
+                        });
                         continue;
                     }
                     let encoded = json!({"type": "gap", "cursor": cursor}).to_string();
@@ -944,32 +975,68 @@ impl Worker {
                 tokio::task::yield_now().await;
                 continue;
             }
-            let context = lock(&self.grant.data).context.clone();
-            tokio::select! {
-                biased;
-                () = updated => {},
-                () = changed => {},
-                Some(acked) = attempts.next(), if !attempts.is_empty() => {
-                    if let Some(item) = pending.iter_mut().find(|item| item.sequence == acked) {
-                        item.settled = true;
+            let at = read_at;
+            let reading = ready && page.is_none() && at.is_some();
+            let context = if reading {
+                let data = lock(&self.grant.data);
+                if data.context_revision != revision {
+                    continue;
+                }
+                Some(data.context.clone())
+            } else {
+                None
+            };
+            let result = {
+                // Keep polling the same read while its inputs are current.
+                let mut read = std::pin::pin!(async {
+                    sleep_until(at.expect("scheduled source read")).await;
+                    self.source
+                        .read(
+                            context.as_ref().expect("source read context"),
+                            &query,
+                            &descriptor,
+                        )
+                        .await
+                });
+                tokio::pin!(updated, changed, refreshed);
+                loop {
+                    tokio::select! {
+                        biased;
+                        // An unchanged authorization can only unblock a waiting read.
+                        () = &mut updated, if !reading => continue 'deliver,
+                        () = &mut refreshed => continue 'deliver,
+                        () = &mut changed => {
+                            changed.set(self.source.server.0.changes.notified());
+                            match self.source.current() {
+                                Ok(current) if Shared::ptr_eq(&current, &descriptor) => {}
+                                Ok(_) => continue 'deliver,
+                                Err(error) => return error,
+                            }
+                        }
+                        Some(acked) = attempts.next(), if !attempts.is_empty() => {
+                            if let Some(item) = pending.iter_mut().find(|item| item.sequence == acked) {
+                                item.settled = true;
+                            }
+                            self.advance(&mut pending);
+                            if !reading {
+                                continue 'deliver;
+                            }
+                        }
+                        () = async { wake.as_mut().expect("emit notification").await }, if wake.is_some() => {
+                            // Emit reads are synchronous once their timer fires.
+                            wake = emitted.as_ref().map(|emitted| Box::pin(emitted.notified()));
+                            read_at = Some(Instant::now());
+                            continue 'deliver;
+                        }
+                        result = &mut read, if reading => break result,
                     }
-                    self.advance(&mut pending);
                 }
-                () = async { wake.as_mut().expect("emit notification").await }, if wake.is_some() => {
-                    wake = emitted.as_ref().map(|emitted| Box::pin(emitted.notified()));
-                    read_at = Some(Instant::now());
-                }
-                result = async {
-                    sleep_until(read_at.expect("scheduled source read")).await;
-                    self.source.read(&context, &query, &descriptor).await
-                }, if ready && page.is_none() && read_at.is_some() => {
-                    match result {
-                        Ok(result) => page = Some(result),
-                        Err(error @ (EventsError::Forbidden { .. } | EventsError::NotFound { .. })) => return error,
-                        Err(_) => read_at = Some(Instant::now() + Duration::from_secs(1)),
-                    }
-                }
-            }
+            };
+            page = Some(ReadPage {
+                descriptor,
+                revision,
+                result,
+            });
         }
     }
 
@@ -985,6 +1052,12 @@ impl Worker {
     }
 }
 
+struct ReadPage {
+    descriptor: Shared<Descriptor>,
+    revision: u64,
+    result: Result<PollResult, EventsError>,
+}
+
 struct Pending {
     sequence: u64,
     cursor: Option<String>,
@@ -997,7 +1070,7 @@ mod tests {
     use std::sync::Arc;
 
     use base64::engine::general_purpose::STANDARD;
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, oneshot};
 
     use super::*;
     use crate::{Peer, model::RequestId, service::AtomicU32RequestIdProvider};
@@ -1011,7 +1084,10 @@ mod tests {
         RequestContext::new(RequestId::Number(id), peer)
     }
 
-    async fn subscribe(server: &EventsServer) -> (WebhookSubscription, Shared<Grant>) {
+    async fn subscribe(
+        server: &EventsServer,
+        request_id: i64,
+    ) -> (WebhookSubscription, Shared<Grant>) {
         let dispatcher = server.0.webhooks.as_ref().unwrap();
         let url = "https://127.0.0.1/hook";
         // Start with cached callback consent; these checks never need a callback.
@@ -1040,7 +1116,7 @@ mod tests {
                     "cursor": "start",
                     "maxAgeMs": 3_600_000,
                 }),
-                context(1),
+                context(request_id),
                 "principal".into(),
                 Some(registration),
             )
@@ -1071,7 +1147,7 @@ mod tests {
                 std::future::ready(Ok(batch))
             })
             .unwrap();
-        let (response, grant) = subscribe(&server).await;
+        let (response, grant) = subscribe(&server, 1).await;
         assert_eq!(response.cursor.as_deref(), Some(next));
         let initial = reads.try_recv().unwrap();
         assert_eq!(initial.cursor.as_deref(), Some("start"));
@@ -1107,6 +1183,134 @@ mod tests {
     async fn non_advancing_initial_page_waits_for_next_poll() {
         tokio::task::LocalSet::new()
             .run_until(empty_first_page(false))
+            .await;
+    }
+
+    struct LiveRead {
+        context: RequestId,
+        cursor: Option<String>,
+        finish: oneshot::Sender<&'static str>,
+    }
+
+    fn check_source(descriptor: Descriptor) -> (EventsServer, mpsc::UnboundedReceiver<LiveRead>) {
+        let server = EventsServer::new()
+            .with_webhooks(|_| None, WebhookEgress::default())
+            .unwrap();
+        let (tx, reads) = mpsc::unbounded_channel();
+        server
+            .register_check(descriptor, move |context, _, query| {
+                let tx = tx.clone();
+                async move {
+                    let mut batch = CheckedBatch::new("head");
+                    batch.next_poll_ms = Some(1_000);
+                    if query.cursor.as_deref() != Some("start") {
+                        let (finish, result) = oneshot::channel();
+                        tx.send(LiveRead {
+                            context: context.id,
+                            cursor: query.cursor,
+                            finish,
+                        })
+                        .unwrap();
+                        batch.end = result.await.unwrap().into();
+                    }
+                    Ok(batch)
+                }
+            })
+            .unwrap();
+        (server, reads)
+    }
+
+    async fn next_read(reads: &mut mpsc::UnboundedReceiver<LiveRead>) -> LiveRead {
+        timeout_at(Instant::now() + Duration::from_secs(2), reads.recv())
+            .await
+            .expect("worker did not start a read")
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_check_survives_unrelated_changes_and_reauthorization() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (authorized, mut authorizations) = mpsc::unbounded_channel();
+                let (server, mut reads) = check_source(descriptor().authorize(move |_, _, _| {
+                    authorized.send(()).unwrap();
+                    std::future::ready(Ok(()))
+                }));
+                let (_, grant) = subscribe(&server, 1).await;
+                authorizations.try_recv().unwrap();
+                let first = next_read(&mut reads).await;
+                for name in ["unrelated", "another"] {
+                    server
+                        .register_check(
+                            Descriptor::typed::<JsonObject, JsonObject>(
+                                name,
+                                "",
+                                [DeliveryMode::Webhook],
+                            ),
+                            |_, _, _| std::future::ready(Ok(CheckedBatch::new("head"))),
+                        )
+                        .unwrap();
+                    tokio::task::yield_now().await;
+                }
+                timeout_at(Instant::now() + AUTH_INTERVAL, authorizations.recv())
+                    .await
+                    .expect("grant was not reauthorized")
+                    .unwrap();
+                // Every invocation records one entry before waiting for its result.
+                let invocations = 1 + reads.len();
+                assert_eq!(invocations, 1, "wakeups restarted the pending check");
+                first
+                    .finish
+                    .send("completed")
+                    .expect("original check was dropped");
+                assert_eq!(
+                    next_read(&mut reads).await.cursor.as_deref(),
+                    Some("completed")
+                );
+                grant.stop.cancel();
+            })
+            .await;
+    }
+
+    async fn changed_inputs_restart_check(replace: bool) {
+        let (server, mut reads) = check_source(descriptor());
+        let (_, grant) = subscribe(&server, 1).await;
+        let first = next_read(&mut reads).await;
+        if replace {
+            server.replace(descriptor(), Replacement::Additive).unwrap();
+        } else {
+            let (response, refreshed) = subscribe(&server, 2).await;
+            assert!(response.delivery_status.is_some());
+            assert!(Shared::ptr_eq(&grant, &refreshed));
+        }
+        // The old result can be ready on the same turn as the invalidation.
+        let _ = first.finish.send("stale");
+        let restarted = next_read(&mut reads).await;
+        assert_eq!(
+            restarted.cursor.as_deref(),
+            Some("head"),
+            "published the stale read"
+        );
+        assert_eq!(
+            restarted.context,
+            RequestId::Number(if replace { 1 } else { 2 })
+        );
+        restarted.finish.send("fresh").unwrap();
+        assert_eq!(next_read(&mut reads).await.cursor.as_deref(), Some("fresh"));
+        grant.stop.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn descriptor_replacement_discards_pending_check() {
+        tokio::task::LocalSet::new()
+            .run_until(changed_inputs_restart_check(true))
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn context_refresh_discards_pending_check() {
+        tokio::task::LocalSet::new()
+            .run_until(changed_inputs_restart_check(false))
             .await;
     }
 
