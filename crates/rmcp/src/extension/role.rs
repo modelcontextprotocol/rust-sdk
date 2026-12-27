@@ -155,7 +155,7 @@ impl Reply for ClientResult {
                 Self::CustomResult(value) => custom.is_none_or(|f| f(&value.0)),
                 // The untagged wire decoder may select a core variant for
                 // a custom result, such as an empty acknowledgement.
-                _ => custom.is_some_and(|f| serde_json::to_value(self).is_ok_and(|v| f(&v))),
+                _ => custom.is_none_or(|f| serde_json::to_value(self).is_ok_and(|v| f(&v))),
             },
         }
     }
@@ -218,7 +218,7 @@ impl Reply for ServerResult {
                 Self::CustomResult(value) => custom.is_none_or(|f| f(&value.0)),
                 // The untagged wire decoder may select a core variant for
                 // a custom result, such as an empty acknowledgement.
-                _ => custom.is_some_and(|f| serde_json::to_value(self).is_ok_and(|v| f(&v))),
+                _ => custom.is_none_or(|f| serde_json::to_value(self).is_ok_and(|v| f(&v))),
             },
         }
     }

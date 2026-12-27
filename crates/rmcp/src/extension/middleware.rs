@@ -379,15 +379,15 @@ impl<R: Role, S: Service<R>> Service<R> for Wrapped<R, S> {
             #[cfg(feature = "server")]
             service: &self.service,
         };
+        let validator = registry
+            .requests
+            .get(request.name())
+            .map(|(validator, _)| *validator);
         for layer in registry.layers.iter().rev() {
             let inner = checked(&request, next, std::convert::identity);
             let outer = Next {
                 invoke: Box::new(move |req| layer.receive(req, context, inner)),
             };
-            let validator = registry
-                .requests
-                .get(request.name())
-                .map(|(validator, _)| *validator);
             next = guarded(request.name(), validator, None, outer, || {
                 ErrorData::internal_error("middleware changed result contract", None)
             });
