@@ -2260,12 +2260,21 @@ where
                                     }
                                     None => {}
                                 }
+                                if restore {
+                                    // Restore under the responses lock:
+                                    // timeout retirement removes the
+                                    // responder under the same lock before
+                                    // removing in-flight tracking, so it
+                                    // cannot interleave between the
+                                    // liveness check above and this
+                                    // insertion and leave a resurrected ID
+                                    // with no waiter or queued cancellation.
+                                    local_responder_pool
+                                        .lock_in_flight()
+                                        .insert(request_id.clone());
+                                }
                             }
-                            if restore {
-                                local_responder_pool
-                                    .lock_in_flight()
-                                    .insert(request_id.clone());
-                            } else if last_write {
+                            if !restore && last_write {
                                 local_responder_pool.remove_in_flight_exact(request_id);
                                 local_responder_pool.remove_lagged(request_id);
                             }
