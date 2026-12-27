@@ -659,7 +659,7 @@ impl SourceRef {
                 )),
             }
         };
-        match source {
+        let mut page = match source {
             Read::Emit(page) => Ok(page.finish(context, &self.args, descriptor, true)),
             Read::Check(check) => {
                 let batch = check(context.clone(), self.args.clone(), query.clone()).await?;
@@ -677,7 +677,10 @@ impl SourceRef {
                     result => result,
                 }
             }
-        }
+        }?;
+        // Compare before an empty initial page advances the grant's cursor.
+        page.has_more &= query.cursor != page.cursor;
+        Ok(page)
     }
 }
 
@@ -910,7 +913,6 @@ impl Worker {
                     }
                     body = Some(encoded.into());
                 }
-                current.has_more &= query.cursor != cursor;
                 query.cursor.clone_from(&cursor);
                 sequence += 1;
                 let settled = body.is_none();
@@ -992,7 +994,121 @@ struct Pending {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use base64::engine::general_purpose::STANDARD;
+    use tokio::sync::mpsc;
+
     use super::*;
+    use crate::{Peer, model::RequestId, service::AtomicU32RequestIdProvider};
+
+    fn descriptor() -> Descriptor {
+        Descriptor::typed::<JsonObject, JsonObject>("source", "", [DeliveryMode::Webhook])
+    }
+
+    fn context(id: i64) -> RequestContext<RoleServer> {
+        let (peer, _) = Peer::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        RequestContext::new(RequestId::Number(id), peer)
+    }
+
+    async fn subscribe(server: &EventsServer) -> (WebhookSubscription, Shared<Grant>) {
+        let dispatcher = server.0.webhooks.as_ref().unwrap();
+        let url = "https://127.0.0.1/hook";
+        // Start with cached callback consent; these checks never need a callback.
+        lock(&dispatcher.state)
+            .proofs
+            .insert(("principal".into(), url.into()), Instant::now() + PROOF_TTL);
+        let registration = {
+            let state = server.0.state();
+            let entry = &state.entries["source"];
+            (
+                entry.descriptor.clone(),
+                entry.registration,
+                entry.generation,
+            )
+        };
+        let response = server
+            .dispatch_webhook(
+                SUBSCRIBE,
+                json!({
+                    "name": "source",
+                    "delivery": {
+                        "mode": "webhook",
+                        "url": url,
+                        "secret": format!("whsec_{}", STANDARD.encode([42u8; 32])),
+                    },
+                    "cursor": "start",
+                    "maxAgeMs": 3_600_000,
+                }),
+                context(1),
+                "principal".into(),
+                Some(registration),
+            )
+            .await
+            .unwrap();
+        let response = serde_json::from_value(response.0).unwrap();
+        let grant = lock(&dispatcher.state)
+            .grants
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        (response, grant)
+    }
+
+    async fn empty_first_page(advance: bool) {
+        let server = EventsServer::new()
+            .with_webhooks(|_| None, WebhookEgress::default())
+            .unwrap();
+        let (tx, mut reads) = mpsc::unbounded_channel();
+        let next = if advance { "next" } else { "start" };
+        server
+            .register_check(descriptor(), move |_, _, query| {
+                tx.send(query).unwrap();
+                let mut batch = CheckedBatch::new(next);
+                batch.has_more = true;
+                batch.next_poll_ms = Some(30_000);
+                std::future::ready(Ok(batch))
+            })
+            .unwrap();
+        let (response, grant) = subscribe(&server).await;
+        assert_eq!(response.cursor.as_deref(), Some(next));
+        let initial = reads.try_recv().unwrap();
+        assert_eq!(initial.cursor.as_deref(), Some("start"));
+        assert!(initial.age_floor.is_some());
+        let soon = timeout_at(Instant::now() + Duration::from_millis(100), reads.recv()).await;
+        if advance {
+            let next_read = soon.expect("advancing empty page delayed replay").unwrap();
+            assert_eq!(next_read.cursor.as_deref(), Some(next));
+            assert_eq!(next_read.age_floor, initial.age_floor);
+        } else {
+            assert!(
+                soon.is_err(),
+                "non-advancing page caused an immediate reread"
+            );
+            let next_read = timeout_at(Instant::now() + Duration::from_secs(30), reads.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(next_read.cursor.as_deref(), Some(next));
+            assert_eq!(next_read.age_floor, None);
+        }
+        grant.stop.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn advancing_empty_initial_page_drains_with_age_floor() {
+        tokio::task::LocalSet::new()
+            .run_until(empty_first_page(true))
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn non_advancing_initial_page_waits_for_next_poll() {
+        tokio::task::LocalSet::new()
+            .run_until(empty_first_page(false))
+            .await;
+    }
 
     #[test]
     fn gap_is_reported_until_the_client_checkpoint_moves() {
