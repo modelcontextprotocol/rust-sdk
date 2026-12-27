@@ -2054,9 +2054,15 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
 /// ## Using a custom HTTP client
 ///
 /// For a fixed bearer token, use [`StreamableHttpClientTransportConfig::auth_header`].
-/// To look up a token per request, wrap an existing [`StreamableHttpClient`].
+/// For OAuth 2.0, use `rmcp::transport::auth::AuthClient` (feature `auth`), which
+/// wraps a client in the same way as this example.
+/// To look up a token per request some other way, wrap an existing
+/// [`StreamableHttpClient`] yourself.
 /// This example calls `token_for` only when the caller hasn't supplied a token.
 /// Return the token without the `Bearer ` prefix.
+///
+/// `token_for` is a function pointer to keep the example short. A real wrapper
+/// can hold its own state and await the token inside each method.
 ///
 /// With [`BoxedSseResponse`](crate::transport::common::client_side_sse::BoxedSseResponse),
 /// the wrapper only needs `rmcp` with `transport-streamable-http-client` and
