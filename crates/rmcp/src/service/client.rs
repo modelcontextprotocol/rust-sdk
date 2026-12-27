@@ -596,6 +596,18 @@ impl PendingSubscriptionRequest {
         }
     }
 
+    /// Retire lagged markers when establishment ends without returning a
+    /// `Subscription`: no live handle remains to retry the best-effort
+    /// cancellation queued on overflow, which may have been dropped or may
+    /// still fail.
+    fn retire_lagged(&self) {
+        if let Some(handle) = self.handle.as_ref()
+            && handle.peer.state.lagged_state(&handle.id).is_some()
+        {
+            retire_lagged_subscription(&handle.peer, &handle.id);
+        }
+    }
+
     fn disarm(&mut self) {
         self.handle.take();
     }
@@ -613,10 +625,17 @@ impl Drop for PendingSubscriptionRequest {
             return;
         };
         handle.peer.unregister_subscription(&handle.id);
-        handle.peer.try_cancel_request(
-            handle.id,
-            Some("subscription establishment cancelled".to_owned()),
-        );
+        if handle.peer.state.lagged_state(&handle.id).is_some() {
+            // Overflow already removed the responder and no `Subscription`
+            // will be returned to retry its cancellation, so retire the
+            // lagged markers instead of only trying a best-effort cancel.
+            retire_lagged_subscription(&handle.peer, &handle.id);
+        } else {
+            handle.peer.try_cancel_request(
+                handle.id,
+                Some("subscription establishment cancelled".to_owned()),
+            );
+        }
     }
 }
 
@@ -1585,11 +1604,16 @@ impl Peer<RoleClient> {
         let request = ClientRequest::SubscriptionsListenRequest(SubscriptionsListenRequest::new(
             SubscriptionsListenRequestParams::new(notifications.clone()),
         ));
-        let (handle, mut subscription_notifications) = self
+        let (handle, subscription_notifications) = self
             .send_subscription_request(request, PeerRequestOptions::no_options(), channel_capacity)
             .await?;
         let id = handle.id.clone();
         let mut pending = PendingSubscriptionRequest::new(handle);
+        // Declared after `pending` so abandoning this future closes the
+        // notification receiver first: an overflow racing the drop then
+        // records the lagged subscription as already finished, and the
+        // guard's drop retires its markers.
+        let mut subscription_notifications = subscription_notifications;
 
         tokio::select! {
             biased;
@@ -1626,6 +1650,9 @@ impl Peer<RoleClient> {
             }
             response = pending.recv() => {
                 pending.unregister(&id);
+                // A lagged error ends establishment without a
+                // `Subscription` to retry the overflow cancellation.
+                pending.retire_lagged();
                 pending.disarm();
                 let Some(response) = response else {
                     return Err(ServiceError::TransportClosed);
@@ -2884,6 +2911,47 @@ mod tests {
                 }
             })
             .await;
+    }
+
+    /// Abandoning `listen_with_capacity` after its buffer overflowed but
+    /// before it returned a `Subscription` must retire the lagged markers:
+    /// no handle remains to retry a best-effort cancellation that could not
+    /// be queued or delivered.
+    #[tokio::test]
+    async fn dropped_pending_subscription_retires_lagged_markers() {
+        use crate::model::PingRequest;
+
+        let (peer, _outbound) =
+            Peer::<RoleClient>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        let handle = peer
+            .send_cancellable_request(
+                PingRequest {
+                    method: Default::default(),
+                    extensions: Default::default(),
+                }
+                .into(),
+                PeerRequestOptions::no_options(),
+            )
+            .await
+            .unwrap();
+        let id = handle.id.clone();
+        // Simulate overflow before acknowledgment: the waiter was notified
+        // and removed, the lagged marker is unfinished, and the in-flight
+        // marker remains because both cancellations hit a full queue.
+        peer.state.insert_lagged(id.clone(), false);
+        peer.state.lock_in_flight().insert(id.clone());
+
+        drop(PendingSubscriptionRequest::new(handle));
+
+        assert_eq!(
+            peer.state.lagged_state(&id),
+            Some(true),
+            "dropped establishment guard left the lagged subscription unfinished"
+        );
+        assert!(
+            !peer.state.lock_in_flight().contains(&id),
+            "dropped establishment guard retained in-flight tracking"
+        );
     }
 
     async fn check_subscription_cancellation(discover: bool, version: ProtocolVersion) {

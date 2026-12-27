@@ -770,16 +770,21 @@ impl<T, N> PeerState<T, N> {
     /// Reclaim a registration whose response receiver is gone, together
     /// with its in-flight and lagged markers. A live (possibly transferred)
     /// waiter is left untouched so its cancellation can still be retried.
+    /// An absent responder with a lagged marker means overflow removed the
+    /// waiter while the consuming cancellation was in flight; that handle
+    /// was the last owner able to retry, so reclaim its markers too.
     fn reclaim_closed_waiter(&self, request_id: &RequestId) {
+        let lagged = self.lagged_state(request_id).is_some();
         {
             let mut responses = self.lock();
-            if !responses
-                .get(request_id)
-                .is_some_and(|pending| pending.responder.is_closed())
-            {
-                return;
+            match responses.get(request_id) {
+                Some(pending) if !pending.responder.is_closed() => return,
+                Some(_) => {
+                    responses.remove(request_id);
+                }
+                None if !lagged => return,
+                None => {}
             }
-            responses.remove(request_id);
         }
         self.remove_in_flight_exact(request_id);
         self.remove_lagged(request_id);
@@ -1612,12 +1617,12 @@ impl<R: ServiceRole> Peer<R> {
         self.try_send_cancellation(id, reason, Some(permit))
     }
 
-    pub(crate) fn try_cancel_request(&self, id: RequestId, reason: Option<String>) {
+    pub(crate) fn try_cancel_request(&self, id: RequestId, reason: Option<String>) -> bool {
         // If the cancellation cannot be queued, keep the in-flight tracking:
         // removing it would suppress a later legitimate cancel while the
         // peer is still processing the request. A response, a delivered
         // cancellation, or shutdown removes the tracking.
-        self.try_send_cancellation(id, reason, None);
+        self.try_send_cancellation(id, reason, None)
     }
 
     fn try_send_cancellation(
@@ -2638,6 +2643,7 @@ where
                                     capacity,
                                     "subscription notification buffer full"
                                 );
+                                let mut finished_lagged = false;
                                 if R::IS_CLIENT
                                     && let Some(responder) =
                                         local_responder_pool.lock().remove(&subscription_id)
@@ -2645,18 +2651,61 @@ where
                                     // The consumer may already have dropped
                                     // the subscription; then no live handle
                                     // remains to retry this cancellation.
+                                    finished_lagged = sender.is_closed();
                                     local_responder_pool.insert_lagged(
                                         subscription_id.clone(),
-                                        sender.is_closed(),
+                                        finished_lagged,
                                     );
                                     let _ = responder.responder
                                         .send(Err(ServiceError::SubscriptionLagged { capacity }));
                                 }
                                 peer.unregister_subscription(&subscription_id);
-                                peer.try_cancel_request(
-                                    subscription_id,
+                                let queued = peer.try_cancel_request(
+                                    subscription_id.clone(),
                                     Some("subscription notification buffer full".to_owned()),
                                 );
+                                if !queued && finished_lagged {
+                                    // The owner already dropped, so nobody
+                                    // remains to retry a cancellation that
+                                    // could not be queued. Drive one awaited
+                                    // cancellation (authorized by the lagged
+                                    // marker) and reclaim the markers if it
+                                    // cannot be delivered.
+                                    match tokio::runtime::Handle::try_current() {
+                                        Ok(runtime) => {
+                                            let peer = peer.clone();
+                                            runtime.spawn(async move {
+                                                let notification = CancelledNotification::new(
+                                                    CancelledNotificationParam::new(
+                                                        Some(subscription_id.clone()),
+                                                        Some(
+                                                            "subscription notification buffer full"
+                                                                .to_owned(),
+                                                        ),
+                                                    ),
+                                                );
+                                                if peer
+                                                    .send_notification_inner(
+                                                        notification.into(),
+                                                        true,
+                                                    )
+                                                    .await
+                                                    .is_err()
+                                                {
+                                                    peer.state.remove_lagged(&subscription_id);
+                                                    peer.state
+                                                        .remove_in_flight_exact(&subscription_id);
+                                                }
+                                            });
+                                        }
+                                        Err(_) => {
+                                            local_responder_pool
+                                                .remove_lagged(&subscription_id);
+                                            local_responder_pool
+                                                .remove_in_flight_exact(&subscription_id);
+                                        }
+                                    }
+                                }
                             }
                             Err(mpsc::error::TrySendError::Closed(_)) => {
                                 peer.unregister_subscription(&subscription_id);
