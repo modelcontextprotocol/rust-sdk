@@ -2866,7 +2866,32 @@ where
                                     match tokio::runtime::Handle::try_current() {
                                         Ok(runtime) => {
                                             let peer = peer.clone();
+                                            // Armed before spawning so an
+                                            // unpolled task dropped on
+                                            // runtime shutdown still
+                                            // reclaims the markers.
+                                            struct ReclaimOnDrop<R: ServiceRole> {
+                                                peer: Peer<R>,
+                                                id: RequestId,
+                                                armed: bool,
+                                            }
+                                            impl<R: ServiceRole> Drop for ReclaimOnDrop<R> {
+                                                fn drop(&mut self) {
+                                                    if self.armed {
+                                                        self.peer.state.remove_lagged(&self.id);
+                                                        self.peer
+                                                            .state
+                                                            .remove_in_flight_exact(&self.id);
+                                                    }
+                                                }
+                                            }
+                                            let guard = ReclaimOnDrop {
+                                                peer: peer.clone(),
+                                                id: subscription_id.clone(),
+                                                armed: true,
+                                            };
                                             runtime.spawn(async move {
+                                                let mut guard = guard;
                                                 let notification = CancelledNotification::new(
                                                     CancelledNotificationParam::new(
                                                         Some(subscription_id.clone()),
@@ -2888,6 +2913,7 @@ where
                                                     peer.state
                                                         .remove_in_flight_exact(&subscription_id);
                                                 }
+                                                guard.armed = false;
                                             });
                                         }
                                         Err(_) => {

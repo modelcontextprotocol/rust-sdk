@@ -710,27 +710,30 @@ fn retire_lagged_subscription(peer: &Peer<RoleClient>, id: &RequestId) {
     };
     let peer = peer.clone();
     let id = id.clone();
-    runtime.spawn(async move {
-        // If this task is dropped before completing (idle runtime
-        // shutdown), reclaim the markers instead of retaining them.
-        struct ReclaimOnDrop {
-            peer: Peer<RoleClient>,
-            id: RequestId,
-            armed: bool,
-        }
-        impl Drop for ReclaimOnDrop {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.peer.state.remove_lagged(&self.id);
-                    self.peer.state.remove_in_flight_exact(&self.id);
-                }
+    // Construct the armed reclaim guard before spawning and move it into
+    // the future: if the task is dropped before completing — including
+    // an unpolled task discarded on runtime shutdown — reclaim the
+    // markers instead of retaining them until service shutdown.
+    struct ReclaimOnDrop {
+        peer: Peer<RoleClient>,
+        id: RequestId,
+        armed: bool,
+    }
+    impl Drop for ReclaimOnDrop {
+        fn drop(&mut self) {
+            if self.armed {
+                self.peer.state.remove_lagged(&self.id);
+                self.peer.state.remove_in_flight_exact(&self.id);
             }
         }
-        let mut guard = ReclaimOnDrop {
-            peer: peer.clone(),
-            id: id.clone(),
-            armed: true,
-        };
+    }
+    let guard = ReclaimOnDrop {
+        peer: peer.clone(),
+        id: id.clone(),
+        armed: true,
+    };
+    runtime.spawn(async move {
+        let mut guard = guard;
         let notification = CancelledNotification::new(CancelledNotificationParam::new(
             Some(id.clone()),
             Some("subscription notification buffer full".to_owned()),
@@ -3069,6 +3072,43 @@ mod tests {
         }
         drop(runtime);
         assert_eq!(peer.state.lagged_state(&id), Some(true));
+    }
+
+    /// When the outbound queue is full, lagged retirement falls back to a
+    /// spawned awaited cancellation. If that runtime shuts down before
+    /// polling the task, dropping the unpolled future must still reclaim
+    /// the lagged marker instead of retaining it until service shutdown.
+    #[test]
+    fn unpolled_lagged_reclaim_task_reclaims_marker_on_runtime_drop() {
+        let (peer, _outbound) =
+            Peer::<RoleClient>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        let id = RequestId::Number(9);
+        peer.state.insert_lagged(id.clone(), false);
+        peer.state.lock_in_flight().insert(id.clone());
+        // Fill the outbound queue so the immediate cancellation cannot be
+        // queued and retirement takes the spawned fallback path.
+        let mut filler = 1000;
+        while peer.try_cancel_request(RequestId::Number(filler), None) {
+            filler += 1;
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        {
+            let _entered = runtime.enter();
+            retire_lagged_subscription(&peer, &id);
+        }
+        // The current-thread runtime never polled the fallback task;
+        // dropping it discards the unpolled future.
+        drop(runtime);
+
+        assert_eq!(
+            peer.state.lagged_state(&id),
+            None,
+            "unpolled lagged-reclaim task retained the lagged marker"
+        );
     }
 
     async fn check_subscription_cancellation(discover: bool, version: ProtocolVersion) {
