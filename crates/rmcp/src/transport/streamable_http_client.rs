@@ -1266,6 +1266,10 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
             Some(session_id.into())
         } else {
             if !self.config.allow_stateless {
+                if matches!(message, ServerJsonRpcMessage::Error(_)) {
+                    context.send_to_handler(message).await?;
+                    let _ = context.recv_from_handler().await?;
+                }
                 return Err(WorkerQuitReason::fatal(
                     StreamableHttpError::<C::Error>::MissingSessionIdInResponse,
                     "process initialize response",
@@ -1671,6 +1675,10 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                             ))?;
                         session_id = new_session_id.map(Arc::from);
                         if session_id.is_none() && !config.allow_stateless {
+                            if matches!(initialize_response, ServerJsonRpcMessage::Error(_)) {
+                                context.send_to_handler(initialize_response).await?;
+                                let _ = context.recv_from_handler().await?;
+                            }
                             return Err(WorkerQuitReason::fatal(
                                 StreamableHttpError::<C::Error>::MissingSessionIdInResponse,
                                 "process fallback initialize response",

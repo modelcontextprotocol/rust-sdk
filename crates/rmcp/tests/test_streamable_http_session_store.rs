@@ -19,7 +19,7 @@ use rmcp::{
         ClientConfig, ClientJsonRpcMessage, ErrorCode, InitializeRequestParams, InitializeResult,
         ProtocolVersion, ServerJsonRpcMessage,
     },
-    service::RequestContext,
+    service::{ClientInitializeError, RequestContext},
     transport::{
         StreamableHttpClientTransport,
         streamable_http_client::StreamableHttpClientTransportConfig,
@@ -1180,5 +1180,91 @@ async fn test_version_mismatch_initialize_does_not_persist_or_return_session_id(
 
     ct.cancel();
     server.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_client_requiring_session_preserves_initialize_jsonrpc_error() -> anyhow::Result<()> {
+    let store = Arc::new(InMemorySessionStore::new());
+    let session_manager = Arc::new(RecordingSessionManager::default());
+    let ct = CancellationToken::new();
+    let (addr, server) = spawn_handler_server(
+        RejectingInitializeHandler::default,
+        Some(store.clone()),
+        session_manager.clone(),
+        &ct,
+    );
+
+    // Legacy initialize startup with allow_stateless = false must surface JsonRpcError, not ConnectionClosed.
+    let mut legacy_cfg =
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}/mcp"));
+    legacy_cfg.allow_stateless = false;
+    let legacy_transport = StreamableHttpClientTransport::from_config(legacy_cfg);
+    match ClientConfig::default()
+        .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
+        .serve(legacy_transport)
+        .await
+    {
+        Err(ClientInitializeError::JsonRpcError(error)) => {
+            assert_eq!(error.code, ErrorCode::INVALID_REQUEST);
+            assert_eq!(error.message, "not allowed");
+        }
+        other => panic!("expected ClientInitializeError::JsonRpcError, got: {other:?}"),
+    }
+
+    // Fallback initialize (modern HTTP falling back to legacy initialize) with allow_stateless = false
+    // must also preserve the server's JSON-RPC error instead of failing on missing session ID.
+    let mut fallback_cfg =
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}/mcp"));
+    fallback_cfg.allow_stateless = false;
+    let fallback_transport = StreamableHttpClientTransport::from_config(fallback_cfg);
+    match ClientConfig::default().serve(fallback_transport).await {
+        Err(ClientInitializeError::JsonRpcError(error)) => {
+            assert_eq!(error.code, ErrorCode::INVALID_REQUEST);
+            assert_eq!(error.message, "not allowed");
+        }
+        other => panic!("expected fallback ClientInitializeError::JsonRpcError, got: {other:?}"),
+    }
+
+    assert_eq!(
+        store.len().await,
+        0,
+        "rejected client initialize must not persist any session"
+    );
+    assert!(
+        session_manager.inner.sessions.read().await.is_empty(),
+        "rejected client initialize must not leave an in-memory session behind"
+    );
+
+    ct.cancel();
+    server.await?;
+
+    // Protocol-version mismatch with allow_stateless = false must also preserve UNSUPPORTED_PROTOCOL_VERSION.
+    let ct_ver = CancellationToken::new();
+    let (addr_ver, server_ver) = spawn_handler_server(
+        ModernOnlyHandler::default,
+        Some(store.clone()),
+        Arc::new(RecordingSessionManager::default()),
+        &ct_ver,
+    );
+    let mut ver_cfg =
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{addr_ver}/mcp"));
+    ver_cfg.allow_stateless = false;
+    let ver_transport = StreamableHttpClientTransport::from_config(ver_cfg);
+    match ClientConfig::default()
+        .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
+        .serve(ver_transport)
+        .await
+    {
+        Err(ClientInitializeError::JsonRpcError(error)) => {
+            assert_eq!(error.code, ErrorCode::UNSUPPORTED_PROTOCOL_VERSION);
+        }
+        other => panic!(
+            "expected ClientInitializeError::JsonRpcError(UNSUPPORTED_PROTOCOL_VERSION), got: {other:?}"
+        ),
+    }
+
+    ct_ver.cancel();
+    server_ver.await?;
     Ok(())
 }
