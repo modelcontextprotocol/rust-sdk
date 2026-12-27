@@ -807,7 +807,14 @@ impl<T, N> PeerState<T, N> {
             None if !lagged => return,
             None => {}
         }
-        if !keep_markers {
+        if keep_markers {
+            // The owner that could retry is gone even though the queued
+            // cancellation keeps the markers for delivery: mark a lagged
+            // marker published after the guard's finish_lagged ran as
+            // finished, so a failed coalesced write reclaims the
+            // markers instead of restoring them ownerless.
+            self.finish_lagged(request_id);
+        } else {
             // Remove markers under the responses lock so a failed-cancel
             // restore rechecking lagged under the same lock either runs
             // entirely before this reclaim (markers then removed here)
@@ -5473,6 +5480,26 @@ mod request_timeout_tests {
             "lagged marker ownerless"
         );
         assert!(!peer.state.lock_in_flight().contains(&id));
+    }
+
+    #[test]
+    fn reclaim_keeping_markers_finishes_retained_lagged() {
+        let (peer, _outbound) =
+            Peer::<RoleServer>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        let id = RequestId::Number(11);
+        peer.state.lock_in_flight().insert(id.clone());
+        // Overflow published after the guard's finish_lagged ran; the
+        // queued drop retry keeps markers for delivery, but the owner
+        // is gone, so reclaim must mark the retained marker finished:
+        // a failed coalesced write then reclaims instead of restoring.
+        peer.state.insert_lagged(id.clone(), false);
+        peer.state.reclaim_closed_waiter_keeping_markers(&id, true);
+        assert_eq!(
+            peer.state.lagged_state(&id),
+            Some(true),
+            "retained lagged marker left unfinished with no owner to retire it"
+        );
+        assert!(peer.state.lock_in_flight().contains(&id));
     }
 
     #[tokio::test]
