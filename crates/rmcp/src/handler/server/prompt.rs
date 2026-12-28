@@ -400,7 +400,10 @@ impl_prompt_handler_for!(T0 T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12 T13 T14 T15);
 
 /// Extract prompt arguments from a type's JSON schema
 /// This function analyzes the schema of a type and extracts the properties
-/// as PromptArgument entries with name, description, and required status
+/// as PromptArgument entries with name, description, and required status.
+///
+/// Argument order follows the schema `properties` map, which is sorted by name
+/// unless `serde_json`'s `preserve_order` feature is enabled.
 pub fn cached_arguments_from_schema<T: schemars::JsonSchema + std::any::Any>()
 -> Option<Vec<crate::model::PromptArgument>> {
     let schema = super::common::schema_for_type::<T>();
@@ -441,5 +444,268 @@ pub fn cached_arguments_from_schema<T: schemars::JsonSchema + std::any::Any>()
         }
     } else {
         None
+    }
+}
+
+/// Extract prompt arguments from a type's JSON schema in field declaration order.
+///
+/// This is the same as [`cached_arguments_from_schema`], then reordered to match
+/// the field names `T`'s [`DeserializeOwned`] implementation reports. Serde
+/// renames are applied. Names that are not declared fields, such as properties
+/// introduced by `#[serde(flatten)]`, keep their relative schema order and
+/// follow the declared fields.
+#[doc(hidden)]
+pub fn cached_arguments_from_schema_ordered<
+    T: schemars::JsonSchema + DeserializeOwned + std::any::Any,
+>() -> Option<Vec<crate::model::PromptArgument>> {
+    cached_arguments_from_schema::<T>().map(sort_arguments_by_declared_fields::<T>)
+}
+
+/// Reorders prompt arguments to match the order in which `T` declares its fields.
+fn sort_arguments_by_declared_fields<T: DeserializeOwned>(
+    mut arguments: Vec<crate::model::PromptArgument>,
+) -> Vec<crate::model::PromptArgument> {
+    if let Some(fields) = declared_struct_fields::<T>() {
+        arguments.sort_by_key(|argument| {
+            fields
+                .iter()
+                .position(|field| *field == argument.name)
+                .unwrap_or(usize::MAX)
+        });
+    }
+    arguments
+}
+
+/// The field names `T` passes to [`serde::Deserializer::deserialize_struct`], if any.
+///
+/// Structs that deserialize through a map, including those with `#[serde(flatten)]`,
+/// do not report a field list.
+///
+/// `panic = "abort"` builds skip the probe: `catch_unwind` cannot recover a
+/// panicking `Deserialize` impl, so schema order is kept instead.
+fn declared_struct_fields<T: DeserializeOwned>() -> Option<&'static [&'static str]> {
+    #[cfg(not(panic = "unwind"))]
+    {
+        let _ = std::marker::PhantomData::<T>;
+        None
+    }
+
+    #[cfg(panic = "unwind")]
+    {
+        use serde::de::{Deserializer, Error as _, Visitor, value::Error};
+
+        struct FieldProbe<'a>(&'a mut Option<&'static [&'static str]>);
+
+        impl<'de> Deserializer<'de> for FieldProbe<'_> {
+            type Error = Error;
+
+            fn deserialize_any<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Error> {
+                Err(Error::custom("not a struct"))
+            }
+
+            fn deserialize_struct<V: Visitor<'de>>(
+                self,
+                _name: &'static str,
+                fields: &'static [&'static str],
+                _visitor: V,
+            ) -> Result<V::Value, Error> {
+                *self.0 = Some(fields);
+                Err(Error::custom("field probe"))
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map enum identifier ignored_any
+            }
+        }
+
+        let mut fields = None;
+        // User `Deserialize` impls may panic on the probe error (for example by
+        // unwrapping). Treat that like a missing field list and keep schema order.
+        let probe = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = T::deserialize(FieldProbe(&mut fields));
+        }));
+        if probe.is_err() {
+            return None;
+        }
+        fields
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use schemars::JsonSchema;
+    use serde::Deserialize;
+
+    use super::*;
+    use crate::handler::server::wrapper::Parameters;
+
+    fn argument_names(arguments: Option<Vec<crate::model::PromptArgument>>) -> Vec<String> {
+        arguments
+            .unwrap_or_default()
+            .into_iter()
+            .map(|argument| argument.name)
+            .collect()
+    }
+
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct SchemaOnlyArgs {
+        text: String,
+        target_language: String,
+        source_language: Option<String>,
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    #[allow(dead_code)]
+    struct TranslateArgs {
+        /// Text to translate
+        text: String,
+        /// Target language
+        target_language: String,
+        /// Optional source language
+        source_language: Option<String>,
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(rename_all = "camelCase")]
+    #[allow(dead_code)]
+    struct RenamedArgs {
+        zip_code: String,
+        #[serde(rename = "aaa")]
+        house_number: Option<String>,
+        country: String,
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    #[allow(dead_code)]
+    struct ExtraFields {
+        zebra: String,
+        apple: String,
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    #[allow(dead_code)]
+    struct FlattenArgs {
+        first: String,
+        #[serde(flatten)]
+        extra: ExtraFields,
+        last: Option<String>,
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    #[allow(dead_code)]
+    struct EmptyArgs {}
+
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct PanickingArgs {
+        zebra: String,
+        apple: String,
+    }
+
+    impl<'de> Deserialize<'de> for PanickingArgs {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            // FieldProbe is not real input, so this fails; unwrap turns the
+            // error into a panic that must not abort argument listing.
+            let _ = String::deserialize(deserializer).unwrap();
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn cached_arguments_from_schema_keeps_schema_property_order() {
+        // The public helper stays callable with only JsonSchema, and still
+        // reflects the schema map order rather than adding a Deserialize bound.
+        assert_eq!(
+            argument_names(cached_arguments_from_schema::<SchemaOnlyArgs>()),
+            ["source_language", "target_language", "text"]
+        );
+    }
+
+    #[test]
+    fn ordered_arguments_follow_declaration_order_and_serde_renames() {
+        assert_eq!(
+            argument_names(cached_arguments_from_schema_ordered::<TranslateArgs>()),
+            ["text", "target_language", "source_language"]
+        );
+        assert_eq!(
+            argument_names(cached_arguments_from_schema_ordered::<
+                Parameters<TranslateArgs>,
+            >()),
+            ["text", "target_language", "source_language"]
+        );
+        assert_eq!(
+            argument_names(cached_arguments_from_schema_ordered::<RenamedArgs>()),
+            ["zipCode", "aaa", "country"]
+        );
+    }
+
+    #[test]
+    fn ordered_arguments_keep_required_flags_and_descriptions() {
+        let arguments = cached_arguments_from_schema_ordered::<TranslateArgs>().unwrap();
+        assert_eq!(
+            arguments
+                .iter()
+                .map(|argument| (
+                    argument.name.as_str(),
+                    argument.required,
+                    argument.description.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("text", Some(true), Some("Text to translate")),
+                ("target_language", Some(true), Some("Target language")),
+                (
+                    "source_language",
+                    Some(false),
+                    Some("Optional source language")
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn ordered_arguments_fall_back_for_flatten_empty_and_non_struct() {
+        let flattened = argument_names(cached_arguments_from_schema_ordered::<FlattenArgs>());
+        assert_eq!(flattened.len(), 4);
+        assert!(flattened.contains(&"first".to_string()));
+        assert!(flattened.contains(&"last".to_string()));
+        assert!(flattened.contains(&"apple".to_string()));
+        assert!(flattened.contains(&"zebra".to_string()));
+        // Flattened structs deserialize as a map, so declaration order is unknown
+        // and the schema property order is preserved.
+        assert_eq!(
+            flattened,
+            argument_names(cached_arguments_from_schema::<FlattenArgs>())
+        );
+
+        assert_eq!(cached_arguments_from_schema_ordered::<EmptyArgs>(), None);
+        assert_eq!(cached_arguments_from_schema_ordered::<String>(), None);
+        assert_eq!(cached_arguments_from_schema::<String>(), None);
+    }
+
+    #[test]
+    fn ordered_arguments_keep_schema_order_when_deserialize_panics() {
+        // A custom Deserialize impl that unwraps on the probe error panics.
+        // Listing must still succeed and keep the schema property order.
+        assert_eq!(
+            argument_names(cached_arguments_from_schema_ordered::<PanickingArgs>()),
+            ["apple", "zebra"]
+        );
+        assert_eq!(
+            argument_names(cached_arguments_from_schema_ordered::<
+                Parameters<PanickingArgs>,
+            >()),
+            ["apple", "zebra"]
+        );
+        assert_eq!(
+            argument_names(cached_arguments_from_schema_ordered::<PanickingArgs>()),
+            argument_names(cached_arguments_from_schema::<PanickingArgs>())
+        );
     }
 }

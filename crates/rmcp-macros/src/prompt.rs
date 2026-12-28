@@ -93,9 +93,9 @@ pub fn prompt(attr: TokenStream, input: TokenStream) -> syn::Result<TokenStream>
         let params_ty = crate::common::find_parameters_type_impl(&fn_item);
 
         if let Some(params_ty) = params_ty {
-            // Generate arguments from the type's schema with caching
+            // Generate arguments from the type's schema, in field declaration order
             syn::parse2::<Expr>(quote! {
-                rmcp::handler::server::prompt::cached_arguments_from_schema::<#params_ty>()
+                rmcp::handler::server::prompt::cached_arguments_from_schema_ordered::<#params_ty>()
             })?
         } else {
             // No arguments
@@ -197,6 +197,10 @@ mod test {
             result_str.contains("rmcp")
                 && result_str.contains("model")
                 && result_str.contains("Prompt")
+        );
+        assert!(
+            result_str.contains("cached_arguments_from_schema_ordered"),
+            "{result_str}"
         );
 
         Ok(())

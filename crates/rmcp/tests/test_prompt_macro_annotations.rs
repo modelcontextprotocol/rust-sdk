@@ -272,3 +272,145 @@ fn test_generic_prompt_attr() {
     assert_eq!(attr.name, "generic_prompt");
     assert!(attr.arguments.is_none());
 }
+
+/// Regression cover for <https://github.com/modelcontextprotocol/rust-sdk/issues/1694>.
+/// Clients render prompt arguments in list order, so `Parameters<T>` must keep
+/// the struct's field declaration order rather than sorting names alphabetically.
+#[derive(Deserialize, JsonSchema)]
+struct TranslateArgs {
+    /// Text to translate
+    text: String,
+    /// Target language
+    target_language: String,
+    /// Optional source language
+    source_language: Option<String>,
+}
+
+#[prompt]
+async fn translate(
+    _server: &TestServer,
+    Parameters(_args): Parameters<TranslateArgs>,
+) -> Vec<PromptMessage> {
+    vec![PromptMessage::new_text(Role::User, "translate")]
+}
+
+#[test]
+fn test_prompt_arguments_keep_declaration_order() {
+    let arguments = translate_prompt_attr()
+        .arguments
+        .expect("arguments derived from Parameters<T>");
+    let names: Vec<_> = arguments
+        .iter()
+        .map(|argument| argument.name.as_str())
+        .collect();
+    assert_eq!(names, ["text", "target_language", "source_language"]);
+
+    assert_eq!(arguments[0].required, Some(true));
+    assert_eq!(
+        arguments[0].description.as_deref(),
+        Some("Text to translate")
+    );
+    assert_eq!(arguments[1].required, Some(true));
+    assert_eq!(arguments[1].description.as_deref(), Some("Target language"));
+    assert_eq!(arguments[2].required, Some(false));
+    assert_eq!(
+        arguments[2].description.as_deref(),
+        Some("Optional source language")
+    );
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct RenamedPromptArgs {
+    zip_code: String,
+    #[serde(rename = "aaa")]
+    house_number: Option<String>,
+    country: String,
+}
+
+#[prompt]
+async fn address(
+    _server: &TestServer,
+    Parameters(_args): Parameters<RenamedPromptArgs>,
+) -> Vec<PromptMessage> {
+    vec![PromptMessage::new_text(Role::User, "address")]
+}
+
+#[test]
+fn test_prompt_arguments_keep_declaration_order_with_serde_renames() {
+    let names: Vec<_> = address_prompt_attr()
+        .arguments
+        .expect("arguments derived from Parameters<T>")
+        .into_iter()
+        .map(|argument| argument.name)
+        .collect();
+    assert_eq!(names, ["zipCode", "aaa", "country"]);
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct FlattenedExtra {
+    zebra: String,
+    apple: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct FlattenedPromptArgs {
+    /// First declared field
+    first: String,
+    #[serde(flatten)]
+    extra: FlattenedExtra,
+    last: Option<String>,
+}
+
+#[prompt]
+async fn flattened(
+    _server: &TestServer,
+    Parameters(_args): Parameters<FlattenedPromptArgs>,
+) -> Vec<PromptMessage> {
+    vec![PromptMessage::new_text(Role::User, "flattened")]
+}
+
+#[test]
+fn test_prompt_arguments_include_flattened_fields() {
+    let arguments = flattened_prompt_attr()
+        .arguments
+        .expect("flattened structs still produce prompt arguments");
+    let names: Vec<_> = arguments
+        .iter()
+        .map(|argument| argument.name.as_str())
+        .collect();
+    assert_eq!(names.len(), 4);
+    assert!(names.contains(&"first"));
+    assert!(names.contains(&"last"));
+    assert!(names.contains(&"apple"));
+    assert!(names.contains(&"zebra"));
+
+    let first = arguments
+        .iter()
+        .find(|argument| argument.name == "first")
+        .unwrap();
+    assert_eq!(first.required, Some(true));
+    assert_eq!(first.description.as_deref(), Some("First declared field"));
+
+    let apple = arguments
+        .iter()
+        .find(|argument| argument.name == "apple")
+        .unwrap();
+    assert_eq!(apple.required, Some(false));
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct EmptyPromptArgs {}
+
+#[prompt]
+async fn empty_args(
+    _server: &TestServer,
+    Parameters(_args): Parameters<EmptyPromptArgs>,
+) -> Vec<PromptMessage> {
+    vec![PromptMessage::new_text(Role::User, "empty")]
+}
+
+#[test]
+fn test_prompt_with_empty_struct_has_no_arguments() {
+    assert!(empty_args_prompt_attr().arguments.is_none());
+}
