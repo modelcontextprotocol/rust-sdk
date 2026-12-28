@@ -596,6 +596,18 @@ impl PendingSubscriptionRequest {
         }
     }
 
+    /// Retire lagged markers when establishment ends without returning a
+    /// `Subscription`: no live handle remains to retry the best-effort
+    /// cancellation queued on overflow, which may have been dropped or may
+    /// still fail.
+    fn retire_lagged(&self) {
+        if let Some(handle) = self.handle.as_ref()
+            && handle.peer.state.lagged_state(&handle.id).is_some()
+        {
+            retire_lagged_subscription(&handle.peer, &handle.id);
+        }
+    }
+
     fn disarm(&mut self) {
         self.handle.take();
     }
@@ -609,14 +621,25 @@ impl PendingSubscriptionRequest {
 
 impl Drop for PendingSubscriptionRequest {
     fn drop(&mut self) {
-        let Some(handle) = self.handle.take() else {
+        let Some(mut handle) = self.handle.take() else {
             return;
         };
+        // Close the receiver before queueing any cancellation, so a
+        // fast-failing write reclaims the markers instead of restoring
+        // them for an establishment owner that no longer exists.
+        handle.rx.close();
         handle.peer.unregister_subscription(&handle.id);
-        handle.peer.try_cancel_request(
-            handle.id,
-            Some("subscription establishment cancelled".to_owned()),
-        );
+        if handle.peer.state.lagged_state(&handle.id).is_some() {
+            // Overflow already removed the responder and no `Subscription`
+            // will be returned to retry its cancellation, so retire the
+            // lagged markers instead of only trying a best-effort cancel.
+            retire_lagged_subscription(&handle.peer, &handle.id);
+        } else {
+            handle.peer.try_cancel_request(
+                handle.id,
+                Some("subscription establishment cancelled".to_owned()),
+            );
+        }
     }
 }
 
@@ -651,6 +674,90 @@ impl Drop for AbandonedRequestGuard<'_> {
         self.peer
             .try_cancel_request(id, Some(Self::REASON.to_owned()));
     }
+}
+
+/// Retire a lagged subscription whose consumer finished or dropped it: no
+/// live handle remains to retry the best-effort cancellation queued on
+/// overflow, which may have been dropped or may still fail. Drive one
+/// awaited cancellation (coalesced onto any pending write) so the lagged
+/// markers are delivered or reclaimed instead of retained until shutdown.
+/// The cancellation is queued through the runtime-independent outbound
+/// channel first; only a full queue falls back to a spawned awaited
+/// cancellation on the consumer's runtime.
+fn retire_lagged_subscription(peer: &Peer<RoleClient>, id: &RequestId) {
+    {
+        // Finish and retire the in-flight marker under the responses
+        // lock, serializing with failed-cancel restoration: a handler
+        // that already read `Some(false)` reinserts the ID under the
+        // same lock, so it either runs entirely before this section
+        // (the restored ID is removed here) or entirely after (it
+        // sees the finished marker and reclaims instead of restoring).
+        // Without the lock, the queue-full no-runtime path below could
+        // remove both markers inside restoration and leave its cached
+        // restore as an orphan in-flight ID.
+        let _responses = peer.state.lock();
+        if !peer.state.finish_lagged(id) {
+            return;
+        }
+        peer.state.remove_in_flight_exact(id);
+    }
+    // Queue a best-effort cancellation first through the
+    // runtime-independent outbound channel while the finished lagged
+    // marker authorizes it: the consumer may be dropping on a plain
+    // thread or under an entered-but-idle runtime whose spawned tasks
+    // are never polled, while the service still runs elsewhere. The
+    // write outcome removes the markers (a failure reclaims them
+    // because the marker is finished).
+    if peer.try_cancel_request(
+        id.clone(),
+        Some("subscription notification buffer full".to_owned()),
+    ) {
+        return;
+    }
+    // The outbound queue is full: drive one awaited cancellation so it
+    // is queued once space frees, coalesced onto any pending write.
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        peer.state.remove_lagged_markers(id);
+        return;
+    };
+    let peer = peer.clone();
+    let id = id.clone();
+    // Construct the armed reclaim guard before spawning and move it into
+    // the future: if the task is dropped before completing — including
+    // an unpolled task discarded on runtime shutdown — reclaim the
+    // markers instead of retaining them until service shutdown.
+    struct ReclaimOnDrop {
+        peer: Peer<RoleClient>,
+        id: RequestId,
+        armed: bool,
+    }
+    impl Drop for ReclaimOnDrop {
+        fn drop(&mut self) {
+            if self.armed {
+                self.peer.state.remove_lagged_markers(&self.id);
+            }
+        }
+    }
+    let guard = ReclaimOnDrop {
+        peer: peer.clone(),
+        id: id.clone(),
+        armed: true,
+    };
+    runtime.spawn(async move {
+        let mut guard = guard;
+        let notification = CancelledNotification::new(CancelledNotificationParam::new(
+            Some(id.clone()),
+            Some("subscription notification buffer full".to_owned()),
+        ));
+        if peer
+            .send_notification_inner(notification.into(), true)
+            .await
+            .is_err()
+        {
+            peer.state.remove_lagged_markers(&id);
+        }
+        guard.armed = false;
+    });
 }
 
 impl Subscription {
@@ -749,6 +856,9 @@ impl Subscription {
     fn finish(&mut self, end: SubscriptionEnd) {
         if let Some(request) = self.request.take() {
             request.peer.unregister_subscription(&self.id);
+            if matches!(end, SubscriptionEnd::Lagged { .. }) {
+                retire_lagged_subscription(&request.peer, &self.id);
+            }
         }
         self.end = Some(end);
     }
@@ -828,14 +938,25 @@ impl Subscription {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        let Some(request) = self.request.take() else {
+        let Some(mut request) = self.request.take() else {
             return;
         };
+        // Close first so an overflow racing this drop records the lagged
+        // subscription as already finished instead of awaiting a retry
+        // from a handle that no longer exists. Closing the response
+        // receiver before queueing the cancellation likewise keeps a
+        // fast-failing write from restoring tracking for a dead owner.
+        self.notifications.close();
+        request.rx.close();
         request.peer.unregister_subscription(&self.id);
-        request.peer.try_cancel_request(
-            self.id.clone(),
-            Some("subscription handle dropped".to_owned()),
-        );
+        if request.peer.state.lagged_state(&self.id).is_some() {
+            retire_lagged_subscription(&request.peer, &self.id);
+        } else {
+            request.peer.try_cancel_request(
+                self.id.clone(),
+                Some("subscription handle dropped".to_owned()),
+            );
+        }
     }
 }
 
@@ -1538,11 +1659,16 @@ impl Peer<RoleClient> {
         let request = ClientRequest::SubscriptionsListenRequest(SubscriptionsListenRequest::new(
             SubscriptionsListenRequestParams::new(notifications.clone()),
         ));
-        let (handle, mut subscription_notifications) = self
+        let (handle, subscription_notifications) = self
             .send_subscription_request(request, PeerRequestOptions::no_options(), channel_capacity)
             .await?;
         let id = handle.id.clone();
         let mut pending = PendingSubscriptionRequest::new(handle);
+        // Declared after `pending` so abandoning this future closes the
+        // notification receiver first: an overflow racing the drop then
+        // records the lagged subscription as already finished, and the
+        // guard's drop retires its markers.
+        let mut subscription_notifications = subscription_notifications;
 
         tokio::select! {
             biased;
@@ -1579,6 +1705,9 @@ impl Peer<RoleClient> {
             }
             response = pending.recv() => {
                 pending.unregister(&id);
+                // A lagged error ends establishment without a
+                // `Subscription` to retry the overflow cancellation.
+                pending.retire_lagged();
                 pending.disarm();
                 let Some(response) = response else {
                     return Err(ServiceError::TransportClosed);
@@ -1695,6 +1824,10 @@ impl Peer<RoleClient> {
         let handle = self
             .send_request_with_option(request, PeerRequestOptions::no_options())
             .await?;
+        // The awaited future is created after the guard, so abandoning
+        // this future drops the response receiver before the guard
+        // queues its cancellation: a fast-failing write then reclaims
+        // the tracking instead of restoring it for a dead owner.
         let mut guard = AbandonedRequestGuard::new(self, handle.id.clone());
         let result = handle.await_response().await;
         guard.disarm();
@@ -2837,6 +2970,199 @@ mod tests {
                 }
             })
             .await;
+    }
+
+    /// Abandoning `listen_with_capacity` after its buffer overflowed but
+    /// before it returned a `Subscription` must retire the lagged markers:
+    /// no handle remains to retry a best-effort cancellation that could not
+    /// be queued or delivered.
+    #[tokio::test]
+    async fn dropped_pending_subscription_retires_lagged_markers() {
+        use crate::model::PingRequest;
+
+        let (peer, _outbound) =
+            Peer::<RoleClient>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        let handle = peer
+            .send_cancellable_request(
+                PingRequest {
+                    method: Default::default(),
+                    extensions: Default::default(),
+                }
+                .into(),
+                PeerRequestOptions::no_options(),
+            )
+            .await
+            .unwrap();
+        let id = handle.id.clone();
+        // Simulate overflow before acknowledgment: the waiter was notified
+        // and removed, the lagged marker is unfinished, and the in-flight
+        // marker remains because both cancellations hit a full queue.
+        peer.state.insert_lagged(id.clone(), false);
+        peer.state.lock_in_flight().insert(id.clone());
+
+        drop(PendingSubscriptionRequest::new(handle));
+
+        assert_eq!(
+            peer.state.lagged_state(&id),
+            Some(true),
+            "dropped establishment guard left the lagged subscription unfinished"
+        );
+        assert!(
+            !peer.state.lock_in_flight().contains(&id),
+            "dropped establishment guard retained in-flight tracking"
+        );
+    }
+
+    /// A lagged subscription dropped on a plain thread (no current Tokio
+    /// runtime) must still queue its cancellation through the peer's
+    /// outbound channel while the lagged marker authorizes it, instead of
+    /// clearing the markers without attempting a notification.
+    #[test]
+    fn lagged_drop_without_runtime_queues_cancellation() {
+        let (peer, mut outbound) =
+            Peer::<RoleClient>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        let id = RequestId::Number(7);
+        peer.state.insert_lagged(id.clone(), false);
+        peer.state.lock_in_flight().insert(id.clone());
+
+        let peer_for_thread = peer.clone();
+        let id_for_thread = id.clone();
+        std::thread::spawn(move || {
+            retire_lagged_subscription(&peer_for_thread, &id_for_thread);
+        })
+        .join()
+        .unwrap();
+
+        assert!(
+            matches!(
+                outbound.try_recv(),
+                Ok(PeerSinkMessage::Notification {
+                    only_if_in_flight: true,
+                    ..
+                })
+            ),
+            "lagged drop without a runtime did not queue a cancellation"
+        );
+        assert_eq!(
+            peer.state.lagged_state(&id),
+            Some(true),
+            "queued lagged cancellation lost its authorizing marker"
+        );
+    }
+
+    /// A lagged subscription dropped under an entered but idle
+    /// current-thread runtime must queue its cancellation immediately
+    /// through the runtime-independent outbound channel, not spawn a
+    /// cleanup future the idle runtime may never poll.
+    #[test]
+    fn lagged_drop_under_idle_runtime_queues_cancellation() {
+        let (peer, mut outbound) =
+            Peer::<RoleClient>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        let id = RequestId::Number(8);
+        peer.state.insert_lagged(id.clone(), false);
+        peer.state.lock_in_flight().insert(id.clone());
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        {
+            let _entered = runtime.enter();
+            retire_lagged_subscription(&peer, &id);
+            assert!(
+                matches!(
+                    outbound.try_recv(),
+                    Ok(PeerSinkMessage::Notification {
+                        only_if_in_flight: true,
+                        ..
+                    })
+                ),
+                "lagged drop under an idle runtime did not queue a cancellation"
+            );
+        }
+        drop(runtime);
+        assert_eq!(peer.state.lagged_state(&id), Some(true));
+    }
+
+    /// When the outbound queue is full, lagged retirement falls back to a
+    /// spawned awaited cancellation. If that runtime shuts down before
+    /// polling the task, dropping the unpolled future must still reclaim
+    /// the lagged marker instead of retaining it until service shutdown.
+    #[test]
+    fn unpolled_lagged_reclaim_task_reclaims_marker_on_runtime_drop() {
+        let (peer, _outbound) =
+            Peer::<RoleClient>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        let id = RequestId::Number(9);
+        peer.state.insert_lagged(id.clone(), false);
+        peer.state.lock_in_flight().insert(id.clone());
+        // Fill the outbound queue so the immediate cancellation cannot be
+        // queued and retirement takes the spawned fallback path.
+        let mut filler = 1000;
+        while peer.try_cancel_request(RequestId::Number(filler), None) {
+            filler += 1;
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        {
+            let _entered = runtime.enter();
+            retire_lagged_subscription(&peer, &id);
+        }
+        // The current-thread runtime never polled the fallback task;
+        // dropping it discards the unpolled future.
+        drop(runtime);
+
+        assert_eq!(
+            peer.state.lagged_state(&id),
+            None,
+            "unpolled lagged-reclaim task retained the lagged marker"
+        );
+    }
+
+    /// No-runtime lagged retirement with a full outbound queue must
+    /// serialize its marker removal with failed-cancel restoration
+    /// under the responses lock: a failure handler that already read
+    /// `Some(false)` reinserts the in-flight ID under that lock, and
+    /// retirement running inside the same window would leave the
+    /// restored ID orphaned with no lagged marker and no owner.
+    #[test]
+    fn no_runtime_lagged_retirement_serializes_with_failure_restore() {
+        let (peer, _outbound) =
+            Peer::<RoleClient>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        let id = RequestId::Number(10);
+        peer.state.insert_lagged(id.clone(), false);
+        peer.state.lock_in_flight().insert(id.clone());
+        // Fill the outbound queue so retirement cannot queue a
+        // cancellation and takes the no-runtime removal path.
+        let mut filler = 1000;
+        while peer.try_cancel_request(RequestId::Number(filler), None) {
+            filler += 1;
+        }
+        // Hold the responses lock as a failure handler mid-restore:
+        // it has read `Some(false)` and is about to reinsert the ID.
+        let responses = peer.state.lock();
+        assert_eq!(peer.state.lagged_state(&id), Some(false));
+        let peer_for_thread = peer.clone();
+        let id_for_thread = id.clone();
+        let retire = std::thread::spawn(move || {
+            retire_lagged_subscription(&peer_for_thread, &id_for_thread);
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        // The handler restores tracking, then releases the lock.
+        peer.state.lock_in_flight().insert(id.clone());
+        drop(responses);
+        retire.join().unwrap();
+        assert_eq!(
+            peer.state.lagged_state(&id),
+            None,
+            "no-runtime lagged retirement retained the lagged marker"
+        );
+        assert!(
+            !peer.state.lock_in_flight().contains(&id),
+            "failure restore left an orphan in-flight ID after lagged retirement"
+        );
     }
 
     async fn check_subscription_cancellation(discover: bool, version: ProtocolVersion) {
