@@ -11,9 +11,9 @@
 
 </div>
 
-Procedural macros for the [RMCP](../rmcp) SDK. Most users should depend on `rmcp` with the `macros` feature (enabled by default) rather than using this crate directly.
+Procedural macros for the [RMCP](https://docs.rs/rmcp) SDK. Most users should depend on `rmcp` with the `macros` feature (enabled by default) rather than using this crate directly.
 
-For **getting started** and **full MCP feature documentation**, see the [main README](../../README.md).
+For **getting started** and **full MCP feature documentation**, see the [main README](https://github.com/modelcontextprotocol/rust-sdk/blob/main/README.md).
 
 ## Available Macros
 
@@ -76,4 +76,4 @@ See the [full documentation](https://docs.rs/rmcp-macros) for detailed usage of 
 
 ## License
 
-This project is licensed under the terms specified in the repository's [LICENSE](../../LICENSE) file.
+This project is licensed under the terms specified in the repository's [LICENSE](https://github.com/modelcontextprotocol/rust-sdk/blob/main/LICENSE) file.
