@@ -203,6 +203,16 @@ where
     SseStream::from_bytes_stream(stream).boxed()
 }
 
+/// Exposes [`bounded_sse_stream`] to the fuzz targets.
+#[cfg(fuzzing)]
+pub fn fuzz_bounded_sse_stream<S, E>(stream: S, max_event_size: usize) -> BoxedSseResponse
+where
+    S: Stream<Item = Result<Bytes, E>> + Send + 'static,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    bounded_sse_stream(stream, max_event_size)
+}
+
 fn is_event_too_large_error(error: &SseError) -> bool {
     matches!(
         error,
