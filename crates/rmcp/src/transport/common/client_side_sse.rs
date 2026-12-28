@@ -144,6 +144,7 @@ pin_project_lite::pin_project! {
         limiter: SseEventSizeLimiter,
         normalizer: SseLineNormalizer,
         failed: bool,
+        pending_error: Option<BoundedSseStreamError>,
     }
 }
 
@@ -160,7 +161,7 @@ where
     ) -> Poll<Option<Self::Item>> {
         let mut this = self.project();
         if *this.failed {
-            return Poll::Ready(None);
+            return Poll::Ready(this.pending_error.take().map(Err));
         }
 
         match ready!(this.inner.as_mut().poll_next(cx)) {
@@ -170,13 +171,13 @@ where
                     this.normalizer.push_line(line, &mut output);
                 });
                 if result.is_err() {
+                    // Deliver the events that precede the oversized one before failing.
                     *this.failed = true;
-                    Poll::Ready(Some(Err(BoundedSseStreamError::EventTooLarge {
+                    *this.pending_error = Some(BoundedSseStreamError::EventTooLarge {
                         max_size: this.limiter.max_size,
-                    })))
-                } else {
-                    Poll::Ready(Some(Ok(Bytes::from(output))))
+                    });
                 }
+                Poll::Ready(Some(Ok(Bytes::from(output))))
             }
             Some(Err(error)) => {
                 *this.failed = true;
@@ -197,6 +198,7 @@ where
         limiter: SseEventSizeLimiter::new(max_event_size),
         normalizer: SseLineNormalizer::default(),
         failed: false,
+        pending_error: None,
     };
     SseStream::from_bytes_stream(stream).boxed()
 }
@@ -824,6 +826,22 @@ mod tests {
             }
         }
         assert!(found_error, "expected oversize error");
+    }
+
+    #[tokio::test]
+    async fn bounded_sse_stream_yields_events_before_oversize_in_same_chunk() {
+        let source = futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+            b"data: one\n\ndata: two\n\ndata: this event is too large\n\n",
+        ))]);
+        let mut stream = bounded_sse_stream(source, 16);
+
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(first.data.as_deref(), Some("one"));
+        let second = stream.next().await.unwrap().unwrap();
+        assert_eq!(second.data.as_deref(), Some("two"));
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert!(is_event_too_large_error(&error));
+        assert!(stream.next().await.is_none());
     }
 
     #[tokio::test]
