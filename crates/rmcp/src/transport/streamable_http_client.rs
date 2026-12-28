@@ -346,6 +346,15 @@ impl StreamableHttpPostResponse {
             Self::Sse(mut stream, session_id) => {
                 while let Some(event) = stream.next().await {
                     let event = event?;
+                    // Only blank/`message` events carry JSON-RPC payloads; skip
+                    // named control events such as `ping` sent before the response.
+                    if !matches!(event.event.as_deref(), None | Some("") | Some("message")) {
+                        debug!(
+                            event = ?event.event,
+                            "skipping non-message sse event before initialize response"
+                        );
+                        continue;
+                    }
                     let payload = event.data.unwrap_or_default();
                     if payload.trim().is_empty() {
                         continue;
