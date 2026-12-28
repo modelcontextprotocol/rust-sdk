@@ -109,8 +109,7 @@ impl McpOAuthStore {
     }
 
     // Keep an authorization request until the user answers the consent form.
-    // The id is the only thing the form carries, so it can be used once and
-    // cannot be guessed or forged from another site.
+    // The form carries only the request id, which works once.
     async fn create_pending_approval(&self, pending: PendingApproval) -> String {
         let request_id = generate_random_string(32);
         self.pending_approvals
@@ -564,10 +563,11 @@ async fn oauth_token(
 
     // Confidential clients may authenticate with HTTP Basic instead of sending
     // `client_id` in the body (RFC 6749 §2.3.1).
-    let client_id = if token_req.client_id.is_empty() {
-        basic_client_id.unwrap_or_else(|| "mcp-client".to_string())
-    } else {
-        token_req.client_id.clone()
+    // A public client has to send `client_id` (RFC 6749 section 4.1.3).
+    let client_id = match (token_req.client_id.is_empty(), basic_client_id) {
+        (false, _) => token_req.client_id.clone(),
+        (true, Some(basic_client_id)) => basic_client_id,
+        (true, None) => return oauth_error("invalid_request", "client_id is required"),
     };
 
     // Only look up the client here. A wrong redirect URI is checked below
@@ -1262,5 +1262,31 @@ mod tests {
         let second = approve(request_id).await.into_response();
         assert_eq!(second.status(), StatusCode::BAD_REQUEST);
         assert!(second.headers().get(header::LOCATION).is_none());
+    }
+
+    #[tokio::test]
+    async fn token_request_needs_a_client_id() {
+        let store = Arc::new(McpOAuthStore::new());
+        let code = issue_code(&store).await;
+        let attempt = redeem_with(&store, &code, "", Some(REDIRECT), Some(VERIFIER)).await;
+        assert_eq!(attempt, (StatusCode::BAD_REQUEST, "invalid_request".into()));
+        // a client that authenticates with HTTP Basic does not repeat the id
+        let body = serde_urlencoded::to_string([
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", REDIRECT),
+            ("code_verifier", VERIFIER),
+        ])
+        .unwrap();
+        let request = Request::builder()
+            .method("POST")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::AUTHORIZATION, "Basic bWNwLWNsaWVudDpzZWNyZXQ=")
+            .body(Body::from(body))
+            .unwrap();
+        let response = oauth_token(State(store.clone()), request)
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 }

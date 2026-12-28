@@ -3,9 +3,10 @@
 //! This example is for learning and local testing only. It is not meant to run
 //! as a real authorization server. The login is a single fixed user and
 //! password, shown on the login page. Everything is kept in memory, there are
-//! no refresh tokens, the `resource` parameter (RFC 8707) is ignored, and the client metadata document is fetched without a
-//! timeout, size limit or block on private addresses. Read it to see how a
-//! client metadata document is used, then use a maintained OAuth server.
+//! no refresh tokens, the `resource` parameter (RFC 8707) is ignored, and the
+//! client metadata document is fetched without a timeout, size limit or block
+//! on private addresses. Read it to see how a client metadata document is
+//! used, then use a maintained OAuth server.
 //!
 //! It does check what an authorization code flow needs: the redirect URI
 //! against the client metadata, PKCE (`S256`), and a code that works once and
@@ -290,15 +291,6 @@ fn bearer_token(authorization: &str) -> Option<&str> {
     let (scheme, token) = authorization.split_once(' ')?;
     let token = token.trim_start();
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
-}
-
-/// Require a bearer token on every route of `router`. `route_layer` keeps the
-/// check off unmatched paths, which should 404 instead of 401.
-fn protect<S>(router: Router<S>, state: AppState) -> Router<S>
-where
-    S: Clone + Send + Sync + 'static,
-{
-    router.route_layer(middleware::from_fn_with_state(state, require_token))
 }
 
 /// Require a bearer token that this server issued and that has not expired.
@@ -667,11 +659,11 @@ fn build_app(state: AppState) -> Router {
             StreamableHttpServerConfig::default(),
         );
 
-    // `/mcp` needs a bearer token.
-    let protected_mcp_router = protect(
-        Router::new().route_service("/mcp", mcp_service),
-        state.clone(),
-    );
+    // `/mcp` needs a bearer token. `route_layer` keeps the check off unmatched
+    // paths, which should 404 instead of 401.
+    let protected_mcp_router = Router::new()
+        .route_service("/mcp", mcp_service)
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
 
     let cors_layer = CorsLayer::new()
         .allow_origin(Any)
