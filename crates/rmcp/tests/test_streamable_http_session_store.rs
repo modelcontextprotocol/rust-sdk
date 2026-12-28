@@ -621,3 +621,263 @@ async fn test_delete_answers_500_when_the_store_load_fails() -> anyhow::Result<(
     server.await?;
     Ok(())
 }
+
+/// Wrapper around [`LocalSessionManager`] that pauses `initialize_session`
+/// after `restore_session` inserts the handle into `sessions`, exposing the
+/// window before the replayed `initialize` handshake completes.
+struct PauseInitSessionManager {
+    inner: Arc<LocalSessionManager>,
+    init_entered: tokio::sync::Notify,
+    release_init: tokio::sync::Notify,
+    second_has_session: tokio::sync::Notify,
+    has_session_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl rmcp::transport::streamable_http_server::session::SessionManager for PauseInitSessionManager {
+    type Error = <LocalSessionManager as rmcp::transport::streamable_http_server::session::SessionManager>::Error;
+    type Transport = <LocalSessionManager as rmcp::transport::streamable_http_server::session::SessionManager>::Transport;
+
+    fn create_session(
+        &self,
+    ) -> impl std::future::Future<
+        Output = Result<
+            (
+                rmcp::transport::streamable_http_server::SessionId,
+                Self::Transport,
+            ),
+            Self::Error,
+        >,
+    > + Send {
+        self.inner.create_session()
+    }
+
+    fn initialize_session(
+        &self,
+        id: &rmcp::transport::streamable_http_server::SessionId,
+        message: rmcp::model::ClientJsonRpcMessage,
+    ) -> impl std::future::Future<Output = Result<rmcp::model::ServerJsonRpcMessage, Self::Error>> + Send
+    {
+        let inner = self.inner.clone();
+        let id = id.clone();
+        async move {
+            self.init_entered.notify_one();
+            self.release_init.notified().await;
+            inner.initialize_session(&id, message).await
+        }
+    }
+
+    fn has_session(
+        &self,
+        id: &rmcp::transport::streamable_http_server::SessionId,
+    ) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send {
+        let inner = self.inner.clone();
+        let id = id.clone();
+        let call = self
+            .has_session_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async move {
+            let exists = inner.has_session(&id).await?;
+            if call >= 1 && exists {
+                self.second_has_session.notify_one();
+            }
+            Ok(exists)
+        }
+    }
+
+    fn close_session(
+        &self,
+        id: &rmcp::transport::streamable_http_server::SessionId,
+    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
+        self.inner.close_session(id)
+    }
+
+    fn create_stream(
+        &self,
+        id: &rmcp::transport::streamable_http_server::SessionId,
+        message: rmcp::model::ClientJsonRpcMessage,
+    ) -> impl std::future::Future<
+        Output = Result<
+            impl futures::Stream<
+                Item = rmcp::transport::streamable_http_server::session::ServerSseMessage,
+            > + Send
+            + Sync
+            + 'static,
+            Self::Error,
+        >,
+    > + Send {
+        self.inner.create_stream(id, message)
+    }
+
+    fn create_standalone_stream(
+        &self,
+        id: &rmcp::transport::streamable_http_server::SessionId,
+    ) -> impl std::future::Future<
+        Output = Result<
+            impl futures::Stream<
+                Item = rmcp::transport::streamable_http_server::session::ServerSseMessage,
+            > + Send
+            + Sync
+            + 'static,
+            Self::Error,
+        >,
+    > + Send {
+        self.inner.create_standalone_stream(id)
+    }
+
+    fn resume(
+        &self,
+        id: &rmcp::transport::streamable_http_server::SessionId,
+        last_event_id: String,
+    ) -> impl std::future::Future<
+        Output = Result<
+            impl futures::Stream<
+                Item = rmcp::transport::streamable_http_server::session::ServerSseMessage,
+            > + Send
+            + Sync
+            + 'static,
+            Self::Error,
+        >,
+    > + Send {
+        self.inner.resume(id, last_event_id)
+    }
+
+    fn accept_message(
+        &self,
+        id: &rmcp::transport::streamable_http_server::SessionId,
+        message: rmcp::model::ClientJsonRpcMessage,
+    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
+        self.inner.accept_message(id, message)
+    }
+
+    fn restore_session(
+        &self,
+        id: rmcp::transport::streamable_http_server::SessionId,
+    ) -> impl std::future::Future<
+        Output = Result<
+            rmcp::transport::streamable_http_server::session::RestoreOutcome<Self::Transport>,
+            Self::Error,
+        >,
+    > + Send {
+        self.inner.restore_session(id)
+    }
+
+    fn is_session_gone(&self, error: &Self::Error) -> bool {
+        self.inner.is_session_gone(error)
+    }
+}
+
+#[tokio::test]
+async fn test_concurrent_request_waits_for_in_flight_session_restore() -> anyhow::Result<()> {
+    let http = reqwest::Client::new();
+    let store: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
+
+    let ct_a = CancellationToken::new();
+    let (addr_a, srv_a) = spawn_server(
+        Some(store.clone()),
+        Arc::new(LocalSessionManager::default()),
+        &ct_a,
+    );
+    let init_resp = http
+        .post(format!("http://{addr_a}/mcp"))
+        .header("accept", "application/json, text/event-stream")
+        .header("content-type", "application/json")
+        .body(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#)
+        .send()
+        .await?;
+    assert_eq!(init_resp.status(), 200);
+    let session_id = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .expect("session ID header must be present")
+        .to_str()?
+        .to_owned();
+    let _ = init_resp.bytes().await?;
+    ct_a.cancel();
+    srv_a.await?;
+
+    let manager_b = Arc::new(PauseInitSessionManager {
+        inner: Arc::new(LocalSessionManager::default()),
+        init_entered: tokio::sync::Notify::new(),
+        release_init: tokio::sync::Notify::new(),
+        second_has_session: tokio::sync::Notify::new(),
+        has_session_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let ct_b = CancellationToken::new();
+    let svc_b = StreamableHttpService::new(|| Ok(Calculator::new()), manager_b.clone(), {
+        let mut cfg = StreamableHttpServerConfig::default();
+        cfg.legacy_session_mode = true;
+        cfg.sse_keep_alive = None;
+        cfg.cancellation_token = ct_b.child_token();
+        cfg.session_store = Some(store);
+        cfg
+    });
+    let router_b = axum::Router::new().route_service("/mcp", svc_b);
+    let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr_b = listener_b.local_addr()?;
+    let srv_b = tokio::spawn({
+        let ct = ct_b.clone();
+        async move {
+            let _ = axum::serve(listener_b, router_b)
+                .with_graceful_shutdown(async move { ct.cancelled_owned().await })
+                .await;
+        }
+    });
+
+    let req_a = {
+        let http = http.clone();
+        let session_id = session_id.clone();
+        tokio::spawn(async move {
+            http.post(format!("http://{addr_b}/mcp"))
+                .header("accept", "application/json, text/event-stream")
+                .header("content-type", "application/json")
+                .header("mcp-session-id", &session_id)
+                .header("mcp-protocol-version", "2025-06-18")
+                .body(r#"{"jsonrpc":"2.0","id":2,"method":"ping","params":{}}"#)
+                .send()
+                .await
+        })
+    };
+
+    manager_b.init_entered.notified().await;
+
+    let req_b = {
+        let http = http.clone();
+        let session_id = session_id.clone();
+        tokio::spawn(async move {
+            http.post(format!("http://{addr_b}/mcp"))
+                .header("accept", "application/json, text/event-stream")
+                .header("content-type", "application/json")
+                .header("mcp-session-id", &session_id)
+                .header("mcp-protocol-version", "2025-06-18")
+                .body(r#"{"jsonrpc":"2.0","id":3,"method":"ping","params":{}}"#)
+                .send()
+                .await
+        })
+    };
+
+    manager_b.second_has_session.notified().await;
+    // Yield so Request B advances past `has_session` into `create_stream` on
+    // the buggy base, or blocks in `wait_for_restoring_session` with the fix.
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !req_b.is_finished(),
+        "request B must wait for the in-flight restore before returning"
+    );
+    manager_b.release_init.notify_one();
+
+    let resp_a = tokio::time::timeout(std::time::Duration::from_secs(5), req_a).await???;
+    let resp_b = tokio::time::timeout(std::time::Duration::from_secs(5), req_b).await???;
+    let status_a = resp_a.status();
+    let body_a = resp_a.text().await?;
+    let status_b = resp_b.status();
+    let body_b = resp_b.text().await?;
+
+    assert_eq!(status_a, 200, "request A failed: {body_a}");
+    assert_eq!(status_b, 200, "request B failed: {body_b}");
+
+    ct_b.cancel();
+    srv_b.await?;
+    Ok(())
+}
