@@ -2,10 +2,10 @@
 //!
 //! This example is for learning and local testing only. It is not meant to run
 //! as a real authorization server. It keeps everything in memory, does not
-//! check client secrets, does not enforce access token expiry, and has no
-//! refresh grant (it returns a refresh token value but rejects the refresh
-//! grant). Read it to see how the pieces fit, then use a maintained OAuth
-//! server.
+//! check client secrets, does not enforce access token expiry, ignores the
+//! `resource` parameter (RFC 8707), and has no refresh grant (it returns a
+//! refresh token value but rejects the refresh grant). Read it to see how the
+//! pieces fit, then use a maintained OAuth server.
 //!
 //! It does check what an authorization code flow needs: the client and
 //! redirect URI, PKCE (`S256`), and a code that works once, for ten minutes, and
@@ -568,11 +568,11 @@ async fn oauth_token(
         token_req.client_id.clone()
     };
 
-    // validate client
-    match state
-        .validate_client(&client_id, &token_req.redirect_uri)
-        .await
-    {
+    // Only look up the client here. A wrong redirect URI is checked below
+    // against the stored request, so it spends the code and returns
+    // `invalid_grant` (RFC 6749 section 5.2).
+    let client = state.clients.read().await.get(&client_id).cloned();
+    match client {
         Some(_) => {
             let session_id = token_req.code.replacen("mcp-code-", "", 1);
 
@@ -590,9 +590,14 @@ async fn oauth_token(
                 return oauth_error("invalid_grant", "authorization code expired");
             }
 
-            // The code must be redeemed by the client it was issued to, with
-            // the redirect URI of the authorization request.
-            if session.client_id != client_id || session.redirect_uri != token_req.redirect_uri {
+            // The code must be redeemed by the client it was issued to. OAuth
+            // 2.1 clients do not send a redirect URI here, but one that is
+            // sent must match the authorization request. An empty value counts
+            // as not sent (RFC 6749 section 3.2).
+            if session.client_id != client_id
+                || (!token_req.redirect_uri.is_empty()
+                    && session.redirect_uri != token_req.redirect_uri)
+            {
                 info!("authorization code used by another client or redirect uri");
                 return oauth_error(
                     "invalid_grant",
@@ -640,15 +645,12 @@ async fn oauth_token(
             }
         }
         None => {
-            info!(
-                "invalid client id or redirect uri: {} / {}",
-                client_id, token_req.redirect_uri
-            );
+            info!("unknown client id: {}", client_id);
             (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
                     "error": "invalid_client",
-                    "error_description": "invalid client id or redirect uri"
+                    "error_description": "unknown client id"
                 })),
             )
                 .into_response()
@@ -1027,13 +1029,28 @@ mod tests {
         client_id: &str,
         verifier: Option<&str>,
     ) -> StatusCode {
-        let mut body = serde_urlencoded::to_string([
+        redeem_with(store, code, client_id, Some(REDIRECT), verifier)
+            .await
+            .0
+    }
+
+    // Returns the status and the `error` field of the response body.
+    async fn redeem_with(
+        store: &Arc<McpOAuthStore>,
+        code: &str,
+        client_id: &str,
+        redirect_uri: Option<&str>,
+        verifier: Option<&str>,
+    ) -> (StatusCode, String) {
+        let mut fields = vec![
             ("grant_type", "authorization_code"),
             ("code", code),
             ("client_id", client_id),
-            ("redirect_uri", REDIRECT),
-        ])
-        .unwrap();
+        ];
+        if let Some(redirect_uri) = redirect_uri {
+            fields.push(("redirect_uri", redirect_uri));
+        }
+        let mut body = serde_urlencoded::to_string(fields).unwrap();
         if let Some(verifier) = verifier {
             body.push_str(&format!("&code_verifier={verifier}"));
         }
@@ -1042,10 +1059,16 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(Body::from(body))
             .unwrap();
-        oauth_token(State(store.clone()), request)
+        let response = oauth_token(State(store.clone()), request)
             .await
-            .into_response()
-            .status()
+            .into_response();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let error = json["error"].as_str().unwrap_or_default().to_string();
+        (status, error)
     }
 
     #[tokio::test]
@@ -1118,6 +1141,38 @@ mod tests {
         .into_response();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(response.headers().get(header::LOCATION).is_none());
+    }
+
+    #[tokio::test]
+    async fn wrong_redirect_is_invalid_grant_and_spends_the_code() {
+        let store = Arc::new(McpOAuthStore::new());
+        let code = issue_code(&store).await;
+        let attempt = redeem_with(
+            &store,
+            &code,
+            "mcp-client",
+            Some("http://localhost:8080/other"),
+            Some(VERIFIER),
+        )
+        .await;
+        assert_eq!(attempt, (StatusCode::BAD_REQUEST, "invalid_grant".into()));
+        // the failed attempt used the code up
+        assert_eq!(
+            redeem(&store, &code, "mcp-client", Some(VERIFIER)).await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn redirect_uri_may_be_left_out() {
+        let store = Arc::new(McpOAuthStore::new());
+        let code = issue_code(&store).await;
+        let attempt = redeem_with(&store, &code, "mcp-client", None, Some(VERIFIER)).await;
+        assert_eq!(attempt.0, StatusCode::OK);
+        // an empty value counts as left out
+        let code = issue_code(&store).await;
+        let attempt = redeem_with(&store, &code, "mcp-client", Some(""), Some(VERIFIER)).await;
+        assert_eq!(attempt.0, StatusCode::OK);
     }
 
     #[tokio::test]

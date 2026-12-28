@@ -3,7 +3,7 @@
 //! This example is for learning and local testing only. It is not meant to run
 //! as a real authorization server. The login is a single fixed user and
 //! password, shown on the login page. Everything is kept in memory, there are
-//! no refresh tokens, and the client metadata document is fetched without a
+//! no refresh tokens, the `resource` parameter (RFC 8707) is ignored, and the client metadata document is fetched without a
 //! timeout, size limit or block on private addresses. Read it to see how a
 //! client metadata document is used, then use a maintained OAuth server.
 //!
@@ -616,10 +616,15 @@ async fn token(State(state): State<AppState>, Form(form): Form<TokenRequest>) ->
         return (StatusCode::BAD_REQUEST, Json(body)).into_response();
     }
 
-    // The code must be redeemed by the client it was issued to, with the
-    // redirect URI of the authorization request.
+    // The code must be redeemed by the client it was issued to. OAuth 2.1
+    // clients do not send a redirect URI here, but one that is sent must match
+    // the authorization request. An empty value counts as not sent (RFC 6749
+    // section 3.2).
     if form.client_id.as_deref() != Some(record.client_id.as_str())
-        || form.redirect_uri.as_deref() != Some(record.redirect_uri.as_str())
+        || form
+            .redirect_uri
+            .as_deref()
+            .is_some_and(|uri| !uri.is_empty() && uri != record.redirect_uri)
     {
         return invalid_grant("Authorization code was not issued to this client and redirect_uri");
     }
@@ -862,14 +867,14 @@ mod tests {
     async fn redeem(
         state: &AppState,
         client_id: &str,
-        redirect_uri: &str,
+        redirect_uri: Option<&str>,
         verifier: Option<&str>,
     ) -> StatusCode {
         let form = TokenRequest {
             grant_type: Some("authorization_code".into()),
             code: Some("code-1".into()),
             client_id: Some(client_id.into()),
-            redirect_uri: Some(redirect_uri.into()),
+            redirect_uri: redirect_uri.map(Into::into),
             code_verifier: verifier.map(Into::into),
         };
         token(State(state.clone()), Form(form))
@@ -882,12 +887,12 @@ mod tests {
     async fn code_is_redeemed_once_and_the_token_is_stored() {
         let state = state_with_code().await;
         assert_eq!(
-            redeem(&state, CLIENT, REDIRECT, Some(VERIFIER)).await,
+            redeem(&state, CLIENT, Some(REDIRECT), Some(VERIFIER)).await,
             StatusCode::OK
         );
         assert_eq!(state.access_tokens.read().await.len(), 1);
         assert_eq!(
-            redeem(&state, CLIENT, REDIRECT, Some(VERIFIER)).await,
+            redeem(&state, CLIENT, Some(REDIRECT), Some(VERIFIER)).await,
             StatusCode::BAD_REQUEST
         );
     }
@@ -896,15 +901,15 @@ mod tests {
     async fn wrong_verifier_client_or_redirect_is_refused() {
         let wrong_verifier = "a".repeat(60);
         let cases = [
-            (CLIENT, REDIRECT, None),
-            (CLIENT, REDIRECT, Some("too-short")),
-            (CLIENT, REDIRECT, Some(wrong_verifier.as_str())),
+            (CLIENT, Some(REDIRECT), None),
+            (CLIENT, Some(REDIRECT), Some("too-short")),
+            (CLIENT, Some(REDIRECT), Some(wrong_verifier.as_str())),
             (
                 "https://evil.example.com/client.json",
-                REDIRECT,
+                Some(REDIRECT),
                 Some(VERIFIER),
             ),
-            (CLIENT, "http://localhost:8080/other", Some(VERIFIER)),
+            (CLIENT, Some("http://localhost:8080/other"), Some(VERIFIER)),
         ];
         for (client_id, redirect_uri, verifier) in cases {
             let state = state_with_code().await;
@@ -915,9 +920,61 @@ mod tests {
             assert!(state.access_tokens.read().await.is_empty());
             // the failed attempt used the code up
             assert_eq!(
-                redeem(&state, CLIENT, REDIRECT, Some(VERIFIER)).await,
+                redeem(&state, CLIENT, Some(REDIRECT), Some(VERIFIER)).await,
                 StatusCode::BAD_REQUEST
             );
         }
+    }
+    #[tokio::test]
+    async fn redirect_uri_may_be_left_out() {
+        let state = state_with_code().await;
+        assert_eq!(
+            redeem(&state, CLIENT, None, Some(VERIFIER)).await,
+            StatusCode::OK
+        );
+        // an empty value counts as left out
+        let state = state_with_code().await;
+        assert_eq!(
+            redeem(&state, CLIENT, Some(""), Some(VERIFIER)).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_password_is_refused_before_the_metadata_fetch() {
+        // The client id points at a local listener that drops every
+        // connection, so any fetch of the metadata document is counted.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_id = format!("https://{}/client.json", listener.local_addr().unwrap());
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = connections.clone();
+        let acceptor = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let form = LoginForm {
+            username: Some("admin".into()),
+            password: Some("wrong".into()),
+            client_id: Some(client_id),
+            redirect_uri: Some(REDIRECT.into()),
+            response_type: Some("code".into()),
+            state: None,
+            scope: None,
+            code_challenge: Some(CHALLENGE.into()),
+            code_challenge_method: Some("S256".into()),
+        };
+        let response = authorize_post(State(AppState::new()), Form(form))
+            .await
+            .into_response();
+        // The login page is a 200. A failed metadata fetch would be a 400.
+        assert_eq!(response.status(), StatusCode::OK);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        acceptor.abort();
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the metadata document was fetched"
+        );
     }
 }
