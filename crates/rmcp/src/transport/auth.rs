@@ -12680,8 +12680,8 @@ mod tests {
 
         let rendered = format!("{config:?}");
 
-        assert!(!rendered.contains("client-secret-value"), "{rendered}");
-        assert!(rendered.contains("client-id"), "{rendered}");
+        assert!(!rendered.contains("client-secret-value"));
+        assert!(rendered.contains("client-id"));
     }
 
     #[test]
