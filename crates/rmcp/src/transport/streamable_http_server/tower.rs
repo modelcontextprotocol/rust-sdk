@@ -2085,6 +2085,47 @@ where
         Ok(true)
     }
 
+    /// Wait for any in-flight restore of `session_id` to finish.
+    ///
+    /// Returns `None` when no restore is currently in progress. The mutex is
+    /// dropped before awaiting the watch channel.
+    async fn wait_for_pending_restore(&self, session_id: &SessionId) -> Option<RestoreStatus> {
+        let mut rx = self
+            .pending_restores
+            .as_ref()
+            .and_then(|pending_restores| {
+                pending_restores
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(session_id)
+                    .map(RestoreResultSender::subscribe)
+            })?;
+        Some(
+            rx.wait_for(Option::is_some)
+                .await
+                .ok()
+                .and_then(|r| *r)
+                .unwrap_or(RestoreStatus::Failed),
+        )
+    }
+
+    /// Wait for an in-flight restore after `has_session` returned `true`.
+    ///
+    /// `LocalSessionManager::restore_session` inserts the session handle
+    /// before the replayed `initialize` handshake completes. Checking
+    /// `pending_restores` after `has_session` closes that window without
+    /// changing the `SessionManager` trait contract.
+    async fn wait_for_restoring_session(&self, session_id: &SessionId) -> HttpResult<()> {
+        match self.wait_for_pending_restore(session_id).await {
+            None | Some(RestoreStatus::Available) => Ok(()),
+            Some(RestoreStatus::Missing) => Err(session_not_found_response().into()),
+            Some(RestoreStatus::Failed) => Err(internal_error_response("restore session")(
+                std::io::Error::other("concurrent session restore failed"),
+            )
+            .into()),
+        }
+    }
+
     async fn restore_or_not_found(
         &self,
         session_id: &SessionId,
@@ -2230,7 +2271,9 @@ where
             .await
             .map_err(internal_error_response("check session"))?;
         let (parts, _) = request.into_parts();
-        if !has_session {
+        if has_session {
+            self.wait_for_restoring_session(&session_id).await?;
+        } else {
             self.restore_or_not_found(&session_id, &parts).await?;
         }
         // Validate MCP-Protocol-Version header (per 2025-06-18 spec)
@@ -2369,7 +2412,9 @@ where
                     .has_session(&session_id)
                     .await
                     .map_err(internal_error_response("check session"))?;
-                if !has_session {
+                if has_session {
+                    self.wait_for_restoring_session(&session_id).await?;
+                } else {
                     self.restore_or_not_found(&session_id, &part).await?;
                 }
 
@@ -2683,6 +2728,10 @@ where
         let Some(session_id) = session_id else {
             return Ok(session_id_required_response());
         };
+        // Serialize with any restore already in flight before checking
+        // `has_session`, avoiding a mid-handshake Close or deleting from
+        // `session_store` ahead of an in-flight insert.
+        let _ = self.wait_for_pending_restore(&session_id).await;
         // check if session exists
         let has_session = self
             .session_manager
