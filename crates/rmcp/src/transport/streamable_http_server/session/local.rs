@@ -307,12 +307,13 @@ impl CachedTx {
         }
     }
 
-    async fn send(&mut self, message: ServerJsonRpcMessage) -> Result<(), SessionError> {
+    /// Returns whether the event reached the stream. It is cached either way.
+    async fn send(&mut self, message: ServerJsonRpcMessage) -> Result<bool, SessionError> {
         self.store_cache_and_send(ServerSseMessage::from_message(message))
             .await
     }
 
-    async fn send_priming(&mut self, retry: Duration) -> Result<(), SessionError> {
+    async fn send_priming(&mut self, retry: Duration) -> Result<bool, SessionError> {
         self.store_cache_and_send(ServerSseMessage::retry(retry))
             .await
     }
@@ -320,7 +321,7 @@ impl CachedTx {
     async fn store_cache_and_send(
         &mut self,
         mut event: ServerSseMessage,
-    ) -> Result<(), SessionError> {
+    ) -> Result<bool, SessionError> {
         let event_id = if let Some(event_store) = &self.event_store {
             event_store
                 .store_event(&self.stream_id, &event)
@@ -330,21 +331,32 @@ impl CachedTx {
             self.next_event_id().to_string()
         };
         event.event_id = Some(event_id);
-        self.cache_and_send(event).await;
-        Ok(())
+        Ok(self.cache_and_send(event).await)
     }
 
-    async fn cache_and_send(&mut self, message: ServerSseMessage) {
+    async fn cache_and_send(&mut self, message: ServerSseMessage) -> bool {
         if self.cache.len() >= self.capacity {
             self.cache.pop_front();
             self.cache.push_back(message.clone());
         } else {
             self.cache.push_back(message.clone());
         }
-        let _ = self.tx.send(message).await.inspect_err(|e| {
-            let event_id = &e.0.event_id;
-            tracing::trace!(?event_id, "trying to send message in a closed session")
-        });
+        self.tx
+            .send(message)
+            .await
+            .inspect_err(|e| {
+                let event_id = &e.0.event_id;
+                tracing::trace!(?event_id, "trying to send message in a closed session")
+            })
+            .is_ok()
+    }
+
+    /// Sends the newest cached event again, to a stream that has not had it.
+    async fn resend_last(&mut self) -> bool {
+        match self.cache.back().cloned() {
+            Some(message) => self.tx.send(message).await.is_ok(),
+            None => true,
+        }
     }
 
     /// Replays the cached events whose index is at least `from_index`.
@@ -381,6 +393,16 @@ struct ShadowStream {
     /// `None` for a fresh stream, whose client read the events sent meanwhile
     /// on the primary.
     from_index: Option<usize>,
+}
+
+/// What became of the shadow streams when the primary was checked.
+enum Promotion {
+    /// The primary is still connected, or there is no shadow to replace it.
+    None,
+    /// A shadow took over and was sent the cached events it had missed.
+    Replayed,
+    /// A shadow took over without being sent any cached event.
+    NotReplayed,
 }
 
 struct HttpRequestWise {
@@ -720,7 +742,16 @@ impl LocalSessionWorker {
             }
             OutboundChannel::Common => {
                 self.promote_shadow_if_primary_closed().await;
-                self.common.send(message).await?
+                let mut delivered = self.common.send(message).await?;
+                // The primary can close while the send waits for room on it.
+                // Hand the event to a shadow, or a later one would skip it.
+                while !delivered {
+                    match self.promote_shadow_if_primary_closed().await {
+                        Promotion::None => break,
+                        Promotion::Replayed => delivered = true,
+                        Promotion::NotReplayed => delivered = self.common.resend_last().await,
+                    }
+                }
             }
         }
         Ok(())
@@ -729,21 +760,26 @@ impl LocalSessionWorker {
     /// shadow stream still connected takes over, so that the server's messages
     /// reach a stream the client reads. It is first sent the cached events it
     /// has missed.
-    async fn promote_shadow_if_primary_closed(&mut self) {
+    async fn promote_shadow_if_primary_closed(&mut self) -> Promotion {
         if !self.common.tx.is_closed() {
-            return;
+            return Promotion::None;
         }
         self.shadow_txs.retain(|shadow| !shadow.tx.is_closed());
         if self.shadow_txs.is_empty() {
-            return;
+            return Promotion::None;
         }
         let shadow = self.shadow_txs.remove(0);
         tracing::debug!("Primary common channel is closed, promoting a shadow stream");
         self.common.tx = shadow.tx;
-        if let Some(from_index) = shadow.from_index
-            && let Err(error) = self.common.sync(from_index).await
-        {
-            tracing::warn!(%error, "failed to replay missed events to a promoted shadow stream");
+        let Some(from_index) = shadow.from_index else {
+            return Promotion::NotReplayed;
+        };
+        match self.common.sync(from_index).await {
+            Ok(()) => Promotion::Replayed,
+            Err(error) => {
+                tracing::warn!(%error, "failed to replay missed events to a promoted shadow stream");
+                Promotion::NotReplayed
+            }
         }
     }
     async fn resume(
@@ -2290,5 +2326,52 @@ mod resume_replay_tests {
 
         let mut receiver = worker.establish_common_channel().await.unwrap();
         assert_eq!(replayed_ids(&mut receiver).len(), 2);
+    }
+
+    /// Opens a primary and a shadow stream, blocks a send on the full primary
+    /// and then disconnects it. Returns the event ids the shadow was sent.
+    async fn ids_after_primary_closes_during_a_send(last_event_id: Option<&str>) -> Vec<String> {
+        let config = SessionConfig {
+            channel_capacity: 2,
+            ..SessionConfig::default()
+        };
+        let (_handle, mut worker) = create_local_session("test-session", config);
+        let primary = worker.establish_common_channel().await.unwrap();
+        let mut shadow = match last_event_id {
+            Some(id) => worker.resume(id.parse().unwrap()).await.unwrap(),
+            None => worker.establish_common_channel().await.unwrap(),
+        };
+        for _ in 0..2 {
+            worker
+                .handle_server_message(tool_list_changed())
+                .await
+                .unwrap();
+        }
+        {
+            let mut send = std::pin::pin!(worker.handle_server_message(tool_list_changed()));
+            assert!(
+                futures::poll!(send.as_mut()).is_pending(),
+                "the send should wait for room on the full primary"
+            );
+            drop(primary);
+            tokio::time::timeout(Duration::from_secs(5), send)
+                .await
+                .expect("the send ends once the primary is gone")
+                .unwrap();
+        }
+        replayed_ids(&mut shadow)
+    }
+
+    #[tokio::test]
+    async fn event_blocked_on_a_closing_primary_reaches_a_fresh_shadow() {
+        assert_eq!(ids_after_primary_closes_during_a_send(None).await, ["3"]);
+    }
+
+    #[tokio::test]
+    async fn event_blocked_on_a_closing_primary_reaches_a_resumed_shadow_once() {
+        assert_eq!(
+            ids_after_primary_closes_during_a_send(Some("1")).await,
+            ["2", "3"]
+        );
     }
 }
