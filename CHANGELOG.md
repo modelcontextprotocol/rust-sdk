@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.17.2](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.17.1...rmcp-v3.17.2) - 2026-12-28
+
+### Fixed
+
+- *(streamable-http-server)* do not persist a session when initialize is rejected ([#1784](https://github.com/modelcontextprotocol/rust-sdk/pull/1784))
+
 ## [3.17.1](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-v3.17.0...rmcp-v3.17.1) - 2026-12-28
 
 ### Fixed
