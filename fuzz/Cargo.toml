@@ -8,15 +8,25 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
-libfuzzer-sys = "0.4"
-rmcp = { path = "../crates/rmcp", features = ["transport-async-rw"] }
+base64 = "0.23"
+bytes = "1"
+futures = "0.3"
+http = "1"
+http-body-util = "0.1"
+libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
+rmcp = { path = "../crates/rmcp", features = [
+  "client-side-sse",
+  "request-state",
+  "transport-async-rw",
+  "transport-streamable-http-server",
+] }
 serde = "1.0"
 # serde_json's default float parser can be one ULP off, which fails the
 # roundtrip check in jsonrpc_message on valid input. Cargo turns the feature
 # on for rmcp too, in this workspace only, so the targets parse floats the
 # way rmcp does with float_roundtrip, not with the default parser.
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
-tokio = { version = "1", features = ["io-util", "rt"] }
+tokio = { version = "1", features = ["io-util", "rt", "time"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 
 # Keep the fuzz crate out of the main workspace so `cargo test` and clippy
@@ -41,6 +51,27 @@ bench = false
 [[bin]]
 name = "stdio_transport"
 path = "fuzz_targets/stdio_transport.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_side_sse"
+path = "fuzz_targets/client_side_sse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mcp_headers"
+path = "fuzz_targets/mcp_headers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "request_state"
+path = "fuzz_targets/request_state.rs"
 test = false
 doc = false
 bench = false
