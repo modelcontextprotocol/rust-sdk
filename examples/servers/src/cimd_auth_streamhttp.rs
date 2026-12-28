@@ -978,4 +978,21 @@ mod tests {
             "the metadata document was fetched"
         );
     }
+
+    #[tokio::test]
+    async fn expired_code_is_refused() {
+        let state = state_with_code().await;
+        state
+            .auth_codes
+            .write()
+            .await
+            .get_mut("code-1")
+            .unwrap()
+            .expires_at = SystemTime::now() - Duration::from_secs(1);
+        assert_eq!(
+            redeem(&state, CLIENT, Some(REDIRECT), Some(VERIFIER)).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(state.access_tokens.read().await.is_empty());
+    }
 }

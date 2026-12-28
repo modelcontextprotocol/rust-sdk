@@ -1198,6 +1198,7 @@ mod tests {
             authorize_query(None, None),
             authorize_query(Some(CHALLENGE), None),
             authorize_query(Some(CHALLENGE), Some("plain")),
+            authorize_query(Some(""), Some("S256")),
         ] {
             let response = oauth_authorize(Query(query), State(store.clone()))
                 .await
@@ -1241,5 +1242,25 @@ mod tests {
         .into_response();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(response.headers().get(header::LOCATION).is_none());
+    }
+
+    #[tokio::test]
+    async fn consent_request_id_works_only_once() {
+        let store = Arc::new(McpOAuthStore::new());
+        let request_id = start_request(&store).await;
+        let approve = |request_id: String| {
+            oauth_approve(
+                State(store.clone()),
+                Form(ApprovalForm {
+                    request_id,
+                    approved: "true".into(),
+                }),
+            )
+        };
+        let first = approve(request_id.clone()).await.into_response();
+        assert!(first.headers().get(header::LOCATION).is_some());
+        let second = approve(request_id).await.into_response();
+        assert_eq!(second.status(), StatusCode::BAD_REQUEST);
+        assert!(second.headers().get(header::LOCATION).is_none());
     }
 }
