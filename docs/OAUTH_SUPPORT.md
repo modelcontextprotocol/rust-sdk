@@ -25,8 +25,12 @@ Enable the auth feature in Cargo.toml:
 
 ```toml
 [dependencies]
-rmcp = { version = "3", features = ["auth", "transport-streamable-http-client-reqwest"] }
+rmcp = { version = "3", features = ["auth", "transport-streamable-http-client-reqwest", "reqwest"] }
 ```
+
+The `reqwest` feature adds the rustls TLS backend. Without a
+[TLS backend feature](../crates/rmcp/README.md#tls-backend-options-for-http-transports)
+the code still compiles, but requests to `https://` URLs fail at runtime.
 
 ### 2. Configure OAuth network requests
 
