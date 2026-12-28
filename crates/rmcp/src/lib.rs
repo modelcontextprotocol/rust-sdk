@@ -8,6 +8,8 @@ mod time;
 
 /// Basic data types in MCP specification
 pub mod model;
+#[cfg(feature = "server-card")]
+pub mod server_card;
 #[cfg(any(feature = "client", feature = "server"))]
 pub mod service;
 #[cfg(feature = "client")]
