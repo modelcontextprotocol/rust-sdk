@@ -1,0 +1,31 @@
+[package]
+name = "wasip3-mcp-client-example"
+edition = { workspace = true }
+rust-version = { workspace = true }
+version = { workspace = true }
+authors = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+description = { workspace = true }
+keywords = { workspace = true }
+homepage = { workspace = true }
+categories = { workspace = true }
+readme = { workspace = true }
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rmcp = { workspace = true, features = ["client", "transport-streamable-http-client"] }
+wasip3 = { version = "0.12", features = ["http-compat"] }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+futures = "0.3"
+sse-stream = "0.2.4"
+thiserror = "2"
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "std", "fmt"] }
