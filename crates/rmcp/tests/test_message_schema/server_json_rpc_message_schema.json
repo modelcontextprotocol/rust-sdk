@@ -3619,6 +3619,12 @@
         "resourcesListChanged": {
           "type": "boolean"
         },
+        "taskIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "toolsListChanged": {
           "type": "boolean"
         }

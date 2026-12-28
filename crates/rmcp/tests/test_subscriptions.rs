@@ -725,3 +725,102 @@ async fn transport_close_without_final_result_is_abrupt() -> anyhow::Result<()> 
     assert!(matches!(subscription.end(), Some(SubscriptionEnd::Abrupt)));
     Ok(())
 }
+
+struct TaskServer;
+
+impl ServerHandler for TaskServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tasks().build())
+    }
+
+    fn accepted_subscription_filter_with_context(
+        &self,
+        _: &SubscriptionFilter,
+        _: &rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Option<SubscriptionFilter> {
+        Some(
+            SubscriptionFilter::builder()
+                .task_ids(["allowed", "other"])
+                .build(),
+        )
+    }
+
+    async fn listen(&self, context: SubscriptionContext) -> Result<(), rmcp::ErrorData> {
+        use rmcp::model::{DetailedTask, Task, TaskPayload, TaskStatus};
+        let now = "2026-07-28T00:00:00Z";
+        let task = |id: &str| {
+            DetailedTask::new(
+                Task::new(id, TaskStatus::Completed, now, now),
+                TaskPayload::Completed {
+                    result: Default::default(),
+                },
+            )
+        };
+        assert!(matches!(
+            context.sink().notify_task_status(task("denied")).await,
+            Err(SubscriptionSendError::NotificationNotAccepted(
+                "notifications/tasks"
+            ))
+        ));
+        context
+            .sink()
+            .notify_task_status(task("allowed"))
+            .await
+            .unwrap();
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn task_subscription_requires_client_capability() -> anyhow::Result<()> {
+    let client = modern_client(TaskServer).await?;
+    let result = client
+        .listen(SubscriptionFilter::builder().task_ids(["allowed"]).build())
+        .await;
+    let Err(rmcp::service::ServiceError::McpError(error)) = result else {
+        panic!("expected capability error")
+    };
+    assert_eq!(error.code.0, -32021);
+    assert!(error.data.unwrap()["requiredCapabilities"].is_object());
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_subscription_delivers_only_acknowledged_tasks() -> anyhow::Result<()> {
+    use rmcp::model::{ClientCapabilities, ClientConfig, TaskStatus};
+    let (server, client) = tokio::io::duplex(16 * 1024);
+    tokio::spawn(async move {
+        TaskServer.serve(server).await?.waiting().await?;
+        anyhow::Ok(())
+    });
+    let client = ClientConfig::new(
+        ClientCapabilities::builder().enable_tasks().build(),
+        Implementation::from_build_env(),
+    )
+    .serve_with_lifecycle(
+        client,
+        rmcp::ClientLifecycleMode::Discover {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        },
+    )
+    .await?;
+    let mut stream = client
+        .listen(
+            SubscriptionFilter::builder()
+                .task_ids(["allowed", "denied"])
+                .build(),
+        )
+        .await?;
+    assert_eq!(
+        stream.acknowledged(),
+        &SubscriptionFilter::builder().task_ids(["allowed"]).build()
+    );
+    let Some(ServerNotification::TaskStatusNotification(update)) =
+        tokio::time::timeout(Duration::from_secs(5), stream.next()).await??
+    else {
+        panic!("missing task update")
+    };
+    assert_eq!(update.params.task.task.task_id, "allowed");
+    assert_eq!(update.params.task.status(), TaskStatus::Completed);
+    Ok(())
+}

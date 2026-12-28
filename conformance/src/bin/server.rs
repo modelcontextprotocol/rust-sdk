@@ -867,7 +867,10 @@ impl ServerHandler for ConformanceServer {
         &self,
         requested: &SubscriptionFilter,
     ) -> Option<SubscriptionFilter> {
-        Some(requested.supported_by(&self.get_info().capabilities))
+        let mut accepted = requested.supported_by(&self.get_info().capabilities);
+        // Task fixtures support polling but do not publish status changes to sinks.
+        accepted.task_ids = None;
+        Some(accepted)
     }
 
     async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
@@ -1944,6 +1947,24 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conformance_subscriptions_exclude_unpublished_task_updates() {
+        let server = ConformanceServer::new();
+        let tasks = SubscriptionFilter::builder().task_ids(["task-1"]).build();
+        assert_eq!(
+            server.accepted_subscription_filter(&tasks),
+            Some(SubscriptionFilter::new())
+        );
+
+        let mut mixed = SubscriptionFilter::builder()
+            .tools_list_changed()
+            .resource_subscription("test://resource")
+            .build();
+        let expected = mixed.clone();
+        mixed.task_ids = tasks.task_ids;
+        assert_eq!(server.accepted_subscription_filter(&mixed), Some(expected));
+    }
 
     #[test]
     fn server_exposes_custom_header_tool_for_transport_validation() {

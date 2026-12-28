@@ -276,15 +276,17 @@ impl SubscriptionSink {
                     "notifications/message",
                 ));
             }
-            // SEP-2663 task status notifications are not yet routable through
-            // `subscriptions/listen`: `SubscriptionFilter` has no `taskIds`
-            // field yet (the upstream conformance check for this flow is also
-            // still skipped, pending the subscriptions/listen rewrite).
-            // Clients currently observe task state by polling `tasks/get`.
-            ServerNotification::TaskStatusNotification(_) => {
-                return Err(SubscriptionSendError::UnsupportedNotification(
-                    "notifications/tasks",
-                ));
+            ServerNotification::TaskStatusNotification(update) => {
+                if !self
+                    .accepted
+                    .task_ids
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(&update.params.task.task.task_id))
+                {
+                    return Err(SubscriptionSendError::NotificationNotAccepted(
+                        "notifications/tasks",
+                    ));
+                }
             }
             ServerNotification::CustomNotification(_) => {
                 return Err(SubscriptionSendError::UnsupportedNotification(
@@ -298,6 +300,21 @@ impl SubscriptionSink {
             .set_subscription_id(self.id.clone());
         self.peer.send_notification(notification).await?;
         Ok(())
+    }
+
+    /// Send `notifications/tasks` for an acknowledged task.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::send`].
+    pub async fn notify_task_status(
+        &self,
+        task: crate::model::DetailedTask,
+    ) -> Result<(), SubscriptionSendError> {
+        self.send(ServerNotification::TaskStatusNotification(
+            crate::model::TaskStatusNotification::new(task.into()),
+        ))
+        .await
     }
 
     /// Send `notifications/tools/list_changed`.

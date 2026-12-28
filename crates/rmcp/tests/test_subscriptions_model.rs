@@ -252,3 +252,20 @@ fn subscription_schemas_mark_only_draft_required_fields_as_required() {
     );
     assert_eq!(result_schema["required"], json!(["resultType", "_meta"]));
 }
+
+#[test]
+fn task_filters_require_advertised_support_and_exact_ids() {
+    let requested = SubscriptionFilter::builder().task_ids(["a", "ab"]).build();
+    let candidate = SubscriptionFilter::builder().task_ids(["a", "b"]).build();
+    let accepted = requested.intersection(&candidate);
+    assert_eq!(
+        serde_json::to_value(&accepted).unwrap(),
+        json!({"taskIds":["a"]})
+    );
+    assert!(accepted.is_subset_of(&requested));
+    assert!(!candidate.is_subset_of(&requested));
+    assert_eq!(
+        requested.supported_by(&Default::default()),
+        SubscriptionFilter::new()
+    );
+}
