@@ -8,6 +8,10 @@ on:
   pull_request:
     branches: [ main, release ]
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   ARTIFACT_DIR: release-artifacts
