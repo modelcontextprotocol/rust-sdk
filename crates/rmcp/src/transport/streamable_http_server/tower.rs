@@ -2547,10 +2547,19 @@ where
                     .initialize_session(&session_id, message)
                     .await
                     .map_err(internal_error_response("create stream"))?;
-                // Persist session state to external store after a successful handshake.
-                if let (Some(store), Some(params)) =
+                let rejected = matches!(response, ServerJsonRpcMessage::Error(_));
+                if rejected {
+                    let _ = self
+                        .session_manager
+                        .close_session(&session_id)
+                        .await
+                        .inspect_err(|e| {
+                            tracing::error!("Failed to close rejected session {session_id}: {e}");
+                        });
+                } else if let (Some(store), Some(params)) =
                     (&self.config.session_store, stored_init_params)
                 {
+                    // Persist session state to external store after a successful handshake.
                     let state = SessionState {
                         initialize_params: params,
                     };
@@ -2581,12 +2590,14 @@ where
                     self.config.cancellation_token.child_token(),
                 );
 
-                response.headers_mut().insert(
-                    HEADER_SESSION_ID,
-                    session_id
-                        .parse()
-                        .map_err(internal_error_response("create session id header"))?,
-                );
+                if !rejected {
+                    response.headers_mut().insert(
+                        HEADER_SESSION_ID,
+                        session_id
+                            .parse()
+                            .map_err(internal_error_response("create session id header"))?,
+                    );
+                }
                 Ok(response)
             }
         } else {
