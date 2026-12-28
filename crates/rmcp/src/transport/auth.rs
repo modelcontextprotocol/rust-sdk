@@ -1847,8 +1847,9 @@ impl AuthorizationManager {
     /// The value is compared with the metadata's `issuer` as a string, so pass
     /// the issuer exactly as the authorization server publishes it. Only a
     /// trailing slash on an issuer without a path is ignored. When a resource
-    /// names several authorization servers, discovery uses the one whose
-    /// metadata names this issuer.
+    /// names several authorization servers, discovery keeps the first one that
+    /// publishes metadata and compares its issuer with this value. It does not
+    /// go on to look for a listed server whose metadata names this issuer.
     ///
     /// Call this before metadata is resolved or set. It returns an error once
     /// the manager holds metadata, so that every OAuth client the manager
@@ -12721,6 +12722,63 @@ mod tests {
         let error = manager.resolve_metadata().await.unwrap_err();
 
         assert_eq!(error.to_string(), expected_error);
+    }
+
+    #[tokio::test]
+    async fn expected_issuer_is_compared_with_the_first_listed_server_that_publishes_metadata() {
+        let client = RecordingOAuthHttpClient::with_responses(vec![
+            empty_response(401),
+            http_response(
+                200,
+                serde_json::json!({
+                    "resource": "https://mcp.example.com/",
+                    "authorization_servers": [
+                        "https://auth.example.com",
+                        "https://login.example.com"
+                    ]
+                }),
+            ),
+            http_response(
+                200,
+                serde_json::json!({
+                    "issuer": "https://auth.example.com",
+                    "authorization_endpoint": "https://auth.example.com/authorize",
+                    "token_endpoint": "https://auth.example.com/token"
+                }),
+            ),
+        ]);
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/",
+            Arc::new(client.clone()),
+        )
+        .await
+        .unwrap();
+        manager
+            .set_expected_issuer("https://login.example.com")
+            .unwrap();
+
+        let error = manager.resolve_metadata().await.unwrap_err();
+
+        assert!(
+            matches!(
+                &error,
+                AuthError::AuthorizationServerMismatch { received_issuer, .. }
+                    if received_issuer == "https://auth.example.com"
+            ),
+            "got {error:?}"
+        );
+        assert!(
+            client
+                .requests()
+                .iter()
+                .all(|request| !request.uri.contains("login.example.com")),
+            "requested {:?}",
+            client
+                .requests()
+                .iter()
+                .map(|request| &request.uri)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]
