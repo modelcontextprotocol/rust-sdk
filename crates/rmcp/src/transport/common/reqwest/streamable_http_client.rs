@@ -8,6 +8,7 @@ use http::{
 use reqwest::header::ACCEPT;
 use sse_stream::Sse;
 
+use super::observed_client::{HttpResponse, ObservedHttpClient};
 use crate::{
     model::{ClientJsonRpcMessage, JsonRpcMessage, ServerJsonRpcMessage},
     transport::{
@@ -94,29 +95,29 @@ fn http_status_error(status: StatusCode, headers: &HeaderMap) -> Option<HttpStat
     Some(HttpStatusError::new(status.as_u16(), retry_after))
 }
 
-impl StreamableHttpClient for reqwest::Client {
-    type Error = reqwest::Error;
+/// Sends the requests of the reqwest-based clients and interprets their responses, reporting the
+/// exchanges when an [`ObservedHttpClient`] asked for them.
+pub(super) struct HttpSender<'a> {
+    pub(super) client: &'a reqwest::Client,
+    pub(super) observed: Option<&'a ObservedHttpClient>,
+}
 
-    async fn get_stream(
-        &self,
-        uri: Arc<str>,
-        session_id: Option<Arc<str>>,
-        last_event_id: Option<String>,
-        auth_token: Option<String>,
-        custom_headers: HashMap<HeaderName, HeaderValue>,
-    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
-        self.get_stream_with_max_sse_event_size(
-            uri,
-            session_id,
-            last_event_id,
-            auth_token,
-            custom_headers,
-            DEFAULT_MAX_SSE_EVENT_SIZE,
-        )
-        .await
+impl<'a> HttpSender<'a> {
+    fn new(client: &'a reqwest::Client) -> Self {
+        Self {
+            client,
+            observed: None,
+        }
     }
 
-    async fn get_stream_with_max_sse_event_size(
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<HttpResponse, reqwest::Error> {
+        match self.observed {
+            Some(observed) => observed.send(request.build()?).await,
+            None => Ok(HttpResponse::unobserved(request.send().await?)),
+        }
+    }
+
+    pub(super) async fn get_stream(
         &self,
         uri: Arc<str>,
         session_id: Option<Arc<str>>,
@@ -124,8 +125,10 @@ impl StreamableHttpClient for reqwest::Client {
         auth_token: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
         max_sse_event_size: usize,
-    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
+    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<reqwest::Error>>
+    {
         let mut request_builder = self
+            .client
             .get(uri.as_ref())
             .header(ACCEPT, [EVENT_STREAM_MIME_TYPE, JSON_MIME_TYPE].join(", "));
         let session_was_attached = session_id.is_some();
@@ -139,7 +142,7 @@ impl StreamableHttpClient for reqwest::Client {
             request_builder = request_builder.bearer_auth(auth_header);
         }
         request_builder = apply_custom_headers(request_builder, custom_headers)?;
-        let response = request_builder.send().await?;
+        let response = self.send(request_builder).await?;
         if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
             return Err(StreamableHttpError::ServerDoesNotSupportSse);
         }
@@ -199,20 +202,20 @@ impl StreamableHttpClient for reqwest::Client {
         Ok(event_stream)
     }
 
-    async fn delete_session(
+    pub(super) async fn delete_session(
         &self,
         uri: Arc<str>,
         session: Arc<str>,
         auth_token: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
-    ) -> Result<(), StreamableHttpError<Self::Error>> {
-        let mut request_builder = self.delete(uri.as_ref());
+    ) -> Result<(), StreamableHttpError<reqwest::Error>> {
+        let mut request_builder = self.client.delete(uri.as_ref());
         if let Some(auth_header) = auth_token {
             request_builder = request_builder.bearer_auth(auth_header);
         }
         request_builder = request_builder.header(HEADER_SESSION_ID, session.as_ref());
         request_builder = apply_custom_headers(request_builder, custom_headers)?;
-        let response = request_builder.send().await?;
+        let response = self.send(request_builder).await?;
 
         // if method no allowed
         if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
@@ -223,49 +226,7 @@ impl StreamableHttpClient for reqwest::Client {
         Ok(())
     }
 
-    async fn post_message(
-        &self,
-        uri: Arc<str>,
-        message: ClientJsonRpcMessage,
-        session_id: Option<Arc<str>>,
-        auth_token: Option<String>,
-        custom_headers: HashMap<HeaderName, HeaderValue>,
-    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
-        self.post_message_with_response_limits(
-            uri,
-            message,
-            session_id,
-            auth_token,
-            custom_headers,
-            StreamableHttpResponseLimits::default(),
-        )
-        .await
-    }
-
-    async fn post_message_with_max_sse_event_size(
-        &self,
-        uri: Arc<str>,
-        message: ClientJsonRpcMessage,
-        session_id: Option<Arc<str>>,
-        auth_token: Option<String>,
-        custom_headers: HashMap<HeaderName, HeaderValue>,
-        max_sse_event_size: usize,
-    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
-        self.post_message_with_response_limits(
-            uri,
-            message,
-            session_id,
-            auth_token,
-            custom_headers,
-            StreamableHttpResponseLimits {
-                max_sse_event_size,
-                ..Default::default()
-            },
-        )
-        .await
-    }
-
-    async fn post_message_with_response_limits(
+    pub(super) async fn post_message(
         &self,
         uri: Arc<str>,
         message: ClientJsonRpcMessage,
@@ -273,8 +234,9 @@ impl StreamableHttpClient for reqwest::Client {
         auth_token: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
         limits: StreamableHttpResponseLimits,
-    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<reqwest::Error>> {
         let mut request = self
+            .client
             .post(uri.as_ref())
             .header(ACCEPT, [EVENT_STREAM_MIME_TYPE, JSON_MIME_TYPE].join(", "));
         if let Some(auth_header) = auth_token {
@@ -286,7 +248,7 @@ impl StreamableHttpClient for reqwest::Client {
         if let Some(session_id) = session_id {
             request = request.header(HEADER_SESSION_ID, session_id.as_ref());
         }
-        let response = request.json(&message).send().await?;
+        let response = self.send(request.json(&message)).await?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED
             && let Some(header) = response.headers().get(WWW_AUTHENTICATE)
         {
@@ -520,6 +482,118 @@ impl StreamableHttpClient for reqwest::Client {
     }
 }
 
+impl StreamableHttpClient for reqwest::Client {
+    type Error = reqwest::Error;
+
+    async fn get_stream(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_token: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
+        self.get_stream_with_max_sse_event_size(
+            uri,
+            session_id,
+            last_event_id,
+            auth_token,
+            custom_headers,
+            DEFAULT_MAX_SSE_EVENT_SIZE,
+        )
+        .await
+    }
+
+    async fn get_stream_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_token: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
+        HttpSender::new(self)
+            .get_stream(
+                uri,
+                session_id,
+                last_event_id,
+                auth_token,
+                custom_headers,
+                max_sse_event_size,
+            )
+            .await
+    }
+
+    async fn delete_session(
+        &self,
+        uri: Arc<str>,
+        session: Arc<str>,
+        auth_token: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<(), StreamableHttpError<Self::Error>> {
+        HttpSender::new(self)
+            .delete_session(uri, session, auth_token, custom_headers)
+            .await
+    }
+
+    async fn post_message(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_token: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        self.post_message_with_response_limits(
+            uri,
+            message,
+            session_id,
+            auth_token,
+            custom_headers,
+            StreamableHttpResponseLimits::default(),
+        )
+        .await
+    }
+
+    async fn post_message_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_token: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        self.post_message_with_response_limits(
+            uri,
+            message,
+            session_id,
+            auth_token,
+            custom_headers,
+            StreamableHttpResponseLimits {
+                max_sse_event_size,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    async fn post_message_with_response_limits(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_token: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        limits: StreamableHttpResponseLimits,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        HttpSender::new(self)
+            .post_message(uri, message, session_id, auth_token, custom_headers, limits)
+            .await
+    }
+}
+
 impl StreamableHttpClientTransport<reqwest::Client> {
     /// Creates a new transport using reqwest with the specified URI.
     ///
@@ -583,7 +657,7 @@ impl StreamableHttpClientTransport<reqwest::Client> {
     /// fully consumed before the pool attempts to reuse the connection.
     ///
     /// Redirects follow [`same_origin_redirect_policy`].
-    fn default_http_client() -> reqwest::Client {
+    pub(super) fn default_http_client() -> reqwest::Client {
         reqwest::Client::builder()
             .pool_max_idle_per_host(0)
             .redirect(same_origin_redirect_policy())

@@ -13,7 +13,7 @@ pub mod mcp_headers;
 mod client_side_http;
 
 #[cfg(feature = "__reqwest")]
-mod reqwest;
+pub(super) mod reqwest;
 
 // Note: This module provides SSE stream parsing and auto-reconnect utilities.
 // It's used by the streamable HTTP client (which receives SSE-formatted responses),
