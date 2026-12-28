@@ -355,7 +355,7 @@ macro_rules! builder {
                 >> {
                     [<$Target Builder>] {
                         $( $ff: self.$ff, )*
-                        $fn: Some($TN::default()),
+                        $fn: builder!(@enable_value $fn, self.$fn, $TN::default()),
                         $( $ft: self.$ft, )*
                         state: PhantomData
                     }
@@ -368,7 +368,7 @@ macro_rules! builder {
                 >> {
                     [<$Target Builder>] {
                         $( $ff: self.$ff, )*
-                        $fn: Some($fn),
+                        $fn: builder!(@enable_value $fn, self.$fn, $fn),
                         $( $ft: self.$ft, )*
                         state: PhantomData
                     }
@@ -397,13 +397,24 @@ macro_rules! builder {
             //     }
             // }
         }
-    }
+    };
+    // Typed helpers can populate the extension map before its generic enable methods run.
+    (@enable_value extensions, $current:expr, $incoming:expr) => {{
+        let mut extensions = $current.unwrap_or_default();
+        extensions.extend($incoming);
+        Some(extensions)
+    }};
+    (@enable_value $field:ident, $current:expr, $incoming:expr) => {
+        Some($incoming)
+    };
 }
 
 #[cfg(any(feature = "server", feature = "macros"))]
 builder! {
     ServerCapabilities {
         experimental: ExperimentalCapabilities,
+        /// Enable extension capabilities, preserving entries for other extension IDs.
+        /// Supplied settings replace the entire settings object for the same ID.
         extensions: ExtensionCapabilities,
         #[deprecated(
             since = "1.8.0",
@@ -499,6 +510,8 @@ impl<S> ServerCapabilitiesBuilder<S> {
 builder! {
     ClientCapabilities{
         experimental: ExperimentalCapabilities,
+        /// Enable extension capabilities, preserving entries for other extension IDs.
+        /// Supplied settings replace the entire settings object for the same ID.
         extensions: ExtensionCapabilities,
         #[deprecated(
             since = "1.8.0",
@@ -672,6 +685,94 @@ mod test {
             json["extensions"][crate::model::SKILLS_EXTENSION_ID],
             serde_json::json!({ "directoryRead": true })
         );
+    }
+
+    #[test]
+    fn server_extension_builder_preserves_tasks_and_skills_in_either_order() {
+        let custom = ExtensionCapabilities::from([("example.com/demo".into(), JsonObject::new())]);
+        let builtins_first = ServerCapabilities::builder()
+            .enable_resources()
+            .enable_tasks()
+            .enable_skills_with_directory_read()
+            .enable_extensions_with(custom.clone())
+            .build();
+        let custom_first = ServerCapabilities::builder()
+            .enable_resources()
+            .enable_extensions_with(custom)
+            .enable_tasks()
+            .enable_skills_with_directory_read()
+            .build();
+
+        let expected = serde_json::json!({
+            "extensions": {
+                crate::model::TASKS_EXTENSION_ID: {},
+                crate::model::SKILLS_EXTENSION_ID: { "directoryRead": true },
+                "example.com/demo": {}
+            },
+            "resources": {}
+        });
+        assert_eq!(serde_json::to_value(builtins_first).unwrap(), expected);
+        assert_eq!(serde_json::to_value(custom_first).unwrap(), expected);
+    }
+
+    #[test]
+    fn client_extension_builder_preserves_tasks_in_either_order() {
+        let custom = ExtensionCapabilities::from([("example.com/demo".into(), JsonObject::new())]);
+        let tasks_first = ClientCapabilities::builder()
+            .enable_tasks()
+            .enable_extensions_with(custom.clone())
+            .build();
+        let custom_first = ClientCapabilities::builder()
+            .enable_extensions_with(custom)
+            .enable_tasks()
+            .build();
+
+        let expected = serde_json::json!({
+            "extensions": { crate::model::TASKS_EXTENSION_ID: {}, "example.com/demo": {} }
+        });
+        assert_eq!(serde_json::to_value(tasks_first).unwrap(), expected);
+        assert_eq!(serde_json::to_value(custom_first).unwrap(), expected);
+    }
+
+    #[test]
+    fn enabling_empty_extensions_keeps_existing_entries() {
+        let server = ServerCapabilities::builder()
+            .enable_skills()
+            .enable_skills_with_directory_read()
+            .enable_extensions()
+            .build();
+        let client = ClientCapabilities::builder()
+            .enable_tasks()
+            .enable_extensions()
+            .build();
+
+        assert!(server.supports_directory_read());
+        assert!(client.supports_tasks());
+        assert_eq!(ClientCapabilities::builder().build().extensions, None);
+        assert_eq!(
+            ClientCapabilities::builder()
+                .enable_extensions()
+                .build()
+                .extensions,
+            Some(ExtensionCapabilities::new())
+        );
+    }
+
+    #[test]
+    fn supplied_extension_settings_replace_only_the_matching_id() {
+        let extensions = ExtensionCapabilities::from([(
+            crate::model::SKILLS_EXTENSION_ID.into(),
+            JsonObject::new(),
+        )]);
+        let server = ServerCapabilities::builder()
+            .enable_tasks()
+            .enable_skills_with_directory_read()
+            .enable_extensions_with(extensions)
+            .build();
+
+        assert!(server.supports_tasks());
+        assert!(server.supports_skills());
+        assert!(!server.supports_directory_read());
     }
 
     #[test]
