@@ -50,6 +50,9 @@ impl SessionManager for ClosingSessions {
 
     async fn has_session(&self, id: &SessionId) -> Result<bool, Self::Error> {
         let present = self.inner.has_session(id).await?;
+        // `OtherError` models a manager that still reports the session as present when
+        // the stream fails for an unrelated reason.
+        let present = present || matches!(self.race, Race::OtherError);
         if matches!(self.race, Race::RemovedAfterCheck) {
             self.inner.close_session(id).await?;
         }
@@ -219,12 +222,14 @@ async fn removed_session_is_restored_before_retry(
 
 #[tokio::test]
 async fn already_present_but_still_gone_returns_not_found() {
-    // restore_session finds the dead handle. The retry must not restore again
-    // or replace the entry ahead of the old worker's pending close_session.
+    // has_session reports the dead handle as absent, so the request tries a restore.
+    // restore_session still finds the handle (its old worker's close_session has not
+    // run) and must not replace it. The request runs once against it, gets "gone",
+    // and does not restore again.
     let (service, sessions) = service(Race::WorkerQuit, Some(Arc::new(Store::Available))).await;
     let response = service.handle(request(Method::POST, PING)).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert_eq!(sessions.stream_attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(sessions.stream_attempts.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
@@ -286,4 +291,49 @@ async fn cancelling_a_restore_wakes_waiters_and_allows_a_new_restore() {
 
     let next = service.handle(request(Method::GET, "")).await;
     assert_eq!(next.status(), StatusCode::OK);
+}
+
+mod real_manager {
+    //! The same situation without a wrapping manager: the real `LocalSessionManager`
+    //! holds a dead handle whose owner has not run `close_session` yet, and a session
+    //! store knows the session.
+    use super::*;
+
+    async fn local_service(
+        store: Arc<dyn SessionStore>,
+    ) -> (
+        StreamableHttpService<Plain, LocalSessionManager>,
+        Arc<LocalSessionManager>,
+    ) {
+        let manager = Arc::new(LocalSessionManager::default());
+        let (handle, worker) = create_local_session(ID, Default::default());
+        manager.sessions.write().await.insert(ID.into(), handle);
+        drop(worker);
+        let mut config = StreamableHttpServerConfig::default();
+        config.session_store = Some(store);
+        let service = StreamableHttpService::new(|| Ok(Plain), manager.clone(), config);
+        (service, manager)
+    }
+
+    #[rstest]
+    #[case::ping(Method::POST, PING)]
+    #[case::notification(Method::POST, NOTIFICATION)]
+    #[case::standalone(Method::GET, "")]
+    #[tokio::test]
+    async fn terminated_but_still_mapped_session_is_not_found_not_an_internal_error(
+        #[case] method: Method,
+        #[case] body: &'static str,
+    ) {
+        let (service, manager) = local_service(Arc::new(Store::Available)).await;
+        let response = service.handle(request(method, body)).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        // The dead handle is still owned by its pending close_session.
+        assert!(
+            manager
+                .sessions
+                .read()
+                .await
+                .contains_key(&SessionId::from(ID))
+        );
+    }
 }
