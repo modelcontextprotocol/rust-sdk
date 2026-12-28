@@ -7,6 +7,7 @@ on:
       - 'release-*'
   pull_request:
     branches: [ main, release ]
+  merge_group:
 
 env:
   CARGO_TERM_COLOR: always
@@ -363,7 +364,7 @@ jobs:
   benchmarks:
     name: Benchmarks
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request' || (github.ref_type == 'branch' && !github.event.created)
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && !github.event.created)
     env:
       BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
     steps:
