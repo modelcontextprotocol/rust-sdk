@@ -14,10 +14,13 @@ use std::sync::{
 use rmcp::{
     ClientHandler, ServerHandler,
     handler::server::{
+        prompt::InputResponses as PromptInputResponses,
+        router::{Router, prompt::PromptRoute},
         tool::{InputResponses as ToolInputResponses, RequestState},
         wrapper::Parameters,
     },
     model::*,
+    prompt, prompt_handler, prompt_router,
     service::{RequestContext, RoleClient, RoleServer, Service, ServiceError, serve_directly},
     tool, tool_handler, tool_router,
 };
@@ -132,6 +135,87 @@ impl ServerHandler for MacroMrtrServer {
     }
 }
 
+#[derive(Clone)]
+struct MacroMrtrPromptServer;
+
+#[prompt_router]
+impl MacroMrtrPromptServer {
+    #[prompt(description = "Greet a user after collecting their name")]
+    async fn greet(
+        &self,
+        Parameters(arguments): Parameters<MacroMrtrArguments>,
+        RequestState(request_state): RequestState,
+        PromptInputResponses(input_responses): PromptInputResponses,
+    ) -> Result<GetPromptResponse, ErrorData> {
+        match request_state.as_deref() {
+            None => Ok(single_elicitation("macro-prompt-state").into()),
+            Some("macro-prompt-state") => {
+                let name = input_responses
+                    .as_ref()
+                    .and_then(|responses| responses.get("answer"))
+                    .and_then(|response| response["content"]["name"].as_str())
+                    .ok_or_else(|| ErrorData::invalid_params("missing name response", None))?;
+                Ok(GetPromptResult::new(vec![PromptMessage::new_text(
+                    Role::Assistant,
+                    format!("{}, {name}", arguments.greeting),
+                )])
+                .into())
+            }
+            Some(other) => Err(ErrorData::invalid_params(
+                format!("unexpected request state {other:?}"),
+                None,
+            )),
+        }
+    }
+}
+
+#[prompt_handler]
+impl ServerHandler for MacroMrtrPromptServer {
+    fn get_info(&self) -> ServerConfig {
+        let mut info = ServerConfig::new(ServerCapabilities::builder().enable_prompts().build());
+        info.protocol_version = ProtocolVersion::V_2026_07_28;
+        info
+    }
+}
+
+/// A prompt route for `Router` that reads the MRTR retry fields straight from
+/// its `PromptContext`.
+fn routed_mrtr_prompt() -> PromptRoute<MrtrServer> {
+    PromptRoute::new_dyn(
+        Prompt::new(
+            "routed",
+            Some("Greet a user after collecting their name"),
+            None,
+        ),
+        |context| {
+            Box::pin(async move {
+                match context.request_state.as_deref() {
+                    None => Ok(single_elicitation("router-prompt-state").into()),
+                    Some("router-prompt-state") => {
+                        let name = context
+                            .input_responses
+                            .as_ref()
+                            .and_then(|responses| responses.get("answer"))
+                            .and_then(|response| response["content"]["name"].as_str())
+                            .ok_or_else(|| {
+                                ErrorData::invalid_params("missing name response", None)
+                            })?;
+                        Ok(GetPromptResult::new(vec![PromptMessage::new_text(
+                            Role::Assistant,
+                            format!("hello, {name}"),
+                        )])
+                        .into())
+                    }
+                    Some(other) => Err(ErrorData::invalid_params(
+                        format!("unexpected request state {other:?}"),
+                        None,
+                    )),
+                }
+            })
+        },
+    )
+}
+
 impl MrtrServer {
     fn call_tool_impl(
         &self,
@@ -218,6 +302,21 @@ impl MrtrServer {
                     Ok(InputRequiredResult::new(Some(requests), Some("url".into())).into())
                 }
                 Some(_) => Ok(CallToolResult::success(vec![ContentBlock::text("url-done")]).into()),
+            },
+            // Tool-enabled sampling, which `MrtrClient` does not declare.
+            "tool_sampling" => match responses {
+                None => {
+                    let InputRequest::CreateMessage(mut request) = sampling_request() else {
+                        unreachable!()
+                    };
+                    request.params.tool_choice = Some(ToolChoice::auto());
+                    let mut requests = InputRequests::new();
+                    requests.insert("sample".to_string(), InputRequest::CreateMessage(request));
+                    Ok(InputRequiredResult::new(Some(requests), Some("tools".into())).into())
+                }
+                Some(_) => {
+                    Ok(CallToolResult::success(vec![ContentBlock::text("tools-done")]).into())
+                }
             },
             // A declared form-mode request next to an undeclared URL-mode one.
             "mixed_modes" => match responses {
@@ -463,6 +562,46 @@ async fn tool_macro_receives_mrtr_retry_fields() -> anyhow::Result<()> {
             Ok(())
         },
     )
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn prompt_macro_receives_mrtr_retry_fields() -> anyhow::Result<()> {
+    with_pair(
+        MacroMrtrPromptServer,
+        ProtocolVersion::V_2026_07_28,
+        |client| async move {
+            let arguments = serde_json::from_value(json!({ "greeting": "hello" })).unwrap();
+            let result = client
+                .get_prompt(GetPromptRequestParams::new("greet").with_arguments(arguments))
+                .await?;
+            assert_eq!(
+                result.messages[0].content.as_text().unwrap().text,
+                "hello, Ferris"
+            );
+            Ok(())
+        },
+    )
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn router_prompt_route_receives_mrtr_retry_fields() -> anyhow::Result<()> {
+    let server = MrtrServer::default();
+    let calls = server.calls.clone();
+    let router = Router::new(server).with_prompt(routed_mrtr_prompt());
+    with_pair(router, ProtocolVersion::V_2026_07_28, |client| async move {
+        let result = client
+            .get_prompt(GetPromptRequestParams::new("routed"))
+            .await?;
+        assert_eq!(
+            result.messages[0].content.as_text().unwrap().text,
+            "hello, Ferris"
+        );
+        // The route answered both rounds; the wrapped handler was never asked.
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        Ok(())
+    })
     .await
 }
 
@@ -745,6 +884,23 @@ async fn undeclared_mode_in_two_request_round_fails_whole_round() -> anyhow::Res
         assert_eq!(URL_ELICITATIONS.load(Ordering::SeqCst), 0);
         // Only round 0 reached the server; the form answer was never sent.
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn undeclared_tool_sampling_input_request_is_rejected() -> anyhow::Result<()> {
+    let server = MrtrServer::default();
+    with_pair(server, ProtocolVersion::V_2026_07_28, |client| async move {
+        let err = client
+            .call_tool(CallToolRequestParams::new("tool_sampling"))
+            .await
+            .expect_err("a client without `sampling.tools` must not fulfill tool sampling");
+        let ServiceError::McpError(error) = err else {
+            panic!("expected an MCP error, got {err:?}");
+        };
+        assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
         Ok(())
     })
     .await

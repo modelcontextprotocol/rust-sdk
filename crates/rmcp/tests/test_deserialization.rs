@@ -487,3 +487,52 @@ mod request_id {
         assert!(matches!(message, JsonRpcMessage::Notification(_)));
     }
 }
+
+/// JSON Schema counts `-32603.0` as an integer, so a peer may write an error
+/// code that way. A reply that fails to parse never reaches the caller, whose
+/// request then stays pending.
+mod error_code {
+    use rmcp::model::{ErrorCode, JsonRpcMessage, ServerJsonRpcMessage};
+
+    fn parse(code: &str) -> Result<ServerJsonRpcMessage, serde_json::Error> {
+        serde_json::from_str(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":{code},"message":"boom"}}}}"#
+        ))
+    }
+
+    #[test]
+    fn integral_code_in_float_form_is_that_integer() {
+        for code in ["-32603", "-32603.0", "-3.2603e4"] {
+            assert_eq!(
+                serde_json::from_str::<ErrorCode>(code).unwrap(),
+                ErrorCode::INTERNAL_ERROR,
+                "code {code}"
+            );
+            let message = parse(code).unwrap_or_else(|error| panic!("code {code}: {error}"));
+            let JsonRpcMessage::Error(reply) = message else {
+                panic!("code {code} did not parse as an error: {message:?}");
+            };
+            assert_eq!(reply.error.code, ErrorCode::INTERNAL_ERROR, "code {code}");
+        }
+    }
+
+    #[test]
+    fn code_that_is_not_an_i32_is_rejected() {
+        for code in [
+            "-32603.5",
+            "2147483648",
+            "2147483648.0",
+            "-2147483649",
+            "-2147483649.0",
+            "null",
+            "\"-32603\"",
+        ] {
+            assert!(
+                serde_json::from_str::<ErrorCode>(code).is_err(),
+                "code {code} parsed directly"
+            );
+            let result = parse(code);
+            assert!(result.is_err(), "code {code} parsed as {result:?}");
+        }
+    }
+}

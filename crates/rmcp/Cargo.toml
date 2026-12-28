@@ -256,6 +256,11 @@ required-features = ["server", "client"]
 path = "tests/test_tool_macros.rs"
 
 [[test]]
+name = "test_cfg_routers"
+required-features = ["server", "macros"]
+path = "tests/test_cfg_routers.rs"
+
+[[test]]
 name = "test_with_python"
 required-features = [
   "reqwest",
@@ -455,6 +460,11 @@ required-features = ["client"]
 path = "tests/test_call_tool_contentless_reply.rs"
 
 [[test]]
+name = "test_empty_result_reply"
+required-features = ["client"]
+path = "tests/test_empty_result_reply.rs"
+
+[[test]]
 name = "test_abandoned_request_cancel"
 required-features = ["server", "client"]
 path = "tests/test_abandoned_request_cancel.rs"
@@ -596,3 +606,8 @@ path = "tests/test_session_close_inflight.rs"
 name = "test_shadow_stream_promotion"
 required-features = ["server", "client", "transport-streamable-http-server", "transport-streamable-http-client", "reqwest"]
 path = "tests/test_shadow_stream_promotion.rs"
+
+[[test]]
+name = "test_handler_panic"
+required-features = ["server", "client", "macros"]
+path = "tests/test_handler_panic.rs"

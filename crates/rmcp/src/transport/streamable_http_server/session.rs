@@ -108,6 +108,17 @@ pub trait SessionManager: Send + Sync + 'static {
     fn has_session(&self, id: &SessionId)
     -> impl Future<Output = Result<bool, Self::Error>> + Send;
 
+    /// Whether a session closed before it could accept the operation.
+    ///
+    /// After a successful [`has_session`](Self::has_session) check, the session
+    /// can still disappear during [`create_stream`](Self::create_stream),
+    /// [`create_standalone_stream`](Self::create_standalone_stream), or
+    /// [`accept_message`](Self::accept_message). The service may restore the
+    /// session and retry once, so only return `true` if no message was accepted.
+    fn is_session_gone(&self, _error: &Self::Error) -> bool {
+        false
+    }
+
     /// Close and remove the session.
     ///
     /// The service calls this for an HTTP DELETE request with

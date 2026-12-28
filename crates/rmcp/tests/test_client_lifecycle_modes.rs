@@ -115,7 +115,7 @@ async fn discover_startup_accepts_missing_optional_server_info() {
         let Some(ClientJsonRpcMessage::Error(error)) = server.receive().await else {
             panic!("expected unsolicited server request to be rejected");
         };
-        assert_eq!(error.error.code, ErrorCode::INVALID_PARAMS);
+        assert_eq!(error.error.code, ErrorCode::METHOD_NOT_FOUND);
         rejection_observed_tx
             .send(())
             .expect("signal observed rejection");
@@ -164,7 +164,7 @@ async fn discover_startup_accepts_missing_optional_server_info() {
     );
     rejection_observed_rx
         .await
-        .expect("server should observe association rejection");
+        .expect("server should observe the rejection");
     client.list_tools(None).await.expect("list tools");
     client.cancel().await.expect("cancel client");
     server_task.await.expect("server task");

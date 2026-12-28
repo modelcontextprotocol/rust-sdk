@@ -29,8 +29,8 @@ enum BoundedSseStreamError {
 struct SseEventSizeLimiter {
     max_size: usize,
     retained_size: usize,
-    line_size: usize,
-    line_is_comment: bool,
+    partial_line: Vec<u8>,
+    first_line: bool,
     previous_was_cr: bool,
 }
 
@@ -39,60 +39,101 @@ impl SseEventSizeLimiter {
         Self {
             max_size,
             retained_size: 0,
-            line_size: 0,
-            line_is_comment: false,
+            partial_line: Vec::new(),
+            first_line: true,
             previous_was_cr: false,
         }
     }
 
-    fn observe(&mut self, chunk: &[u8]) -> Result<(), ()> {
-        for &byte in chunk {
-            if self.previous_was_cr {
-                self.previous_was_cr = false;
-                if byte == b'\n' {
-                    continue;
-                }
+    fn observe(&mut self, chunk: &[u8], mut on_line: impl FnMut(&[u8])) -> Result<(), ()> {
+        for part in chunk.split_inclusive(|&byte| matches!(byte, b'\r' | b'\n')) {
+            if std::mem::take(&mut self.previous_was_cr) && part == b"\n" {
+                continue;
             }
 
-            match byte {
-                b'\r' => {
-                    self.finish_line()?;
-                    self.previous_was_cr = true;
-                }
-                b'\n' => self.finish_line()?,
-                _ => {
-                    if self.line_size == 0 {
-                        self.line_is_comment = byte == b':';
-                    }
-                    self.line_size = self.line_size.saturating_add(1);
-                    self.check_limit()?;
+            let (bytes, complete) = match part.split_last() {
+                Some((b'\r' | b'\n', bytes)) => (bytes, true),
+                _ => (part, false),
+            };
+            // Charge the raw bytes before buffering, discarding or replacing any fields.
+            let raw_len = self.partial_line.len().saturating_add(bytes.len());
+            if self.retained_size.saturating_add(raw_len) > self.max_size {
+                return Err(());
+            }
+            if !complete {
+                self.partial_line.extend_from_slice(bytes);
+                continue;
+            }
+            self.previous_was_cr = part.ends_with(b"\r");
+
+            let mut line = bytes;
+            if !self.partial_line.is_empty() {
+                self.partial_line.extend_from_slice(bytes);
+                line = &self.partial_line;
+            }
+            if std::mem::take(&mut self.first_line) {
+                line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+            }
+            if line.is_empty() {
+                self.retained_size = 0;
+            } else if !line.starts_with(b":") {
+                // Count one newline per field, including those joined into multiline data.
+                self.retained_size = self.retained_size.saturating_add(raw_len).saturating_add(1);
+                if self.retained_size > self.max_size {
+                    return Err(());
                 }
             }
+            on_line(line);
+            self.partial_line.clear();
         }
         Ok(())
     }
+}
 
-    fn finish_line(&mut self) -> Result<(), ()> {
-        if self.line_size == 0 {
-            self.retained_size = 0;
-        } else if !self.line_is_comment {
-            // The SSE parser inserts a newline when joining multiple data fields.
-            self.retained_size = self
-                .retained_size
-                .saturating_add(self.line_size)
-                .saturating_add(1);
-        }
-        self.line_size = 0;
-        self.line_is_comment = false;
-        self.check_limit()
-    }
+/// sse-stream 0.2 rejects unknown and repeated fields. Forward data in order and
+/// emit only the last valid event, id and retry lines at the event boundary.
+#[derive(Default)]
+struct SseLineNormalizer {
+    event: Option<String>,
+    id: Option<String>,
+    retry: Option<String>,
+}
 
-    fn check_limit(&self) -> Result<(), ()> {
-        if self.retained_size.saturating_add(self.line_size) > self.max_size {
-            Err(())
-        } else {
-            Ok(())
+impl SseLineNormalizer {
+    fn push_line(&mut self, line: &[u8], output: &mut String) {
+        if line.is_empty() {
+            for field in [self.event.take(), self.id.take(), self.retry.take()]
+                .into_iter()
+                .flatten()
+            {
+                output.push_str(&field);
+            }
+            output.push('\n');
+            return;
         }
+
+        let line = String::from_utf8_lossy(line);
+        let (name, value) = line.split_once(':').unwrap_or((&line, ""));
+        let field = match name {
+            "data" => {
+                output.push_str("data:");
+                output.push_str(value);
+                output.push('\n');
+                return;
+            }
+            "event" => &mut self.event,
+            "id" if !value.contains('\0') => &mut self.id,
+            "retry" => {
+                let digits = value.strip_prefix(' ').unwrap_or(value);
+                if !digits.bytes().all(|b| b.is_ascii_digit()) || digits.parse::<u64>().is_err() {
+                    return;
+                }
+                &mut self.retry
+            }
+            _ => return,
+        };
+        // Preserve the optional space after ':' for the decoder to remove exactly once.
+        *field = Some(format!("{name}:{value}\n"));
     }
 }
 
@@ -101,6 +142,7 @@ pin_project_lite::pin_project! {
         #[pin]
         inner: S,
         limiter: SseEventSizeLimiter,
+        normalizer: SseLineNormalizer,
         failed: bool,
     }
 }
@@ -123,13 +165,17 @@ where
 
         match ready!(this.inner.as_mut().poll_next(cx)) {
             Some(Ok(chunk)) => {
-                if this.limiter.observe(&chunk).is_err() {
+                let mut output = String::new();
+                let result = this.limiter.observe(&chunk, |line| {
+                    this.normalizer.push_line(line, &mut output);
+                });
+                if result.is_err() {
                     *this.failed = true;
                     Poll::Ready(Some(Err(BoundedSseStreamError::EventTooLarge {
                         max_size: this.limiter.max_size,
                     })))
                 } else {
-                    Poll::Ready(Some(Ok(chunk)))
+                    Poll::Ready(Some(Ok(Bytes::from(output))))
                 }
             }
             Some(Err(error)) => {
@@ -149,6 +195,7 @@ where
     let stream = BoundedSseByteStream {
         inner: stream,
         limiter: SseEventSizeLimiter::new(max_event_size),
+        normalizer: SseLineNormalizer::default(),
         failed: false,
     };
     SseStream::from_bytes_stream(stream).boxed()
@@ -413,8 +460,10 @@ where
                                 *this.server_retry_interval =
                                     Some(Duration::from_millis(new_server_retry));
                             }
+                            // An empty id resets the cursor. An omitted id leaves it unchanged.
                             if let Some(ref event_id) = sse.id {
-                                *this.last_event_id = Some(event_id.clone());
+                                *this.last_event_id =
+                                    (!event_id.is_empty()).then(|| event_id.clone());
                             }
                             // Only treat blank/`message` events as JSON-RPC payloads.
                             // Other control frames (endpoint, ping, etc.) are passed to
@@ -607,6 +656,115 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::unknown("foo: bar", Sse::default())]
+    #[case::bare_unknown("foo", Sse::default())]
+    #[case::case_sensitive("Data: ignored", Sse::default())]
+    #[case::event("event: ping\nevent: message", Sse::default().event("message"))]
+    #[case::id("id: old\nid: new", Sse::default().id("new"))]
+    #[case::retry("retry: 1\nretry:000", Sse::default().retry(0))]
+    #[case::empty_retry("retry:", Sse::default())]
+    #[case::invalid_retry("retry: abc", Sse::default())]
+    #[case::bare_event("event: ping\nevent", Sse::default().event(""))]
+    #[case::bare_id("id: old\nid", Sse::default().id(""))]
+    #[case::nul_id("id: good\nid: bad\0id", Sse::default().id("good"))]
+    #[case::invalid_after_valid(
+        "retry: 37\nretry\nretry:\nretry: -1\nretry: +1\nretry: 10ms\nretry: 1 2\n\
+         retry:  3\nretry: 4 \nretry: ５\nretry: 18446744073709551616",
+        Sse::default().retry(37)
+    )]
+    #[tokio::test]
+    async fn whatwg_fields_preserve_the_message(#[case] fields: &str, #[case] expected: Sse) {
+        let body = Bytes::from(format!("{fields}\ndata: ok\n\n"));
+        let source = futures::stream::iter([Ok::<_, std::io::Error>(body)]);
+        let mut stream = bounded_sse_stream(source, 1024);
+
+        assert_eq!(stream.next().await.unwrap().unwrap(), expected.data("ok"));
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn whatwg_lines_are_independent_of_chunk_boundaries() {
+        let body = Bytes::from_static(
+            "\u{feff}data:  한:글\r\n: comment\rdata\rdata:\tend\n\
+             event: ping\nevent: message\rid:1\nretry:10\r\r\
+             \u{feff}data: ignored\n\ndata\n\ndata: unfinished\n"
+                .as_bytes(),
+        );
+        for split in 0..=body.len() {
+            let source = futures::stream::iter([
+                Ok::<_, std::io::Error>(body.slice(..split)),
+                Ok(body.slice(split..)),
+            ]);
+            let mut stream = bounded_sse_stream(source, 1024);
+
+            assert_eq!(
+                stream.next().await.unwrap().unwrap(),
+                Sse::default()
+                    .data(" 한:글\n\n\tend")
+                    .event("message")
+                    .id("1")
+                    .retry(10),
+                "split at byte {split}"
+            );
+            assert_eq!(
+                stream.next().await.unwrap().unwrap(),
+                Sse::default().data("")
+            );
+            assert!(stream.next().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn whatwg_replaces_invalid_utf8_in_field_values() {
+        let source = futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+            b"data: a\xffb\nid: \xfe\n\n",
+        ))]);
+        let mut stream = bounded_sse_stream(source, 1024);
+
+        assert_eq!(
+            stream.next().await.unwrap().unwrap(),
+            Sse::default().data("a\u{fffd}b").id("\u{fffd}")
+        );
+    }
+
+    #[tokio::test]
+    async fn whatwg_ignored_lines_still_count_toward_the_raw_event_limit() {
+        let source = futures::stream::iter([
+            Ok::<_, std::io::Error>(Bytes::from_static(b"foo: abc\n")),
+            Ok(Bytes::from_static(b"retry: bad\n\n")),
+            Ok(Bytes::from_static(b"data: ok\n\n")),
+        ]);
+        let mut stream = bounded_sse_stream(source, 16);
+
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert!(is_event_too_large_error(&error));
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn whatwg_unknown_field_before_first_id_does_not_close_the_response() {
+        let source = futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+            b"foo: bar\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n\n",
+        ))]);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let stream = SseAutoReconnectStream::new_after_event_id(
+            bounded_sse_stream(source, 1024),
+            CountingReconnect {
+                attempts: attempts.clone(),
+            },
+            Arc::new(NeverRetry),
+        );
+        let mut stream = std::pin::pin!(stream);
+
+        assert!(matches!(
+            stream.next().await,
+            Some(Ok(ServerJsonRpcMessage::Response(_)))
+        ));
+        assert!(stream.next().await.is_none());
+        assert_eq!(attempts.load(Ordering::Relaxed), 0);
+    }
+
     #[tokio::test]
     async fn bounded_sse_stream_rejects_unterminated_event_over_limit() {
         let source = futures::stream::iter([
@@ -761,7 +919,10 @@ mod tests {
         let stream = SseAutoReconnectStream::new(
             bounded_sse_stream(source, 8),
             connector,
-            Arc::new(NeverRetry),
+            Arc::new(FixedInterval {
+                max_times: Some(1),
+                duration: Duration::ZERO,
+            }),
         );
         let mut stream = std::pin::pin!(stream);
 
@@ -801,14 +962,20 @@ mod tests {
         assert_eq!(attempts.load(Ordering::Relaxed), 0);
     }
 
+    #[rstest::rstest]
+    #[case::missing(b"")]
+    #[case::empty(b"id:\ndata:\n\n")]
+    #[case::reset(b"id: 17\ndata:\n\nid:\ndata:\n\n")]
+    #[case::bare_reset(b"id: 17\ndata:\n\nid\ndata:\n\n")]
     #[tokio::test]
-    async fn response_without_event_id_does_not_reconnect() {
+    async fn response_without_event_id_does_not_reconnect(#[case] body: &'static [u8]) {
+        let source = futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(body))]);
         let attempts = Arc::new(AtomicUsize::new(0));
         let connector = CountingReconnect {
             attempts: attempts.clone(),
         };
         let stream = SseAutoReconnectStream::new_after_event_id(
-            futures::stream::empty().boxed(),
+            bounded_sse_stream(source, 1024),
             connector,
             Arc::new(FixedInterval {
                 max_times: Some(1),

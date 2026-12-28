@@ -16,14 +16,23 @@ pub struct PromptHandlerAttribute {
 }
 
 pub fn prompt_handler(attr: TokenStream, input: TokenStream) -> syn::Result<TokenStream> {
+    let mut impl_block = syn::parse2::<ItemImpl>(input)?;
+
+    // `#[tool_handler]` generates `get_info` for both macros and detects this one by its
+    // attribute, which is gone once expanded. Move below it so it always expands first.
+    if has_sibling_handler(&impl_block, "tool_handler") {
+        impl_block
+            .attrs
+            .push(parse_quote! { #[rmcp::prompt_handler(#attr)] });
+        return Ok(quote! { #impl_block });
+    }
+
     let attribute = if attr.is_empty() {
         Default::default()
     } else {
         let attr_args = darling::ast::NestedMeta::parse_meta_list(attr)?;
         PromptHandlerAttribute::from_list(&attr_args)?
     };
-
-    let mut impl_block = syn::parse2::<ItemImpl>(input)?;
 
     let router_expr = attribute
         .router
@@ -36,10 +45,9 @@ pub fn prompt_handler(attr: TokenStream, input: TokenStream) -> syn::Result<Toke
             request: rmcp::model::GetPromptRequestParams,
             context: rmcp::service::RequestContext<rmcp::RoleServer>,
         ) -> Result<rmcp::model::GetPromptResponse, rmcp::ErrorData> {
-            let prompt_context = rmcp::handler::server::prompt::PromptContext::new(
+            let prompt_context = rmcp::handler::server::prompt::PromptContext::from_request(
                 self,
-                request.name,
-                request.arguments,
+                request,
                 context,
             );
             #router_expr.get_prompt(prompt_context).await
@@ -76,43 +84,17 @@ pub fn prompt_handler(attr: TokenStream, input: TokenStream) -> syn::Result<Toke
         }
     };
 
-    // Check if methods already exist and replace them if they do
-    let mut has_get_prompt = false;
-    let mut has_list_prompts = false;
-
-    for item in &mut impl_block.items {
-        if let ImplItem::Fn(fn_item) = item {
-            match fn_item.sig.ident.to_string().as_str() {
-                "get_prompt" => {
-                    *item = get_prompt_impl.clone();
-                    has_get_prompt = true;
-                }
-                "list_prompts" => {
-                    *item = list_prompts_impl.clone();
-                    has_list_prompts = true;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // Add methods if they don't exist
-    if !has_get_prompt {
+    if !has_method("get_prompt", &impl_block) {
         impl_block.items.push(get_prompt_impl);
     }
-    if !has_list_prompts {
+    if !has_method("list_prompts", &impl_block) {
         impl_block.items.push(list_prompts_impl);
     }
 
     // Auto-generate get_info() if not already provided
     if !has_method("get_info", &impl_block) {
-        // Detect whether tool_handler is also present — if so, it will generate get_info
-        // with both capabilities. Only generate here if tool_handler is NOT present.
-        if !has_sibling_handler(&impl_block, "tool_handler") {
-            let get_info_fn =
-                build_get_info(&impl_block, None, None, None, CallerCapability::Prompts)?;
-            impl_block.items.push(get_info_fn);
-        }
+        let get_info_fn = build_get_info(&impl_block, None, None, None, CallerCapability::Prompts)?;
+        impl_block.items.push(get_info_fn);
     }
 
     Ok(quote! {
@@ -137,9 +119,40 @@ mod test {
 
         // Check that the required methods were generated
         assert!(result_str.contains("async fn get_prompt"));
-        assert!(result_str.contains("PromptContext") && result_str.contains("new"));
+        // The whole request goes into the context, so the MRTR retry fields reach the handler.
+        assert!(result_str.contains("from_request"), "{result_str}");
         assert!(result_str.contains("async fn list_prompts"));
         assert!(result_str.contains("ListPromptsResult"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_prompt_handler_keeps_hand_written_methods() -> syn::Result<()> {
+        let input = quote! {
+            impl ServerHandler for MyPromptHandler {
+                async fn list_prompts(
+                    &self,
+                    request: Option<PaginatedRequestParams>,
+                    context: RequestContext<RoleServer>,
+                ) -> Result<ListPromptsResult, ErrorData> {
+                    hand_written_list_prompts()
+                }
+            }
+        };
+
+        let result_str = prompt_handler(TokenStream::new(), input)?.to_string();
+
+        assert!(
+            result_str.contains("hand_written_list_prompts"),
+            "{result_str}"
+        );
+        assert_eq!(
+            result_str.matches("fn list_prompts").count(),
+            1,
+            "{result_str}"
+        );
+        assert!(result_str.contains("async fn get_prompt"), "{result_str}");
 
         Ok(())
     }

@@ -414,27 +414,29 @@ impl ServerHandler for SqlQueryServer {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Initialize tracing
+    // Write logs and the banner to stderr; stdout carries MCP protocol messages.
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive(tracing::Level::INFO.into()))
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
         .init();
 
-    println!("MCP SQL Query Builder with Smart Completion");
-    println!("==========================================");
-    println!();
-    println!("This server demonstrates argument_names() value with progressive completion:");
-    println!("1. Start with operation type (SELECT, INSERT, UPDATE, DELETE)");
-    println!("2. Choose table name (users, orders, products)");
-    println!("3. Only relevant fields appear based on your operation!");
-    println!("   • SELECT/UPDATE: shows columns field");
-    println!("   • INSERT: shows values field");
-    println!("   • All operations: optional WHERE clause after step 2");
-    println!();
-    println!("To test with MCP Inspector:");
-    println!(
+    eprintln!("MCP SQL Query Builder with Smart Completion");
+    eprintln!("==========================================");
+    eprintln!();
+    eprintln!("This server demonstrates argument_names() value with progressive completion:");
+    eprintln!("1. Start with operation type (SELECT, INSERT, UPDATE, DELETE)");
+    eprintln!("2. Choose table name (users, orders, products)");
+    eprintln!("3. Only relevant fields appear based on your operation!");
+    eprintln!("   • SELECT/UPDATE: shows columns field");
+    eprintln!("   • INSERT: shows values field");
+    eprintln!("   • All operations: optional WHERE clause after step 2");
+    eprintln!();
+    eprintln!("To test with MCP Inspector:");
+    eprintln!(
         "npx @modelcontextprotocol/inspector cargo run -p mcp-server-examples --example servers_completion_stdio"
     );
-    println!();
+    eprintln!();
 
     let server = SqlQueryServer::new();
     let service = server.serve(stdio()).await.inspect_err(|e| {

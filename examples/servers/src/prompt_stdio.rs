@@ -374,26 +374,28 @@ impl ServerHandler for PromptServer {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Initialize tracing
+    // Write logs and the banner to stderr; stdout carries MCP protocol messages.
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive(tracing::Level::INFO.into()))
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
         .init();
 
-    println!("MCP Prompt Server Example");
-    println!("=======================");
-    println!();
-    println!("This server demonstrates various prompt patterns:");
-    println!("- Simple prompts without parameters");
-    println!("- Prompts with typed parameters");
-    println!("- Prompts using server state");
-    println!("- Multi-turn conversation prompts");
-    println!("- Error handling in prompts");
-    println!();
-    println!("To test with MCP Inspector:");
-    println!(
+    eprintln!("MCP Prompt Server Example");
+    eprintln!("=======================");
+    eprintln!();
+    eprintln!("This server demonstrates various prompt patterns:");
+    eprintln!("- Simple prompts without parameters");
+    eprintln!("- Prompts with typed parameters");
+    eprintln!("- Prompts using server state");
+    eprintln!("- Multi-turn conversation prompts");
+    eprintln!("- Error handling in prompts");
+    eprintln!();
+    eprintln!("To test with MCP Inspector:");
+    eprintln!(
         "npx @modelcontextprotocol/inspector cargo run -p mcp-server-examples --example servers_prompt_stdio"
     );
-    println!();
+    eprintln!();
 
     let server = PromptServer::new();
     let service = server.serve(stdio()).await.inspect_err(|e| {
