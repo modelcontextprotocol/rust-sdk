@@ -74,12 +74,50 @@ impl ServiceRole for RoleServer {
     fn validate_peer_request(peer_request: &Self::PeerReq) -> Result<(), ErrorData> {
         use serde::Deserialize as _;
 
-        use crate::model::{CallToolRequestMethod, CallToolRequestParams, ConstString as _};
+        use crate::model::{
+            CallToolRequestMethod, CallToolRequestParams, CancelTaskMethod, CancelTaskParams,
+            CompleteRequestMethod, CompleteRequestParams, ConstString as _, DiscoverRequestMethod,
+            DiscoverRequestParams, GetPromptRequestMethod, GetPromptRequestParams,
+            GetSkillRequestMethod, GetSkillRequestParams, GetTaskMethod, GetTaskParams,
+            InitializeRequestParams, InitializeResultMethod, ListPromptsRequestMethod,
+            ListResourceTemplatesRequestMethod, ListResourcesRequestMethod,
+            ListSkillsRequestMethod, ListToolsRequestMethod, PaginatedRequestParams,
+            PingRequestMethod, ReadResourceDirectoryRequestMethod,
+            ReadResourceDirectoryRequestParams, ReadResourceRequestMethod,
+            ReadResourceRequestParams, SetLevelRequestMethod, SetLevelRequestParams,
+            SubscribeRequestMethod, SubscribeRequestParams, SubscriptionsListenRequestMethod,
+            SubscriptionsListenRequestParams, UnsubscribeRequestMethod, UnsubscribeRequestParams,
+            UpdateTaskMethod, UpdateTaskParams,
+        };
 
-        if let ClientRequest::CustomRequest(request) = peer_request
-            && request.method == CallToolRequestMethod::VALUE
-        {
-            let detail = match &request.params {
+        fn required_detail<P: serde::de::DeserializeOwned>(
+            method: &str,
+            params: Option<&serde_json::Value>,
+        ) -> Option<String> {
+            match params {
+                Some(params) => P::deserialize(params).err().map(|err| err.to_string()),
+                None => Some(format!("missing params object for {method}")),
+            }
+        }
+
+        fn optional_detail<P: serde::de::DeserializeOwned>(
+            params: Option<&serde_json::Value>,
+        ) -> Option<String> {
+            params.and_then(|params| P::deserialize(params).err().map(|err| err.to_string()))
+        }
+
+        fn no_param_detail(params: Option<&serde_json::Value>) -> Option<String> {
+            params.and_then(|params| {
+                (!params.is_object()).then(|| "expected params to be an object".to_string())
+            })
+        }
+
+        let ClientRequest::CustomRequest(request) = peer_request else {
+            return Ok(());
+        };
+        let params = request.params.as_ref();
+        let detail = match request.method.as_str() {
+            CallToolRequestMethod::VALUE => match params {
                 Some(params) => ["arguments", "inputResponses", "requestState"]
                     .into_iter()
                     .find(|&field| params.get(field) == Some(&serde_json::Value::Null))
@@ -90,13 +128,55 @@ impl ServiceRole for RoleServer {
                             .map(|err| err.to_string())
                     }),
                 None => Some("missing params object for tools/call".to_string()),
-            };
-            return Err(ErrorData::invalid_params(
-                "invalid parameters for tools/call",
-                detail.map(|message| serde_json::json!({ "detail": message })),
-            ));
-        }
-        Ok(())
+            },
+            InitializeResultMethod::VALUE => {
+                required_detail::<InitializeRequestParams>(&request.method, params)
+            }
+            DiscoverRequestMethod::VALUE => {
+                required_detail::<DiscoverRequestParams>(&request.method, params)
+            }
+            PingRequestMethod::VALUE => no_param_detail(params),
+            CompleteRequestMethod::VALUE => {
+                required_detail::<CompleteRequestParams>(&request.method, params)
+            }
+            SetLevelRequestMethod::VALUE => {
+                required_detail::<SetLevelRequestParams>(&request.method, params)
+            }
+            GetPromptRequestMethod::VALUE => {
+                required_detail::<GetPromptRequestParams>(&request.method, params)
+            }
+            ListPromptsRequestMethod::VALUE
+            | ListResourcesRequestMethod::VALUE
+            | ListResourceTemplatesRequestMethod::VALUE
+            | ListToolsRequestMethod::VALUE
+            | ListSkillsRequestMethod::VALUE => optional_detail::<PaginatedRequestParams>(params),
+            ReadResourceRequestMethod::VALUE => {
+                required_detail::<ReadResourceRequestParams>(&request.method, params)
+            }
+            SubscriptionsListenRequestMethod::VALUE => {
+                required_detail::<SubscriptionsListenRequestParams>(&request.method, params)
+            }
+            SubscribeRequestMethod::VALUE => {
+                required_detail::<SubscribeRequestParams>(&request.method, params)
+            }
+            UnsubscribeRequestMethod::VALUE => {
+                required_detail::<UnsubscribeRequestParams>(&request.method, params)
+            }
+            GetTaskMethod::VALUE => required_detail::<GetTaskParams>(&request.method, params),
+            UpdateTaskMethod::VALUE => required_detail::<UpdateTaskParams>(&request.method, params),
+            CancelTaskMethod::VALUE => required_detail::<CancelTaskParams>(&request.method, params),
+            GetSkillRequestMethod::VALUE => {
+                required_detail::<GetSkillRequestParams>(&request.method, params)
+            }
+            ReadResourceDirectoryRequestMethod::VALUE => {
+                required_detail::<ReadResourceDirectoryRequestParams>(&request.method, params)
+            }
+            _ => return Ok(()),
+        };
+        Err(ErrorData::invalid_params(
+            format!("invalid parameters for {}", request.method),
+            detail.map(|message| serde_json::json!({ "detail": message })),
+        ))
     }
 
     fn enforce_outbound_request(peer: &Peer<Self>) -> Result<(), ServiceError> {
@@ -1533,5 +1613,96 @@ impl Peer<RoleServer> {
             .await?
             .action;
         Ok(action)
+    }
+}
+
+#[cfg(test)]
+mod validate_peer_request_tests {
+    use super::*;
+    use crate::model::{ClientJsonRpcMessage, ErrorCode};
+
+    fn parse_request(json: serde_json::Value) -> ClientRequest {
+        let msg: ClientJsonRpcMessage = serde_json::from_value(json).expect("valid json-rpc");
+        match msg {
+            ClientJsonRpcMessage::Request(req) => req.request,
+            other => panic!("expected request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_known_client_methods_with_invalid_params() {
+        let wire_cases = [
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call"}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {}}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": 7, "arguments": {}}}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "ok", "arguments": "x"}}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "prompts/get", "params": {"name": 7}}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 6, "method": "prompts/get"}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": {"uri": 7}}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 8, "method": "resources/subscribe", "params": {}}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 9, "method": "resources/unsubscribe", "params": {"uri": 42}}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 10, "method": "completion/complete", "params": {}}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 11, "method": "logging/setLevel", "params": {"level": "bogus"}}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 12, "method": "subscriptions/listen", "params": {}}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 13, "method": "tasks/get", "params": {}}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 14, "method": "tasks/update", "params": {}}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 15, "method": "tasks/cancel", "params": {}}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 16, "method": "skills/get", "params": {}}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 17, "method": "resources/directory/read", "params": {}}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 18, "method": "initialize", "params": {}}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 19, "method": "server/discover"}),
+        ];
+
+        for case in wire_cases {
+            let method = case["method"].as_str().unwrap().to_owned();
+            let request = parse_request(case);
+            assert!(
+                matches!(request, ClientRequest::CustomRequest(_)),
+                "expected malformed `{method}` to fall through to CustomRequest, got {request:?}"
+            );
+            let err = RoleServer::validate_peer_request(&request)
+                .expect_err(&format!("expected INVALID_PARAMS for malformed `{method}`"));
+            assert_eq!(
+                err.code,
+                ErrorCode::INVALID_PARAMS,
+                "expected -32602 for malformed `{method}`, got {err:?}"
+            );
+        }
+
+        let custom_fallback_cases = [
+            ("tools/list", Some(serde_json::json!({"cursor": 123}))),
+            ("prompts/list", Some(serde_json::json!({"cursor": 123}))),
+            ("resources/list", Some(serde_json::json!({"cursor": 123}))),
+            (
+                "resources/templates/list",
+                Some(serde_json::json!({"cursor": 123})),
+            ),
+            ("skills/list", Some(serde_json::json!({"cursor": 123}))),
+            ("ping", Some(serde_json::json!("bad"))),
+        ];
+
+        for (method, params) in custom_fallback_cases {
+            let request =
+                ClientRequest::CustomRequest(crate::model::CustomRequest::new(method, params));
+            let err = RoleServer::validate_peer_request(&request)
+                .expect_err(&format!("expected INVALID_PARAMS for malformed `{method}`"));
+            assert_eq!(
+                err.code,
+                ErrorCode::INVALID_PARAMS,
+                "expected -32602 for malformed `{method}`, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_unknown_custom_methods_to_reach_custom_handler() {
+        let request = parse_request(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "fixture/unknown",
+            "params": {"any": 1}
+        }));
+        assert!(matches!(request, ClientRequest::CustomRequest(_)));
+        assert_eq!(RoleServer::validate_peer_request(&request), Ok(()));
     }
 }
