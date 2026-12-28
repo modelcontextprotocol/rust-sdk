@@ -685,10 +685,22 @@ impl Drop for AbandonedRequestGuard<'_> {
 /// channel first; only a full queue falls back to a spawned awaited
 /// cancellation on the consumer's runtime.
 fn retire_lagged_subscription(peer: &Peer<RoleClient>, id: &RequestId) {
-    if !peer.state.finish_lagged(id) {
-        return;
+    {
+        // Finish and retire the in-flight marker under the responses
+        // lock, serializing with failed-cancel restoration: a handler
+        // that already read `Some(false)` reinserts the ID under the
+        // same lock, so it either runs entirely before this section
+        // (the restored ID is removed here) or entirely after (it
+        // sees the finished marker and reclaims instead of restoring).
+        // Without the lock, the queue-full no-runtime path below could
+        // remove both markers inside restoration and leave its cached
+        // restore as an orphan in-flight ID.
+        let _responses = peer.state.lock();
+        if !peer.state.finish_lagged(id) {
+            return;
+        }
+        peer.state.remove_in_flight_exact(id);
     }
-    peer.state.remove_in_flight_exact(id);
     // Queue a best-effort cancellation first through the
     // runtime-independent outbound channel while the finished lagged
     // marker authorizes it: the consumer may be dropping on a plain
@@ -705,7 +717,7 @@ fn retire_lagged_subscription(peer: &Peer<RoleClient>, id: &RequestId) {
     // The outbound queue is full: drive one awaited cancellation so it
     // is queued once space frees, coalesced onto any pending write.
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        peer.state.remove_lagged(id);
+        peer.state.remove_lagged_markers(id);
         return;
     };
     let peer = peer.clone();
@@ -722,8 +734,7 @@ fn retire_lagged_subscription(peer: &Peer<RoleClient>, id: &RequestId) {
     impl Drop for ReclaimOnDrop {
         fn drop(&mut self) {
             if self.armed {
-                self.peer.state.remove_lagged(&self.id);
-                self.peer.state.remove_in_flight_exact(&self.id);
+                self.peer.state.remove_lagged_markers(&self.id);
             }
         }
     }
@@ -743,8 +754,7 @@ fn retire_lagged_subscription(peer: &Peer<RoleClient>, id: &RequestId) {
             .await
             .is_err()
         {
-            peer.state.remove_lagged(&id);
-            peer.state.remove_in_flight_exact(&id);
+            peer.state.remove_lagged_markers(&id);
         }
         guard.armed = false;
     });
@@ -3108,6 +3118,50 @@ mod tests {
             peer.state.lagged_state(&id),
             None,
             "unpolled lagged-reclaim task retained the lagged marker"
+        );
+    }
+
+    /// No-runtime lagged retirement with a full outbound queue must
+    /// serialize its marker removal with failed-cancel restoration
+    /// under the responses lock: a failure handler that already read
+    /// `Some(false)` reinserts the in-flight ID under that lock, and
+    /// retirement running inside the same window would leave the
+    /// restored ID orphaned with no lagged marker and no owner.
+    #[test]
+    fn no_runtime_lagged_retirement_serializes_with_failure_restore() {
+        let (peer, _outbound) =
+            Peer::<RoleClient>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        let id = RequestId::Number(10);
+        peer.state.insert_lagged(id.clone(), false);
+        peer.state.lock_in_flight().insert(id.clone());
+        // Fill the outbound queue so retirement cannot queue a
+        // cancellation and takes the no-runtime removal path.
+        let mut filler = 1000;
+        while peer.try_cancel_request(RequestId::Number(filler), None) {
+            filler += 1;
+        }
+        // Hold the responses lock as a failure handler mid-restore:
+        // it has read `Some(false)` and is about to reinsert the ID.
+        let responses = peer.state.lock();
+        assert_eq!(peer.state.lagged_state(&id), Some(false));
+        let peer_for_thread = peer.clone();
+        let id_for_thread = id.clone();
+        let retire = std::thread::spawn(move || {
+            retire_lagged_subscription(&peer_for_thread, &id_for_thread);
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        // The handler restores tracking, then releases the lock.
+        peer.state.lock_in_flight().insert(id.clone());
+        drop(responses);
+        retire.join().unwrap();
+        assert_eq!(
+            peer.state.lagged_state(&id),
+            None,
+            "no-runtime lagged retirement retained the lagged marker"
+        );
+        assert!(
+            !peer.state.lock_in_flight().contains(&id),
+            "failure restore left an orphan in-flight ID after lagged retirement"
         );
     }
 

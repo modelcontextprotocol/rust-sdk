@@ -779,6 +779,20 @@ impl<T, N> PeerState<T, N> {
         self.lock_lagged().remove(request_id).is_some()
     }
 
+    /// Remove both lagged-retirement markers under the responses lock,
+    /// serializing with failed-cancel restoration, which rechecks the
+    /// lagged marker and reinserts the in-flight ID under the same
+    /// lock: restoration either runs entirely before this removal
+    /// (its restored ID is removed here) or entirely after (it sees
+    /// no lagged marker and restores none). Removing the markers
+    /// without the lock could interleave inside restoration and leave
+    /// its cached restore as an orphan in-flight ID.
+    fn remove_lagged_markers(&self, request_id: &RequestId) {
+        let _responses = self.lock();
+        self.remove_lagged(request_id);
+        self.remove_in_flight_exact(request_id);
+    }
+
     fn clear_lagged(&self) {
         self.lock_lagged().clear();
     }
@@ -1272,11 +1286,36 @@ impl<R: ServiceRole> RequestHandle<R> {
                 || lagged_unfinished
                 || (retargeted && !original_closed_waiter))
             {
-                self.registration
-                    .cancel_dropped
-                    .store(true, Ordering::Release);
-                if let Some(state) = orig_state.as_ref() {
-                    state.remove_in_flight_exact(&self.registration.id);
+                // Revalidate under the responses lock before retiring:
+                // a receiver-only transfer leaves id/peer unchanged,
+                // and the queued original may have registered its live
+                // waiter (and tracking) after the lookup above returned
+                // `None`. Registration publishes responder and marker
+                // under the same lock, so either it already ran (live
+                // responder or unfinished lagged owner: preserve both)
+                // or it runs after this retirement, where a live
+                // transferred waiter still inserts tracking despite
+                // `cancel_dropped` and a dead one inserts none.
+                match orig_state.as_ref() {
+                    Some(state) => {
+                        let responses = state.lock();
+                        let waiter_live = responses
+                            .get(&self.registration.id)
+                            .is_some_and(|pending| !pending.responder.is_closed());
+                        let lagged_unfinished =
+                            state.lagged_state(&self.registration.id) == Some(false);
+                        if !waiter_live && !lagged_unfinished {
+                            self.registration
+                                .cancel_dropped
+                                .store(true, Ordering::Release);
+                            state.remove_in_flight_exact(&self.registration.id);
+                        }
+                    }
+                    None => {
+                        self.registration
+                            .cancel_dropped
+                            .store(true, Ordering::Release);
+                    }
                 }
             }
         } else if retargeted
@@ -5526,6 +5565,67 @@ mod request_timeout_tests {
             "retained lagged marker left unfinished with no owner to retire it"
         );
         assert!(peer.state.lock_in_flight().contains(&id));
+    }
+
+    /// Receiver-only transfer with the original request still queued:
+    /// registration can land after the timeout's response-map lookup
+    /// returned `None`. A dropped timeout cancellation must revalidate
+    /// waiter liveness before retiring the newly registered ID, or a
+    /// later cancel of the live original is suppressed.
+    #[tokio::test]
+    async fn dropped_timeout_cancel_revalidates_queued_live_registration() {
+        let (peer, _outbound) =
+            Peer::<RoleServer>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        let mut handle = peer
+            .send_request_with_option(
+                crate::model::ServerRequest::PingRequest(Default::default()),
+                PeerRequestOptions::no_options(),
+            )
+            .await
+            .unwrap();
+        let id = handle.id.clone();
+        let (_sender, replacement) = tokio::sync::oneshot::channel();
+        let _transferred = std::mem::replace(&mut handle.rx, replacement);
+        let permits = peer
+            .state
+            .timeout_cancellation_semaphore
+            .get_or_init(|| {
+                Arc::new(Semaphore::new(
+                    Peer::<RoleServer>::CLIENT_CHANNEL_BUFFER_SIZE,
+                ))
+            })
+            .clone()
+            .try_acquire_many_owned(Peer::<RoleServer>::CLIENT_CHANNEL_BUFFER_SIZE as u32)
+            .unwrap();
+        // Park the timeout after its response-map lookup (still queued,
+        // so `None`) on the lagged lock, then register the live waiter
+        // and its tracking as the service loop would.
+        let lagged = peer.state.lock_lagged();
+        let timeout = std::thread::spawn(move || {
+            handle.send_timeout_cancel_notification("request timeout");
+            handle
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let (responder, _live_receiver) = tokio::sync::oneshot::channel();
+        peer.state.lock().insert(
+            id.clone(),
+            PendingResponse {
+                responder,
+                is_subscription: false,
+            },
+        );
+        peer.state.lock_in_flight().insert(id.clone());
+        drop(lagged);
+        let _handle = timeout.join().unwrap();
+        assert!(
+            peer.state.lock().contains_key(&id),
+            "dropped timeout cancel discarded the live registered waiter"
+        );
+        assert!(
+            peer.state.lock_in_flight().contains(&id),
+            "dropped timeout cancel retired a queued live registration's ID"
+        );
+        drop(permits);
     }
 
     #[tokio::test]
