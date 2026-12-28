@@ -9,15 +9,18 @@
 use std::{
     borrow::Cow,
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use futures::Stream;
 use rmcp::{
-    ErrorData, RoleServer, ServerHandler, ServiceExt,
+    ClientLifecycleMode, ClientServiceExt, ErrorData, RoleServer, ServerHandler, ServiceExt,
     model::{
-        ClientConfig, ClientJsonRpcMessage, ErrorCode, InitializeRequestParams, InitializeResult,
-        ProtocolVersion, ServerJsonRpcMessage,
+        ClientConfig, ClientJsonRpcMessage, DiscoverRequestMethod, DiscoverResult, ErrorCode,
+        InitializeRequestParams, InitializeResult, ProtocolVersion, ServerJsonRpcMessage,
     },
     service::{ClientInitializeError, RequestContext},
     transport::{
@@ -983,6 +986,31 @@ impl ServerHandler for RejectingInitializeHandler {
 }
 
 #[derive(Clone, Default)]
+struct LegacyRejectingInitializeHandler {
+    discover_calls: Arc<AtomicUsize>,
+    initialize_calls: Arc<AtomicUsize>,
+}
+
+impl ServerHandler for LegacyRejectingInitializeHandler {
+    async fn discover(
+        &self,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<DiscoverResult, ErrorData> {
+        self.discover_calls.fetch_add(1, Ordering::SeqCst);
+        Err(ErrorData::method_not_found::<DiscoverRequestMethod>())
+    }
+
+    async fn initialize(
+        &self,
+        _request: InitializeRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, ErrorData> {
+        self.initialize_calls.fetch_add(1, Ordering::SeqCst);
+        Err(ErrorData::invalid_request("not allowed", None))
+    }
+}
+
+#[derive(Clone, Default)]
 struct ModernOnlyHandler;
 
 const MODERN_ONLY_VERSIONS: &[ProtocolVersion] = &[ProtocolVersion::V_2026_07_28];
@@ -1212,20 +1240,6 @@ async fn test_client_requiring_session_preserves_initialize_jsonrpc_error() -> a
         other => panic!("expected ClientInitializeError::JsonRpcError, got: {other:?}"),
     }
 
-    // Fallback initialize (modern HTTP falling back to legacy initialize) with allow_stateless = false
-    // must also preserve the server's JSON-RPC error instead of failing on missing session ID.
-    let mut fallback_cfg =
-        StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}/mcp"));
-    fallback_cfg.allow_stateless = false;
-    let fallback_transport = StreamableHttpClientTransport::from_config(fallback_cfg);
-    match ClientConfig::default().serve(fallback_transport).await {
-        Err(ClientInitializeError::JsonRpcError(error)) => {
-            assert_eq!(error.code, ErrorCode::INVALID_REQUEST);
-            assert_eq!(error.message, "not allowed");
-        }
-        other => panic!("expected fallback ClientInitializeError::JsonRpcError, got: {other:?}"),
-    }
-
     assert_eq!(
         store.len().await,
         0,
@@ -1238,6 +1252,83 @@ async fn test_client_requiring_session_preserves_initialize_jsonrpc_error() -> a
 
     ct.cancel();
     server.await?;
+
+    // Fallback initialize (Auto probing server/discover against a legacy server that rejects it)
+    // with allow_stateless = false must preserve the server's JSON-RPC error instead of failing
+    // on missing session ID.
+    let fallback_handler = LegacyRejectingInitializeHandler::default();
+    let discover_calls = fallback_handler.discover_calls.clone();
+    let initialize_calls = fallback_handler.initialize_calls.clone();
+    let fallback_session_manager = Arc::new(RecordingSessionManager::default());
+    let ct_fallback = CancellationToken::new();
+    let (addr_fallback, server_fallback) = spawn_handler_server(
+        move || fallback_handler.clone(),
+        Some(store.clone()),
+        fallback_session_manager.clone(),
+        &ct_fallback,
+    );
+    let mut fallback_cfg =
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{addr_fallback}/mcp"));
+    fallback_cfg.allow_stateless = false;
+    let fallback_transport = StreamableHttpClientTransport::from_config(fallback_cfg);
+    match ClientConfig::default()
+        .serve_with_lifecycle(
+            fallback_transport,
+            ClientLifecycleMode::Auto {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                legacy_version: Some(ProtocolVersion::V_2025_11_25),
+            },
+        )
+        .await
+    {
+        Err(ClientInitializeError::LegacyFallbackFailed { discover, fallback }) => {
+            assert!(
+                matches!(
+                    *discover,
+                    ClientInitializeError::JsonRpcError(ref error)
+                        if error.code == ErrorCode::METHOD_NOT_FOUND
+                ),
+                "expected discover METHOD_NOT_FOUND, got: {discover:?}"
+            );
+            match *fallback {
+                ClientInitializeError::JsonRpcError(error) => {
+                    assert_eq!(error.code, ErrorCode::INVALID_REQUEST);
+                    assert_eq!(error.message, "not allowed");
+                }
+                other => {
+                    panic!("expected fallback ClientInitializeError::JsonRpcError, got: {other:?}")
+                }
+            }
+        }
+        other => panic!("expected ClientInitializeError::LegacyFallbackFailed, got: {other:?}"),
+    }
+    assert_eq!(
+        discover_calls.load(Ordering::SeqCst),
+        1,
+        "Auto lifecycle must probe server/discover before falling back"
+    );
+    assert_eq!(
+        initialize_calls.load(Ordering::SeqCst),
+        1,
+        "Auto lifecycle must fall back to initialize after server/discover fails"
+    );
+    assert_eq!(
+        store.len().await,
+        0,
+        "rejected fallback initialize must not persist any session"
+    );
+    assert!(
+        fallback_session_manager
+            .inner
+            .sessions
+            .read()
+            .await
+            .is_empty(),
+        "rejected fallback initialize must not leave an in-memory session behind"
+    );
+
+    ct_fallback.cancel();
+    server_fallback.await?;
 
     // Protocol-version mismatch with allow_stateless = false must also preserve UNSUPPORTED_PROTOCOL_VERSION.
     let ct_ver = CancellationToken::new();
