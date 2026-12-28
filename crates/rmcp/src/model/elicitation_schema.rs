@@ -1300,6 +1300,32 @@ impl<'de> Deserialize<'de> for ElicitationSchema {
     }
 }
 
+/// Replaces `anyOf: [T, {"const": null}]` with the keywords of `T`.
+///
+/// This is the generated form of an `Option` that cannot be made nullable in
+/// place, such as an optional titled enum. Keywords already on the property win,
+/// because they describe the field rather than its type.
+#[cfg(feature = "schemars")]
+fn unwrap_nullable_any_of(property: &mut crate::model::JsonObject) {
+    use serde_json::Value;
+
+    let Some(Value::Array(branches)) = property.get("anyOf") else {
+        return;
+    };
+    let is_null = |branch: &Value| branch.get("const").is_some_and(Value::is_null);
+    let inner = match branches.as_slice() {
+        [Value::Object(inner), null] | [null, Value::Object(inner)] if is_null(null) => {
+            inner.clone()
+        }
+        _ => return,
+    };
+
+    property.remove("anyOf");
+    for (key, value) in inner {
+        property.entry(key).or_insert(value);
+    }
+}
+
 #[cfg(feature = "schemars")]
 fn strip_nullable_properties(schema: &mut crate::model::JsonObject) {
     use serde_json::Value;
@@ -1309,6 +1335,8 @@ fn strip_nullable_properties(schema: &mut crate::model::JsonObject) {
     };
 
     for property in properties.values_mut().filter_map(Value::as_object_mut) {
+        unwrap_nullable_any_of(property);
+
         // Schemars can include JSON null as a choice for Option<Enum>.
         // MCP form enums have string choices and use required to express optionality.
         if let Some(Value::Array(choices)) = property.get_mut("enum")
@@ -2601,6 +2629,76 @@ mod tests {
             assert_eq!(schema["properties"]["score"], json!({"type": "number"}));
             assert_eq!(schema["required"], json!(["required_choice"]));
             Ok(())
+        }
+
+        #[test]
+        fn optional_titled_enum_inference_preserves_choices() -> Result<()> {
+            fn default_titled() -> Option<TitledEnum> {
+                Some(TitledEnum::SecondValue)
+            }
+
+            #[derive(JsonSchema)]
+            #[allow(dead_code)]
+            struct Form {
+                plain: Option<TitledEnum>,
+                #[schemars(title = "Field title", description = "Field description")]
+                #[serde(default = "default_titled")]
+                annotated: Option<TitledEnum>,
+                #[serde(default)]
+                null_default: Option<TitledEnum>,
+                required: TitledEnum,
+            }
+
+            let schema = serde_json::to_value(ElicitationSchema::from_type::<Form>()?)?;
+            let choices = json!([
+                {"const": "FirstValue", "title": "Title for the first value"},
+                {"const": "SecondValue", "title": "Title for the second value"}
+            ]);
+
+            assert_eq!(
+                schema["properties"],
+                json!({
+                    "plain": {"type": "string", "oneOf": choices},
+                    "annotated": {
+                        "type": "string",
+                        "title": "Field title",
+                        "description": "Field description",
+                        "oneOf": choices,
+                        "default": "SecondValue"
+                    },
+                    "null_default": {"type": "string", "oneOf": choices},
+                    "required": {"type": "string", "oneOf": choices},
+                })
+            );
+            assert_eq!(schema["required"], json!(["required"]));
+            Ok(())
+        }
+
+        #[test]
+        fn generated_property_normalization_unwraps_nullable_any_of() {
+            let mut schema = json!({
+                "properties": {
+                    "optional": {
+                        "title": "field",
+                        "anyOf": [
+                            {"type": "string", "title": "inner", "description": "inner"},
+                            {"const": null, "nullable": true}
+                        ]
+                    },
+                    "two_types": {
+                        "anyOf": [{"type": "string"}, {"type": "number"}, {"const": null}]
+                    },
+                    "not_nullable": {"anyOf": [{"type": "string"}]},
+                }
+            });
+            let expected = json!({
+                "optional": {"type": "string", "title": "field", "description": "inner"},
+                "two_types": schema["properties"]["two_types"],
+                "not_nullable": schema["properties"]["not_nullable"],
+            });
+            strip_nullable_properties(schema.as_object_mut().unwrap());
+
+            assert_eq!(schema["properties"], expected);
         }
 
         #[test]
