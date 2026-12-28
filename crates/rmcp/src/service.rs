@@ -787,6 +787,7 @@ impl<T, N> PeerState<T, N> {
     /// no lagged marker and restores none). Removing the markers
     /// without the lock could interleave inside restoration and leave
     /// its cached restore as an orphan in-flight ID.
+    #[cfg(feature = "client")]
     fn remove_lagged_markers(&self, request_id: &RequestId) {
         let _responses = self.lock();
         self.remove_lagged(request_id);
