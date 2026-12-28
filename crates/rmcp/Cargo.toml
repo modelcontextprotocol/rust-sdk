@@ -323,6 +323,11 @@ required-features = ["server", "client", "macros"]
 path = "tests/test_progress_subscriber.rs"
 
 [[test]]
+name = "test_notification_order"
+required-features = ["server", "client", "macros"]
+path = "tests/test_notification_order.rs"
+
+[[test]]
 name = "test_request_timeout_progress"
 required-features = ["server", "client", "macros"]
 path = "tests/test_request_timeout_progress.rs"
