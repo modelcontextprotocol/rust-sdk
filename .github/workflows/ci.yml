@@ -467,13 +467,21 @@ jobs:
         run: |
           rustup target add wasm32-wasip2
 
+      # `wasm32-wasip3` ships with Rust 1.100 and later, newer than the
+      # toolchain pinned in rust-toolchain.toml.
+      - name: Install stable with target WASI preview 3
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-wasip3
+
       - name: Build examples
         run: |
           for dir in examples/*/ ; do
             if [ -f "$dir/Cargo.toml" ]; then
               echo "Building $dir"
 
-              if [[ "$dir" == *"wasi"* ]]; then
+              if [[ "$dir" == *"wasip3"* ]]; then
+                cargo +stable build --manifest-path "$dir/Cargo.toml" --target wasm32-wasip3
+              elif [[ "$dir" == *"wasi"* ]]; then
                 cargo build --manifest-path "$dir/Cargo.toml" --target wasm32-wasip2
               else
                 cargo build --manifest-path "$dir/Cargo.toml" --all-features --tests

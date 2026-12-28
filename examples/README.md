@@ -76,6 +76,7 @@ see [servers/README.md](servers/README.md)
 # WASI
 
 - [WASI-P2 runtime](wasi) How it works with wasip2
+- [WASI-P3 client](wasip3-client) An MCP client compiled to `wasm32-wasip3` that talks to a remote server over Streamable HTTP
 
 ## Use Mcp Inspector
 
