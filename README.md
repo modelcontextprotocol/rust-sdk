@@ -742,6 +742,9 @@ impl ClientHandler for MyClient {
 }
 ```
 
+A request with `tools` or `toolChoice` is rejected with `-32602` before it reaches your handler, unless
+`get_info()` declares `sampling.tools` (`enable_sampling_tools()` on the capabilities builder).
+
 **Example:** [`examples/servers/src/sampling_stdio.rs`](examples/servers/src/sampling_stdio.rs) (server), [`examples/clients/src/sampling_stdio.rs`](examples/clients/src/sampling_stdio.rs) (client)
 
 ---
