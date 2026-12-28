@@ -81,13 +81,13 @@ pub fn tool_router(attr: TokenStream, input: TokenStream) -> syn::Result<TokenSt
     }
 
     let self_ty = &item_impl.self_ty;
-    let (impl_generics, ty_generics, where_clause) = item_impl.generics.split_for_impl();
+    let (impl_generics, _, where_clause) = item_impl.generics.split_for_impl();
 
     Ok(quote! {
         #item_impl
 
         #[::rmcp::tool_handler(router = Self::#router())]
-        impl #impl_generics ::rmcp::ServerHandler for #self_ty #ty_generics #where_clause {}
+        impl #impl_generics ::rmcp::ServerHandler for #self_ty #where_clause {}
     })
 }
 
@@ -178,6 +178,22 @@ mod test {
         };
         let generated = tool_router(TokenStream::new(), input)?.to_string();
         assert!(generated.contains("with_route"), "{generated}");
+        Ok(())
+    }
+
+    #[test]
+    fn tool_router_server_handler_generic_impl_parses() -> syn::Result<()> {
+        let generated = tool_router(
+            quote! { server_handler },
+            quote! {
+                impl<T> Probe<T> {
+                    #[tool(description = "probe")]
+                    async fn probe(&self) -> String { "probed".to_owned() }
+                }
+            },
+        )?;
+        syn::parse2::<syn::File>(generated)
+            .expect("generated tokens for a generic impl should parse");
         Ok(())
     }
 
