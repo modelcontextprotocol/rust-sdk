@@ -15,9 +15,9 @@ A client that communicates with a Git-related MCP server using standard input/ou
 ### Streamable HTTP Client (`streamable_http.rs`)
 
 A client that communicates with an MCP server using HTTP streaming transport.
-- Connects to an MCP server running at `http://localhost:8000`
+- Connects to the MCP server at the given URL, or `http://localhost:8000/mcp` by default
 - Retrieves server information and list of available tools
-- Calls a tool named "increment"
+- Calls the tool named by `--tool`, with optional JSON `--arguments`
 
 ### Modern Subscription Client (`subscriptions_streamhttp.rs`)
 
@@ -105,7 +105,11 @@ Each example can be run using Cargo:
 cargo run -p mcp-client-examples --example clients_git_stdio
 
 # Run the streamable HTTP client example
-cargo run -p mcp-client-examples --example clients_streamable_http
+cargo run -p mcp-client-examples --example clients_streamable_http -- --tool increment
+
+# Run it against any other server
+cargo run -p mcp-client-examples --example clients_streamable_http -- \
+  <server_url> --tool <tool_name> --arguments '{"key": "value"}'
 
 # Run the full-featured standard I/O client example
 cargo run -p mcp-client-examples --example clients_everything_stdio

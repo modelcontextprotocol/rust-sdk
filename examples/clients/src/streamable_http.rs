@@ -1,12 +1,29 @@
 use anyhow::Result;
+use clap::Parser;
 use rmcp::{
     ClientLifecycleMode, ClientServiceExt,
     model::{
-        CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, ProtocolVersion,
+        CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, JsonObject,
+        ProtocolVersion,
     },
     transport::StreamableHttpClientTransport,
 };
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+#[derive(Parser)]
+struct Args {
+    /// MCP server URL
+    #[arg(default_value = "http://localhost:8000/mcp")]
+    url: String,
+
+    /// Tool to call after listing the tools
+    #[arg(long)]
+    tool: Option<String>,
+
+    /// Tool arguments as a JSON object
+    #[arg(long, requires = "tool", value_parser = |s: &str| serde_json::from_str::<JsonObject>(s))]
+    arguments: Option<JsonObject>,
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -17,7 +34,8 @@ async fn main() -> Result<()> {
         )
         .with(tracing_subscriber::fmt::layer())
         .init();
-    let transport = StreamableHttpClientTransport::from_uri("http://localhost:8000/mcp");
+    let args = Args::parse();
+    let transport = StreamableHttpClientTransport::from_uri(args.url);
     let client_info = ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("streamable-http-client", "0.0.1"),
@@ -38,13 +56,15 @@ async fn main() -> Result<()> {
     let server_info = client.peer_info();
     tracing::info!("Connected to server: {server_info:#?}");
 
-    let tools = client.list_tools(Default::default()).await?;
+    let tools = client.list_all_tools().await?;
     tracing::info!("Available tools: {tools:#?}");
 
-    let tool_result = client
-        .call_tool(CallToolRequestParams::new("increment"))
-        .await?;
-    tracing::info!("Tool result: {tool_result:#?}");
+    if let Some(tool) = args.tool {
+        let params =
+            CallToolRequestParams::new(tool).with_arguments(args.arguments.unwrap_or_default());
+        let tool_result = client.call_tool(params).await?;
+        tracing::info!("Tool result: {tool_result:#?}");
+    }
     client.cancel().await?;
     Ok(())
 }
