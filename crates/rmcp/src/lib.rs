@@ -6,6 +6,8 @@ mod error;
 pub use error::{ErrorData, RmcpError};
 mod time;
 
+#[cfg(any(feature = "client", feature = "server"))]
+pub mod extension;
 /// Basic data types in MCP specification
 pub mod model;
 #[cfg(any(feature = "client", feature = "server"))]

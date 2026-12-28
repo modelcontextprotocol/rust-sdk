@@ -351,6 +351,22 @@ pub type RxJsonRpcMessage<R> = JsonRpcMessage<
     <R as ServiceRole>::PeerNot,
 >;
 
+// Shared by the local, Send and type-erased service traits. A service
+// without a catalog can still be wrapped by any middleware.
+#[cfg(feature = "server")]
+macro_rules! tool_lookup {
+    () => {
+        #[doc(hidden)]
+        fn lookup_tool<'a>(
+            &'a self,
+            _name: &'a str,
+            _ctx: &'a RequestContext<R>,
+        ) -> MaybeBoxFuture<'a, Result<Option<crate::model::Tool>, McpError>> {
+            Box::pin(std::future::ready(Ok(None)))
+        }
+    };
+}
+
 #[cfg(not(feature = "local"))]
 pub trait Service<R: ServiceRole>: Send + Sync + 'static {
     fn handle_request(
@@ -364,6 +380,12 @@ pub trait Service<R: ServiceRole>: Send + Sync + 'static {
         context: NotificationContext<R>,
     ) -> impl Future<Output = Result<(), McpError>> + MaybeSendFuture + '_;
     fn get_info(&self) -> R::Info;
+    #[cfg(feature = "server")]
+    tool_lookup!();
+    #[doc(hidden)]
+    fn peer_middleware(&self) -> Option<crate::extension::PeerMiddleware<R>> {
+        None
+    }
     /// The protocol versions this service can speak, bounding what `initialize`
     /// negotiation may agree to.
     ///
@@ -392,6 +414,12 @@ pub trait Service<R: ServiceRole>: 'static {
         context: NotificationContext<R>,
     ) -> impl Future<Output = Result<(), McpError>> + MaybeSendFuture + '_;
     fn get_info(&self) -> R::Info;
+    #[cfg(feature = "server")]
+    tool_lookup!();
+    #[doc(hidden)]
+    fn peer_middleware(&self) -> Option<crate::extension::PeerMiddleware<R>> {
+        None
+    }
     /// The protocol versions this service can speak.
     ///
     /// See the non-`local` variant of this trait for details.
@@ -476,6 +504,18 @@ impl<R: ServiceRole> Service<R> for Box<dyn DynService<R>> {
         DynService::get_info(self.as_ref())
     }
 
+    #[cfg(feature = "server")]
+    fn lookup_tool<'a>(
+        &'a self,
+        name: &'a str,
+        ctx: &'a RequestContext<R>,
+    ) -> MaybeBoxFuture<'a, Result<Option<crate::model::Tool>, McpError>> {
+        DynService::lookup_tool(self.as_ref(), name, ctx)
+    }
+    fn peer_middleware(&self) -> Option<crate::extension::PeerMiddleware<R>> {
+        DynService::peer_middleware(self.as_ref())
+    }
+
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         DynService::supported_protocol_versions(self.as_ref())
     }
@@ -494,6 +534,12 @@ pub trait DynService<R: ServiceRole>: Send + Sync {
         context: NotificationContext<R>,
     ) -> MaybeBoxFuture<'_, Result<(), McpError>>;
     fn get_info(&self) -> R::Info;
+    #[cfg(feature = "server")]
+    tool_lookup!();
+    #[doc(hidden)]
+    fn peer_middleware(&self) -> Option<crate::extension::PeerMiddleware<R>> {
+        None
+    }
     /// See [`Service::supported_protocol_versions`].
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         Cow::Borrowed(ProtocolVersion::KNOWN_VERSIONS)
@@ -513,6 +559,12 @@ pub trait DynService<R: ServiceRole> {
         context: NotificationContext<R>,
     ) -> MaybeBoxFuture<'_, Result<(), McpError>>;
     fn get_info(&self) -> R::Info;
+    #[cfg(feature = "server")]
+    tool_lookup!();
+    #[doc(hidden)]
+    fn peer_middleware(&self) -> Option<crate::extension::PeerMiddleware<R>> {
+        None
+    }
     /// See [`Service::supported_protocol_versions`].
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         Cow::Borrowed(ProtocolVersion::KNOWN_VERSIONS)
@@ -536,6 +588,17 @@ impl<R: ServiceRole, S: Service<R>> DynService<R> for S {
     }
     fn get_info(&self) -> R::Info {
         self.get_info()
+    }
+    #[cfg(feature = "server")]
+    fn lookup_tool<'a>(
+        &'a self,
+        name: &'a str,
+        ctx: &'a RequestContext<R>,
+    ) -> MaybeBoxFuture<'a, Result<Option<crate::model::Tool>, McpError>> {
+        Service::lookup_tool(self, name, ctx)
+    }
+    fn peer_middleware(&self) -> Option<crate::extension::PeerMiddleware<R>> {
+        Service::peer_middleware(self)
     }
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         Service::supported_protocol_versions(self)
@@ -1050,7 +1113,7 @@ impl<R: ServiceRole> RequestHandle<R> {
             method: crate::model::CancelledNotificationMethod,
             extensions: Default::default(),
         };
-        self.peer.send_notification(notification.into()).await?;
+        self.peer.send_notification_raw(notification.into()).await?;
         Ok(())
     }
 
@@ -1070,6 +1133,9 @@ impl<R: ServiceRole> RequestHandle<R> {
 
 #[derive(Debug)]
 pub(crate) enum PeerSinkMessage<R: ServiceRole> {
+    /// Run local middleware on the service task's LocalSet before sending.
+    #[cfg(all(feature = "local", feature = "server"))]
+    DispatchNotification(R::Not),
     Request {
         request: R::Req,
         id: RequestId,
@@ -1098,6 +1164,7 @@ pub(crate) struct ClientRequestMetadata {
 ///
 /// To create a cancellable request, call [`Peer::send_request_with_option`].
 pub struct Peer<R: ServiceRole> {
+    outbound: Option<Arc<dyn crate::extension::Outbound<R>>>,
     tx: mpsc::Sender<PeerSinkMessage<R>>,
     request_id_provider: Arc<dyn RequestIdProvider>,
     progress_token_provider: Arc<dyn ProgressTokenProvider>,
@@ -1116,6 +1183,7 @@ where
 {
     fn clone(&self) -> Peer<R> {
         Self {
+            outbound: self.outbound.clone(),
             tx: self.tx.clone(),
             request_id_provider: self.request_id_provider.clone(),
             progress_token_provider: self.progress_token_provider.clone(),
@@ -1185,6 +1253,19 @@ impl PeerRequestOptions {
 
 impl<R: ServiceRole> Peer<R> {
     const CLIENT_CHANNEL_BUFFER_SIZE: usize = 1024;
+    // Install once, before the handshake can retain any peer clones.
+    fn for_service(
+        service: &impl Service<R>,
+        request_id_provider: Arc<dyn RequestIdProvider>,
+        peer_info: Option<R::PeerInfo>,
+    ) -> (Peer<R>, ProxyOutbound<R>) {
+        let (mut peer, rx) = Self::new(request_id_provider, peer_info);
+        peer.outbound = service
+            .peer_middleware()
+            .and_then(|middleware| middleware.0);
+        (peer, rx)
+    }
+
     pub(crate) fn new(
         request_id_provider: Arc<dyn RequestIdProvider>,
         peer_info: Option<R::PeerInfo>,
@@ -1192,6 +1273,7 @@ impl<R: ServiceRole> Peer<R> {
         let (tx, rx) = mpsc::channel(Self::CLIENT_CHANNEL_BUFFER_SIZE);
         (
             Self {
+                outbound: None,
                 tx,
                 request_id_provider,
                 progress_token_provider: Arc::new(AtomicU32ProgressTokenProvider::default()),
@@ -1220,6 +1302,66 @@ impl<R: ServiceRole> Peer<R> {
     /// the handler returned), it is held to the newest peer request still
     /// remembered that named its progress token.
     pub async fn send_notification(&self, notification: R::Not) -> Result<(), ServiceError> {
+        self.dispatch_notification(notification, |msg| self.send_notification_raw(msg))
+            .await
+    }
+
+    async fn dispatch_notification<F, Fut>(
+        &self,
+        notification: R::Not,
+        terminal: F,
+    ) -> Result<(), ServiceError>
+    where
+        F: FnOnce(R::Not) -> Fut + MaybeSendFuture,
+        Fut: Future<Output = Result<(), ServiceError>> + MaybeSendFuture,
+    {
+        if let Some(stack) = &self.outbound {
+            return stack
+                .notification(self, notification, crate::extension::Next::new(terminal))
+                .await;
+        }
+        terminal(notification).await
+    }
+
+    /// A synchronous router callback may run outside the service's LocalSet.
+    /// Only local middleware needs to hand the notification back to the service.
+    #[cfg(feature = "server")]
+    pub(crate) fn spawn_notification(&self, notification: R::Not) {
+        let peer = self.clone();
+        tokio::spawn(async move {
+            #[cfg(not(feature = "local"))]
+            let result = peer.send_notification(notification).await;
+            #[cfg(feature = "local")]
+            let result = if peer.outbound.is_some() {
+                peer.tx
+                    .send(PeerSinkMessage::DispatchNotification(notification))
+                    .await
+                    .map_err(|_| ServiceError::TransportClosed)
+            } else {
+                peer.send_notification_raw(notification).await
+            };
+            if let Err(e) = result {
+                tracing::warn!("failed to send router notification: {e}");
+            }
+        });
+    }
+
+    // Run router middleware on the service's LocalSet. Its terminal send
+    // needs the current loop to keep draining the peer channel.
+    #[cfg(all(feature = "local", feature = "server"))]
+    fn dispatch_local_notification(&self, notification: R::Not) {
+        let peer = self.clone();
+        spawn_service_task(async move {
+            if let Err(e) = peer.send_notification(notification).await {
+                tracing::warn!("failed to send router notification: {e}");
+            }
+        });
+    }
+
+    pub(crate) async fn send_notification_raw(
+        &self,
+        notification: R::Not,
+    ) -> Result<(), ServiceError> {
         let (responder, receiver) = tokio::sync::oneshot::channel();
         let origin = ORIGINATING_REQUEST.try_with(|id| id.clone()).ok();
         self.tx
@@ -1233,13 +1375,53 @@ impl<R: ServiceRole> Peer<R> {
             .map_err(|_m| ServiceError::TransportClosed)?;
         receiver.await.map_err(|_e| ServiceError::TransportClosed)?
     }
+
+    /// Send one request through the registered stack, including the response.
     pub async fn send_request(&self, request: R::Req) -> Result<R::PeerResp, ServiceError> {
-        self.send_request_with_option(request, PeerRequestOptions::no_options())
+        self.send_request_await(request, PeerRequestOptions::no_options())
+            .await
+    }
+
+    async fn send_request_await(
+        &self,
+        request: R::Req,
+        options: PeerRequestOptions,
+    ) -> Result<R::PeerResp, ServiceError> {
+        self.dispatch(request, |req| self.send_request_raw(req, options))
+            .await
+    }
+
+    // Wrap the complete round. The terminal owns the original timeout,
+    // cancellation and response-handling semantics of the calling helper.
+    async fn dispatch<F, Fut>(
+        &self,
+        request: R::Req,
+        terminal: F,
+    ) -> Result<R::PeerResp, ServiceError>
+    where
+        F: FnOnce(R::Req) -> Fut + MaybeSendFuture,
+        Fut: Future<Output = Result<R::PeerResp, ServiceError>> + MaybeSendFuture,
+    {
+        if let Some(stack) = &self.outbound {
+            return stack
+                .request(self, request, crate::extension::Next::new(terminal))
+                .await;
+        }
+        terminal(request).await
+    }
+
+    pub(crate) async fn send_request_raw(
+        &self,
+        request: R::Req,
+        options: PeerRequestOptions,
+    ) -> Result<R::PeerResp, ServiceError> {
+        self.send_request_with_option(request, options)
             .await?
             .await_response()
             .await
     }
 
+    /// Low-level handle API. See [Self::send_request_with_option] for middleware behavior.
     pub async fn send_cancellable_request(
         &self,
         request: R::Req,
@@ -1248,6 +1430,9 @@ impl<R: ServiceRole> Peer<R> {
         self.send_request_with_option(request, options).await
     }
 
+    /// Start a wire request and return its handle. This bypasses send middleware
+    /// because a layer can complete a call without producing a wire handle.
+    /// Use [Self::send_request] or wrap this terminal with [crate::extension::Stack::send_with].
     pub async fn send_request_with_option(
         &self,
         request: R::Req,
@@ -1733,7 +1918,11 @@ where
     T: IntoTransport<R, E, A>,
     E: std::error::Error + Send + Sync + 'static,
 {
-    let (peer, peer_rx) = Peer::new(Arc::new(AtomicU32RequestIdProvider::default()), peer_info);
+    let (peer, peer_rx) = Peer::for_service(
+        &service,
+        Arc::new(AtomicU32RequestIdProvider::default()),
+        peer_info,
+    );
     R::configure_direct_peer(&peer, &service.get_info());
     serve_inner(
         service,
@@ -2041,6 +2230,10 @@ where
                             result: r.map_err(DynamicTransportError::new::<T, R>),
                         }).instrument(current_span));
                     }
+                }
+                #[cfg(all(feature = "local", feature = "server"))]
+                Event::ProxyMessage(PeerSinkMessage::DispatchNotification(notification)) => {
+                    peer.dispatch_local_notification(notification);
                 }
                 Event::ProxyMessage(PeerSinkMessage::Notification {
                     notification,

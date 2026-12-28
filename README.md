@@ -21,6 +21,13 @@ multi-round-trip requests, and standard HTTP routing headers — are documented
 below. For the full MCP specification, see
 [modelcontextprotocol.io](https://modelcontextprotocol.io/specification/2026-07-28).
 
+## SDK extension points
+
+Start with `rmcp::extension::Server::new(handler)` or `Client::new(handler)`.
+Call `register(extension)?` for each package, then `build()?` before serving.
+The [SEP-3371 guide](docs/extension-points.md) covers duplicate checks, layer order,
+typed custom methods and which peer calls run middleware.
+
 ## Table of Contents
 
 - [Usage](#usage)

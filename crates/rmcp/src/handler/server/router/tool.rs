@@ -137,7 +137,10 @@ use crate::{
         tool::{CallToolHandler, DynCallToolHandler, ToolCallContext},
         tool_name_validation::validate_and_warn_tool_name,
     },
-    model::{CallToolResponse, CallToolResult, ContentBlock, ErrorCode, Tool, ToolAnnotations},
+    model::{
+        CallToolResponse, CallToolResult, ContentBlock, ErrorCode, Tool, ToolAnnotations,
+        ToolListChangedNotification,
+    },
     service::{MaybeBoxFuture, MaybeSend},
 };
 
@@ -519,12 +522,7 @@ where
     pub fn bind_peer_notifier(&mut self, peer: &crate::service::Peer<crate::RoleServer>) {
         let peer = peer.clone();
         self.set_notifier(move || {
-            let peer = peer.clone();
-            tokio::spawn(async move {
-                if let Err(e) = peer.notify_tool_list_changed().await {
-                    tracing::warn!("failed to send tools/list_changed notification: {e}");
-                }
-            });
+            peer.spawn_notification(ToolListChangedNotification::default().into())
         });
     }
 
@@ -538,12 +536,7 @@ where
         let slot_clone = peer_slot.clone();
         let notifier = move || {
             if let Some(peer) = slot_clone.get() {
-                let peer = peer.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = peer.notify_tool_list_changed().await {
-                        tracing::warn!("failed to send tools/list_changed notification: {e}");
-                    }
-                });
+                peer.spawn_notification(ToolListChangedNotification::default().into());
             }
         };
         (notifier, peer_slot)

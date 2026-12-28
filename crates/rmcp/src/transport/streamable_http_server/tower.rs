@@ -539,6 +539,10 @@ impl<S: Service<RoleServer>> Service<RoleServer> for NegotiatingStatelessHttpSer
         self.0.get_info()
     }
 
+    fn peer_middleware(&self) -> Option<crate::extension::PeerMiddleware<RoleServer>> {
+        self.0.peer_middleware()
+    }
+
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         self.0.supported_protocol_versions()
     }
