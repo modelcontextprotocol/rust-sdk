@@ -14,8 +14,9 @@ use crate::{
     transport::{
         common::{
             client_side_http::{
-                extract_scope_from_header, json_rpc_parse_error_message, legacy_discover_response,
-                media_type_is, read_bounded_body, read_truncated_body, validate_custom_header,
+                extract_scope_from_header, http_status_error, json_rpc_parse_error_message,
+                legacy_discover_response, media_type_is, read_bounded_body, read_truncated_body,
+                validate_custom_header,
             },
             client_side_sse::{DEFAULT_MAX_SSE_EVENT_SIZE, bounded_sse_stream},
             http_header::{
@@ -315,6 +316,12 @@ impl StreamableHttpClient for UnixSocketHttpClient {
             let is_json = content_type
                 .as_ref()
                 .is_some_and(|ct| media_type_is(ct.as_bytes(), JSON_MIME_TYPE));
+            let status_error = match http_status_error(status, response.headers()) {
+                Some(error) if !is_json || status == StatusCode::TOO_MANY_REQUESTS => {
+                    return Err(error.into());
+                }
+                error => error,
+            };
             // Match reqwest: preserve 401/403 status without buffering a full
             // JSON body, and re-correlate discover rejections before returning
             // a complete JSON-RPC error.
@@ -334,7 +341,7 @@ impl StreamableHttpClient for UnixSocketHttpClient {
                 Err(StreamableHttpError::Client(_)) => {
                     truncated_read_failure(limits.max_error_response_size)
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(status_error.map_or(error, StreamableHttpError::from)),
             };
             if !is_auth_failure && is_json {
                 let full_body = String::from_utf8_lossy(&body);
@@ -361,6 +368,9 @@ impl StreamableHttpClient for UnixSocketHttpClient {
                 legacy_discover_response(&message, session_was_attached, status, &body)
             {
                 return Ok(response);
+            }
+            if let Some(error) = status_error {
+                return Err(error.into());
             }
             return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
                 format!("HTTP {status}: {body}"),
@@ -570,6 +580,10 @@ impl StreamableHttpClient for UnixSocketHttpClient {
                     required_scope: scope,
                 },
             ));
+        }
+
+        if let Some(error) = http_status_error(response.status(), response.headers()) {
+            return Err(error.into());
         }
 
         if !response.status().is_success() {

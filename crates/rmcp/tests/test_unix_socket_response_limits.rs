@@ -106,7 +106,6 @@ async fn oversized_response(
 #[case::unauthorized_json_streamed(401, "application/json", 64 * 1024, false, false)]
 #[case::forbidden_json_streamed(403, "application/json", 64 * 1024, false, false)]
 #[case::text_error_streamed(400, "text/plain", 64 * 1024, false, false)]
-#[case::server_error_streamed(500, "text/plain", 64 * 1024, false, false)]
 #[tokio::test]
 async fn unix_socket_bounds_oversized_response_before_eof(
     #[case] status: u16,
@@ -411,8 +410,8 @@ async fn legacy_post_methods_truncate_diagnostics_and_keep_auth_session_preceden
     let limit = 64 * 1024;
     let body = vec![b'x'; limit + 1];
     let server = TestServer::new(vec![
-        response("500 Internal Server Error", "text/plain", &body, false),
-        response("500 Internal Server Error", "text/plain", &body, true),
+        response("400 Bad Request", "text/plain", &body, false),
+        response("400 Bad Request", "text/plain", &body, true),
     ]);
     let client = server.client();
     let results = [
@@ -437,7 +436,7 @@ async fn legacy_post_methods_truncate_diagnostics_and_keep_auth_session_preceden
     for result in results {
         assert!(
             matches!(result, Err(StreamableHttpError::UnexpectedServerResponse(body))
-            if body == format!("HTTP 500 Internal Server Error: {}", "x".repeat(limit)))
+            if body == format!("HTTP 400 Bad Request: {}", "x".repeat(limit)))
         );
     }
 
@@ -463,6 +462,10 @@ async fn legacy_post_methods_truncate_diagnostics_and_keep_auth_session_preceden
         .await;
         if status.starts_with("404") {
             assert!(matches!(result, Err(StreamableHttpError::SessionExpired)));
+        } else if status.starts_with("500") {
+            assert!(
+                matches!(result, Err(StreamableHttpError::HttpStatus(error)) if error.status == 500)
+            );
         } else {
             assert!(matches!(
                 result,

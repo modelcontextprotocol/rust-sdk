@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use bytes::Bytes;
 use futures::{Stream, TryStreamExt};
-use http::StatusCode;
+use http::{HeaderMap, StatusCode, header::RETRY_AFTER};
 
 use crate::{
     model::{ClientJsonRpcMessage, ClientRequest, ErrorData, ServerJsonRpcMessage},
@@ -12,9 +12,27 @@ use crate::{
         common::http_header::{
             HEADER_LAST_EVENT_ID, HEADER_MCP_PROTOCOL_VERSION, HEADER_SESSION_ID,
         },
-        streamable_http_client::{StreamableHttpError, StreamableHttpPostResponse},
+        streamable_http_client::{
+            HttpStatusError, MAX_RETRY_AFTER_BYTES, StreamableHttpError, StreamableHttpPostResponse,
+        },
     },
 };
+
+/// Retain only status and bounded Retry-After metadata for HTTP failures.
+pub(crate) fn http_status_error(
+    status: StatusCode,
+    headers: &HeaderMap,
+) -> Option<HttpStatusError> {
+    if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
+        return None;
+    }
+    let retry_after = headers
+        .get(RETRY_AFTER)
+        .filter(|value| value.as_bytes().len() <= MAX_RETRY_AFTER_BYTES)
+        .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
+        .map(str::to_owned);
+    Some(HttpStatusError::new(status.as_u16(), retry_after))
+}
 
 /// Compare the media-type essence of a `Content-Type` value against `expected`.
 ///
