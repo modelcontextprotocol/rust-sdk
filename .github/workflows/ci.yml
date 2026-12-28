@@ -101,7 +101,7 @@ jobs:
           FEATURES=$(cargo metadata --no-deps --format-version 1 \
             | jq -r '[.packages[] | select(.name == "rmcp") | .features | keys[]
                       | select(startswith("__") | not)
-                      | select(IN("local", "reqwest", "reqwest-native-tls", "auth-client-credentials-jwt") | not)]
+                      | select(IN("local", "reqwest", "reqwest-native-tls", "auth-client-credentials-jwt", "events-webhook") | not)]
                      | join(",")')
           cargo check --package rmcp --lib --target armv5te-unknown-linux-gnueabi --features "$FEATURES"
 

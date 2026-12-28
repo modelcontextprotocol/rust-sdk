@@ -776,6 +776,12 @@ impl Subscription {
                 .resource_subscriptions
                 .as_ref()
                 .is_some_and(|uris| uris.contains(&update.params.uri)),
+            #[cfg(feature = "events")]
+            ServerNotification::CustomNotification(notification)
+                if notification.method == crate::events::LIST_CHANGED =>
+            {
+                self.acknowledged.events_list_changed == Some(true)
+            }
             ServerNotification::SubscriptionsAcknowledgedNotification(_)
             | ServerNotification::CancelledNotification(_)
             | ServerNotification::ProgressNotification(_)
@@ -1692,9 +1698,16 @@ impl Peer<RoleClient> {
         &self,
         request: ClientRequest,
     ) -> Result<ServerResult, ServiceError> {
-        let handle = self
-            .send_request_with_option(request, PeerRequestOptions::no_options())
-            .await?;
+        self.send_request_with_option_cancel_on_drop(request, PeerRequestOptions::no_options())
+            .await
+    }
+
+    pub(crate) async fn send_request_with_option_cancel_on_drop(
+        &self,
+        request: ClientRequest,
+        options: PeerRequestOptions,
+    ) -> Result<ServerResult, ServiceError> {
+        let handle = self.send_request_with_option(request, options).await?;
         let mut guard = AbandonedRequestGuard::new(self, handle.id.clone());
         let result = handle.await_response().await;
         guard.disarm();
