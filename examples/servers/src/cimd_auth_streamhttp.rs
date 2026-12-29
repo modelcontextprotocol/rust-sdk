@@ -491,7 +491,21 @@ async fn handle_authorize(
     let metadata = fetch_and_validate_client_metadata(&client_id_url)
         .await
         .map_err(|e| bad_request(&e))?;
-    validate_redirect_uri(redirect_uri, &metadata).map_err(|e| bad_request(&e))?;
+    complete_authorization(state, params, client_id_raw, redirect_uri, &metadata).await
+}
+
+/// The part of the authorization step after the client metadata document is
+/// fetched. The code is bound to `client_id` as the client sent it, because the
+/// client sends the same string to the token endpoint. A client id with an
+/// uppercase host or an explicit default port has a different normalized form.
+async fn complete_authorization(
+    state: &AppState,
+    params: &AuthorizeQuery,
+    client_id: &str,
+    redirect_uri: &str,
+    metadata: &Value,
+) -> Result<Response, Response> {
+    validate_redirect_uri(redirect_uri, metadata).map_err(|e| bad_request(&e))?;
 
     let mut url = Url::parse(redirect_uri)
         .map_err(|_| bad_request("invalid_request: redirect_uri is invalid"))?;
@@ -524,7 +538,7 @@ async fn handle_authorize(
         codes.insert(
             code.clone(),
             AuthCodeRecord {
-                client_id: client_id_url,
+                client_id: client_id.to_string(),
                 redirect_uri: redirect_uri.to_string(),
                 code_challenge,
                 expires_at,
@@ -1049,5 +1063,48 @@ mod tests {
             (StatusCode::BAD_REQUEST, "invalid_grant".to_string())
         );
         assert!(state.access_tokens.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn code_is_bound_to_the_client_id_as_the_client_sent_it() {
+        // This id is not in normalized form: the host has capitals and the port
+        // is the default one. The metadata document names the normalized form.
+        let sent = "https://APP.example:443/client.json";
+        let metadata = serde_json::json!({
+            "client_id": "https://app.example/client.json",
+            "redirect_uris": [REDIRECT],
+        });
+        let params = AuthorizeQuery {
+            client_id: Some(sent.into()),
+            redirect_uri: Some(REDIRECT.into()),
+            response_type: Some("code".into()),
+            state: None,
+            scope: None,
+            code_challenge: Some(CHALLENGE.into()),
+            code_challenge_method: Some("S256".into()),
+        };
+        let state = AppState::new();
+        let response = complete_authorization(&state, &params, sent, REDIRECT, &metadata)
+            .await
+            .unwrap();
+        let location = response.headers()[header::LOCATION].to_str().unwrap();
+        let code = Url::parse(location)
+            .unwrap()
+            .query_pairs()
+            .find(|(key, _)| key == "code")
+            .unwrap()
+            .1
+            .to_string();
+        let form = TokenRequest {
+            grant_type: Some("authorization_code".into()),
+            code: Some(code),
+            client_id: Some(sent.into()),
+            redirect_uri: Some(REDIRECT.into()),
+            code_verifier: Some(VERIFIER.into()),
+        };
+        let response = token(State(state.clone()), Form(form))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 }
