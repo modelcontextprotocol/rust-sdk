@@ -94,7 +94,15 @@ pub(crate) fn shape_result_for_protocol_version(
                     None,
                 ));
             }
-            reject_undeclared_input_requests(input_required, client_capabilities)?;
+            reject_undeclared_input_requests(
+                input_required.input_requests.as_ref(),
+                client_capabilities,
+            )?;
+        }
+        if let ServerResult::GetTaskResult(get_task) = &result
+            && let TaskPayload::InputRequired { input_requests } = &get_task.task.payload
+        {
+            reject_undeclared_input_requests(Some(input_requests), client_capabilities)?;
         }
         // 2026-07-28 requires `resultType` on every result and caching
         // hints on cacheable results; older peers keep the legacy shape
@@ -168,16 +176,18 @@ pub(crate) fn validate_request_meta<S: Service<RoleServer>>(
 }
 
 /// MRTR (2026-07-28): servers MUST NOT send an `inputRequests` entry that the
-/// client has not declared support for in its capabilities.
+/// client has not declared support for in its capabilities. This covers both
+/// `InputRequiredResult` and the `inputRequests` of a `tasks/get` response
+/// whose task is in the `input_required` state (`TaskPayload::InputRequired`).
 ///
-/// Every missing capability in the result is collected into a single
+/// Every missing capability in the requests is collected into a single
 /// `ClientCapabilities` value so the client learns all of them at once instead
 /// of one failed call at a time.
 fn reject_undeclared_input_requests(
-    result: &InputRequiredResult,
+    requests: Option<&InputRequests>,
     client_capabilities: Option<&ClientCapabilities>,
 ) -> Result<(), McpError> {
-    let Some(requests) = &result.input_requests else {
+    let Some(requests) = requests else {
         return Ok(());
     };
     let mut required = ClientCapabilities::default();

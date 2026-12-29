@@ -1410,7 +1410,10 @@ client has not declared support for. The SDK enforces this: if a result asks
 for form or URL elicitation, sampling, tool-enabled sampling, or roots the
 client did not declare, the server answers `-32021` (Missing Required Client
 Capability) with every missing capability in `data.requiredCapabilities`
-instead of sending the input request. Clients with a `2026-07-28` or newer
+instead of sending the input request. The same check applies to the
+`inputRequests` map of a `tasks/get` response whose task is `input_required`,
+so a client that only declared the tasks extension is not sent undeclared
+input requests by polling. Clients with a `2026-07-28` or newer
 negotiated version must therefore declare the capabilities they implement:
 implementing `ClientHandler::create_message` or `list_roots` alone is not
 enough — declare `sampling` (and `sampling.tools` for tool-enabled sampling),

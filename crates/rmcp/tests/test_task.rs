@@ -86,6 +86,49 @@ impl ServerHandler for TaskServer {
             return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
         }
 
+        if request.name == "ask" && client_supports_tasks {
+            let task = self
+                .tasks
+                .spawn(TaskOptions::new().with_poll_interval_ms(10), |ctx| {
+                    Box::pin(async move {
+                        let response = ctx
+                            .request_input("name", form_elicitation_request("Name?"))
+                            .await?;
+                        let name = response
+                            .get("content")
+                            .and_then(|content| content.get("name"))
+                            .and_then(|name| name.as_str())
+                            .unwrap_or("unknown")
+                            .to_string();
+                        Ok(CallToolResult::success(vec![ContentBlock::text(name)]))
+                    })
+                });
+            return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
+        }
+
+        if request.name == "ask_all" && client_supports_tasks {
+            let task = self
+                .tasks
+                .spawn(TaskOptions::new().with_poll_interval_ms(10), |ctx| {
+                    Box::pin(async move {
+                        let (form, url, sampling, roots) = tokio::join!(
+                            ctx.request_input("form", form_elicitation_request("Name?")),
+                            ctx.request_input("url", url_elicitation_request()),
+                            ctx.request_input("sampling", sampling_tools_request()),
+                            ctx.request_input("roots", roots_request()),
+                        );
+                        form?;
+                        url?;
+                        sampling?;
+                        roots?;
+                        Ok(CallToolResult::success(vec![ContentBlock::text(
+                            "all-done",
+                        )]))
+                    })
+                });
+            return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
+        }
+
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         self.tool_router.call(tcc).await
     }
@@ -130,6 +173,78 @@ fn tasks_client_info() -> ClientConfig {
         ClientCapabilities::builder().enable_tasks().build(),
         Implementation::from_build_env(),
     )
+}
+
+fn tasks_client_info_with(capabilities: ClientCapabilities) -> ClientConfig {
+    ClientConfig::new(capabilities, Implementation::from_build_env())
+}
+
+fn form_elicitation_request(message: &str) -> InputRequest {
+    InputRequest::Elicitation(ElicitRequest::new(
+        ElicitRequestParams::FormElicitationParams {
+            meta: None,
+            message: message.into(),
+            requested_schema: serde_json::from_value(json!({
+                "type": "object",
+                "properties": { "name": { "type": "string" } },
+                "required": ["name"]
+            }))
+            .unwrap(),
+        },
+    ))
+}
+
+fn url_elicitation_request() -> InputRequest {
+    InputRequest::Elicitation(ElicitRequest::new(
+        ElicitRequestParams::UrlElicitationParams {
+            meta: None,
+            message: "Sign in".into(),
+            url: "https://example.com/login".into(),
+            elicitation_id: String::new(),
+        },
+    ))
+}
+
+#[allow(deprecated)]
+fn sampling_tools_request() -> InputRequest {
+    let mut params =
+        CreateMessageRequestParams::new(vec![SamplingMessage::user_text("Pick a tool")], 100);
+    params.tools = Some(vec![Tool::new(
+        "lookup",
+        "Look up",
+        serde_json::Map::default(),
+    )]);
+    params.tool_choice = Some(ToolChoice::auto());
+    InputRequest::CreateMessage(CreateMessageRequest::new(params))
+}
+
+#[allow(deprecated)]
+fn roots_request() -> InputRequest {
+    InputRequest::ListRoots(ListRootsRequest::default())
+}
+
+/// Poll `tasks/get` until the task settles or the server rejects the payload,
+/// returning the first error.
+async fn get_task_error(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
+    task_id: &str,
+) -> McpError {
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        match client
+            .peer()
+            .get_task(GetTaskParams::new(task_id.to_string()))
+            .await
+        {
+            Ok(info) if info.task.status().is_terminal() => {
+                panic!("task settled without input: {:?}", info.task.status())
+            }
+            Ok(_) => {}
+            Err(rmcp::ServiceError::McpError(error)) => return error,
+            Err(other) => panic!("expected McpError, got {other:?}"),
+        }
+    }
+    panic!("tasks/get kept returning the undeclared inputRequests instead of rejecting them");
 }
 
 #[tokio::test]
@@ -487,4 +602,183 @@ fn task_status_notification_params_preserve_meta() {
     assert_eq!(serialized["_meta"]["traceId"], json!("trace-1"));
     assert_eq!(serialized["taskId"], json!("task-1"));
     assert_eq!(serialized["ttlMs"], serde_json::Value::Null);
+}
+
+/// `tasks/get` returning `TaskPayload::InputRequired` inputRequests the client
+/// never declared must be rejected with -32021 like an MRTR `InputRequiredResult`.
+#[tokio::test]
+async fn tasks_get_rejects_undeclared_input_requests() {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server = tokio::spawn(async move {
+        let service = TaskServer::new().serve(server_transport).await?;
+        service.waiting().await?;
+        anyhow::Ok(())
+    });
+
+    // Declares only the tasks extension; never declared elicitation.
+    let client = tasks_client_info().serve(client_transport).await.unwrap();
+
+    let response = client
+        .call_tool_once(CallToolRequestParams::new("ask"))
+        .await
+        .unwrap();
+    let create = match response {
+        CallToolResponse::Task(create) => create,
+        other => panic!("expected CreateTaskResult, got {other:?}"),
+    };
+    let task_id = create.task.task_id.clone();
+
+    let error = get_task_error(&client, &task_id).await;
+    assert_eq!(error.code, ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY);
+    let data = error.data.expect("error data should be present");
+    assert_eq!(
+        data["requiredCapabilities"],
+        json!({"elicitation": {"form": {}}})
+    );
+
+    let _ = client
+        .peer()
+        .cancel_task(CancelTaskParams::new(task_id))
+        .await;
+    client.cancel().await.unwrap();
+    server.abort();
+}
+
+/// Multiple undeclared inputs on a task are reported together, and declared
+/// capabilities are omitted from the aggregated `requiredCapabilities`.
+#[tokio::test]
+async fn tasks_get_reports_all_missing_input_capabilities() {
+    for (capabilities, expected) in [
+        (
+            ClientCapabilities::builder().enable_tasks().build(),
+            json!({
+                "elicitation": {"form": {}, "url": {}},
+                "roots": {},
+                "sampling": {"tools": {}}
+            }),
+        ),
+        (
+            ClientCapabilities::builder()
+                .enable_tasks()
+                .enable_elicitation()
+                .build(),
+            json!({
+                "elicitation": {"url": {}},
+                "roots": {},
+                "sampling": {"tools": {}}
+            }),
+        ),
+    ] {
+        let (server_transport, client_transport) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let service = TaskServer::new().serve(server_transport).await?;
+            service.waiting().await?;
+            anyhow::Ok(())
+        });
+
+        let client = tasks_client_info_with(capabilities)
+            .serve(client_transport)
+            .await
+            .unwrap();
+        let response = client
+            .call_tool_once(CallToolRequestParams::new("ask_all"))
+            .await
+            .unwrap();
+        let create = match response {
+            CallToolResponse::Task(create) => create,
+            other => panic!("expected CreateTaskResult, got {other:?}"),
+        };
+        let task_id = create.task.task_id.clone();
+
+        let error = get_task_error(&client, &task_id).await;
+        assert_eq!(error.code, ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY);
+        let data = error.data.expect("error data should be present");
+        assert_eq!(data["requiredCapabilities"], expected);
+
+        let _ = client
+            .peer()
+            .cancel_task(CancelTaskParams::new(task_id))
+            .await;
+        client.cancel().await.unwrap();
+        server.abort();
+    }
+}
+
+/// A client that declared the capability still receives the `input_required`
+/// payload and can complete the task through `tasks/update`.
+#[tokio::test]
+async fn tasks_get_surfaces_declared_input_requests() {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server = tokio::spawn(async move {
+        let service = TaskServer::new().serve(server_transport).await?;
+        service.waiting().await?;
+        anyhow::Ok(())
+    });
+
+    let client = tasks_client_info_with(
+        ClientCapabilities::builder()
+            .enable_tasks()
+            .enable_elicitation()
+            .build(),
+    )
+    .serve(client_transport)
+    .await
+    .unwrap();
+    let response = client
+        .call_tool_once(CallToolRequestParams::new("ask"))
+        .await
+        .unwrap();
+    let create = match response {
+        CallToolResponse::Task(create) => create,
+        other => panic!("expected CreateTaskResult, got {other:?}"),
+    };
+    let task_id = create.task.task_id.clone();
+
+    // Poll until the task surfaces the declared elicitation request.
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let info = client
+            .peer()
+            .get_task(GetTaskParams::new(task_id.clone()))
+            .await
+            .unwrap();
+        if let TaskPayload::InputRequired { input_requests } = &info.task.payload {
+            assert!(input_requests.contains_key("name"));
+            break;
+        }
+    }
+
+    let mut responses = InputResponses::new();
+    responses.insert(
+        "name".to_string(),
+        json!({"action": "accept", "content": {"name": "Ferris"}}),
+    );
+    client
+        .peer()
+        .update_task(UpdateTaskParams::new(task_id.clone(), responses))
+        .await
+        .unwrap();
+
+    let final_task = loop {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let info = client
+            .peer()
+            .get_task(GetTaskParams::new(task_id.clone()))
+            .await
+            .unwrap();
+        if info.task.status().is_terminal() {
+            break info.task;
+        }
+    };
+    match final_task.payload {
+        TaskPayload::Completed { result } => {
+            let result: CallToolResult =
+                serde_json::from_value(serde_json::Value::Object(result)).unwrap();
+            assert_eq!(result.content[0].as_text().unwrap().text, "Ferris");
+        }
+        other => panic!("expected completed task, got {other:?}"),
+    }
+
+    client.cancel().await.unwrap();
+    server.abort();
 }
