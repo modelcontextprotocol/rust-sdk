@@ -1004,7 +1004,10 @@ fn header_mismatch_jsonrpc_response(
 /// headers only after the version has been negotiated. But like
 /// `validate_header_matches_init_body`, a *supplied* `Mcp-Method` header that
 /// contradicts the body is rejected — middleboxes route on the header without
-/// parsing the body. `tool_schema` supplies the called tool's input schema
+/// parsing the body. Notifications are exempt in the same way, because the spec
+/// defines these headers only for requests: a supplied `Mcp-Method` must match the
+/// body, while `Mcp-Name` and `Mcp-Param-*` are not checked.
+/// `tool_schema` supplies the called tool's input schema
 /// so annotated `Mcp-Param-*` headers can be checked (no schema => those are skipped).
 fn validate_standard_headers(
     headers: &HeaderMap,
@@ -2085,6 +2088,47 @@ where
         Ok(true)
     }
 
+    /// Wait for any in-flight restore of `session_id` to finish.
+    ///
+    /// Returns `None` when no restore is currently in progress. The mutex is
+    /// dropped before awaiting the watch channel.
+    async fn wait_for_pending_restore(&self, session_id: &SessionId) -> Option<RestoreStatus> {
+        let mut rx = self
+            .pending_restores
+            .as_ref()
+            .and_then(|pending_restores| {
+                pending_restores
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(session_id)
+                    .map(RestoreResultSender::subscribe)
+            })?;
+        Some(
+            rx.wait_for(Option::is_some)
+                .await
+                .ok()
+                .and_then(|r| *r)
+                .unwrap_or(RestoreStatus::Failed),
+        )
+    }
+
+    /// Wait for an in-flight restore after `has_session` returned `true`.
+    ///
+    /// `LocalSessionManager::restore_session` inserts the session handle
+    /// before the replayed `initialize` handshake completes. Checking
+    /// `pending_restores` after `has_session` closes that window without
+    /// changing the `SessionManager` trait contract.
+    async fn wait_for_restoring_session(&self, session_id: &SessionId) -> HttpResult<()> {
+        match self.wait_for_pending_restore(session_id).await {
+            None | Some(RestoreStatus::Available) => Ok(()),
+            Some(RestoreStatus::Missing) => Err(session_not_found_response().into()),
+            Some(RestoreStatus::Failed) => Err(internal_error_response("restore session")(
+                std::io::Error::other("concurrent session restore failed"),
+            )
+            .into()),
+        }
+    }
+
     async fn restore_or_not_found(
         &self,
         session_id: &SessionId,
@@ -2230,7 +2274,9 @@ where
             .await
             .map_err(internal_error_response("check session"))?;
         let (parts, _) = request.into_parts();
-        if !has_session {
+        if has_session {
+            self.wait_for_restoring_session(&session_id).await?;
+        } else {
             self.restore_or_not_found(&session_id, &parts).await?;
         }
         // Validate MCP-Protocol-Version header (per 2025-06-18 spec)
@@ -2369,7 +2415,9 @@ where
                     .has_session(&session_id)
                     .await
                     .map_err(internal_error_response("check session"))?;
-                if !has_session {
+                if has_session {
+                    self.wait_for_restoring_session(&session_id).await?;
+                } else {
                     self.restore_or_not_found(&session_id, &part).await?;
                 }
 
@@ -2499,10 +2547,19 @@ where
                     .initialize_session(&session_id, message)
                     .await
                     .map_err(internal_error_response("create stream"))?;
-                // Persist session state to external store after a successful handshake.
-                if let (Some(store), Some(params)) =
+                let rejected = matches!(response, ServerJsonRpcMessage::Error(_));
+                if rejected {
+                    let _ = self
+                        .session_manager
+                        .close_session(&session_id)
+                        .await
+                        .inspect_err(|e| {
+                            tracing::error!("Failed to close rejected session {session_id}: {e}");
+                        });
+                } else if let (Some(store), Some(params)) =
                     (&self.config.session_store, stored_init_params)
                 {
+                    // Persist session state to external store after a successful handshake.
                     let state = SessionState {
                         initialize_params: params,
                     };
@@ -2533,12 +2590,14 @@ where
                     self.config.cancellation_token.child_token(),
                 );
 
-                response.headers_mut().insert(
-                    HEADER_SESSION_ID,
-                    session_id
-                        .parse()
-                        .map_err(internal_error_response("create session id header"))?,
-                );
+                if !rejected {
+                    response.headers_mut().insert(
+                        HEADER_SESSION_ID,
+                        session_id
+                            .parse()
+                            .map_err(internal_error_response("create session id header"))?,
+                    );
+                }
                 Ok(response)
             }
         } else {
@@ -2683,6 +2742,10 @@ where
         let Some(session_id) = session_id else {
             return Ok(session_id_required_response());
         };
+        // Serialize with any restore already in flight before checking
+        // `has_session`, avoiding a mid-handshake Close or deleting from
+        // `session_store` ahead of an in-flight insert.
+        let _ = self.wait_for_pending_restore(&session_id).await;
         // check if session exists
         let has_session = self
             .session_manager

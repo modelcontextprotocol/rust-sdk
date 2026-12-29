@@ -1170,6 +1170,30 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
 
         Ok((new_session_id, negotiated_version, new_protocol_headers))
     }
+
+    async fn reject_missing_session_id(
+        context: &mut super::worker::WorkerContext<Self>,
+        transport_task_ct: &CancellationToken,
+        message: ServerJsonRpcMessage,
+        step: &'static str,
+    ) -> Result<(), WorkerQuitReason<StreamableHttpError<C::Error>>> {
+        if matches!(message, ServerJsonRpcMessage::Error(_)) {
+            // Keep the handler channel open after forwarding the error so
+            // `serve()` surfaces `ClientInitializeError::JsonRpcError`
+            // instead of `ConnectionClosed`.
+            context.send_to_handler(message).await?;
+            tokio::select! {
+                _ = transport_task_ct.cancelled() => return Ok(()),
+                res = context.recv_from_handler() => {
+                    let _ = res?;
+                }
+            }
+        }
+        Err(WorkerQuitReason::fatal(
+            StreamableHttpError::<C::Error>::MissingSessionIdInResponse,
+            step,
+        ))
+    }
 }
 
 impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
@@ -1266,10 +1290,13 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
             Some(session_id.into())
         } else {
             if !self.config.allow_stateless {
-                return Err(WorkerQuitReason::fatal(
-                    StreamableHttpError::<C::Error>::MissingSessionIdInResponse,
+                return Self::reject_missing_session_id(
+                    &mut context,
+                    &transport_task_ct,
+                    message,
                     "process initialize response",
-                ));
+                )
+                .await;
             }
             None
         };
@@ -1671,10 +1698,13 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                             ))?;
                         session_id = new_session_id.map(Arc::from);
                         if session_id.is_none() && !config.allow_stateless {
-                            return Err(WorkerQuitReason::fatal(
-                                StreamableHttpError::<C::Error>::MissingSessionIdInResponse,
+                            return Self::reject_missing_session_id(
+                                &mut context,
+                                &transport_task_ct,
+                                initialize_response,
                                 "process fallback initialize response",
-                            ));
+                            )
+                            .await;
                         }
                         (negotiated_version, protocol_headers) = negotiate_version_headers(
                             &initialize_response,

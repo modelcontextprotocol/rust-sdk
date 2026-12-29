@@ -2162,15 +2162,23 @@ where
                         let handler_id = id.clone();
                         let handler_version = context.meta.protocol_version();
                         spawn_service_task(async move {
-                            let result = ORIGINATING_REQUEST
-                                .scope(
-                                    handler_id,
-                                    ORIGINATING_PROTOCOL_VERSION.scope(
-                                        handler_version,
-                                        service.handle_request(request, context),
-                                    ),
-                                )
-                                .await;
+                            // A panic would unwind this task before a response is sent,
+                            // leaving the peer waiting. Answer with an internal error
+                            // instead; the panic payload stays in the server's log.
+                            let handler = ORIGINATING_REQUEST.scope(
+                                handler_id,
+                                ORIGINATING_PROTOCOL_VERSION.scope(
+                                    handler_version,
+                                    async { service.handle_request(request, context).await },
+                                ),
+                            );
+                            let result = std::panic::AssertUnwindSafe(handler)
+                                .catch_unwind()
+                                .await
+                                .unwrap_or_else(|_panic| {
+                                    tracing::error!(%id, "request handler panicked");
+                                    Err(McpError::internal_error("request handler panicked", None))
+                                });
                             let response = match result {
                                 Ok(result) => {
                                     tracing::debug!(%id, "response message");
@@ -2193,7 +2201,7 @@ where
                     tracing::debug!(method = R::peer_notification_method(&notification), "received notification");
                     tracing::trace!(?notification, "received notification payload");
                     R::invalidate_response_cache(&peer, &notification).await;
-                    let subscription_id =
+                    let (subscription_id, peer_cancelled_subscription) =
                         if let Some(cancelled) = R::peer_cancelled_params(&notification) {
                             let request_id = cancelled.request_id.clone();
                             // Modern servers cancel listen requests; legacy peers cancel
@@ -2213,7 +2221,7 @@ where
                                         continue;
                                     }
                                 }
-                                request_id
+                                (request_id, true)
                             } else {
                                 if let Some(request_id) = request_id.as_ref()
                                     && let Some(ct) = local_ct_pool.remove(request_id)
@@ -2222,10 +2230,10 @@ where
                                     inbound_progress.cancel(request_id, cancelled.reason.clone());
                                     ct.cancel();
                                 }
-                                None
+                                (None, false)
                             }
                         } else {
-                            notification.get_meta().subscription_id()
+                            (notification.get_meta().subscription_id(), false)
                         };
                     if let Some(subscription_id) = subscription_id
                         && let Some((sender, capacity)) =
@@ -2234,6 +2242,10 @@ where
                         match sender.try_send(notification) {
                             Ok(()) => {}
                             Err(mpsc::error::TrySendError::Full(_)) => {
+                                if peer_cancelled_subscription {
+                                    peer.unregister_subscription(&subscription_id);
+                                    continue;
+                                }
                                 tracing::warn!(
                                     id = %subscription_id,
                                     capacity,
@@ -2254,10 +2266,12 @@ where
                             }
                             Err(mpsc::error::TrySendError::Closed(_)) => {
                                 peer.unregister_subscription(&subscription_id);
-                                peer.try_cancel_request(
-                                    subscription_id,
-                                    Some("subscription notification receiver closed".to_owned()),
-                                );
+                                if !peer_cancelled_subscription {
+                                    peer.try_cancel_request(
+                                        subscription_id,
+                                        Some("subscription notification receiver closed".to_owned()),
+                                    );
+                                }
                             }
                         }
                         continue;

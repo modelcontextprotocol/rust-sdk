@@ -306,6 +306,21 @@ impl MrtrServer {
                 }
                 Some(_) => Ok(CallToolResult::success(vec![ContentBlock::text("url-done")]).into()),
             },
+            // Tool-enabled sampling, which `MrtrClient` does not declare.
+            "tool_sampling" => match responses {
+                None => {
+                    let InputRequest::CreateMessage(mut request) = sampling_request() else {
+                        unreachable!()
+                    };
+                    request.params.tool_choice = Some(ToolChoice::auto());
+                    let mut requests = InputRequests::new();
+                    requests.insert("sample".to_string(), InputRequest::CreateMessage(request));
+                    Ok(InputRequiredResult::new(Some(requests), Some("tools".into())).into())
+                }
+                Some(_) => {
+                    Ok(CallToolResult::success(vec![ContentBlock::text("tools-done")]).into())
+                }
+            },
             // A declared form-mode request next to an undeclared URL-mode one.
             "mixed_modes" => match responses {
                 None => {
@@ -462,13 +477,15 @@ impl ClientHandler for MrtrClient {
 // Harness
 // =============================================================================
 
+/// Capabilities of `MrtrClient` / the paired server peer: the requests the
+/// MRTR tests ask for. `sampling.tools` is deliberately left undeclared so the
+/// tool-enabled sampling test exercises the undeclared-capability rejection.
 #[allow(deprecated)]
 fn client_info(protocol_version: ProtocolVersion) -> InitializeRequestParams {
     InitializeRequestParams::new(
         ClientCapabilities::builder()
             .enable_elicitation()
             .enable_sampling()
-            .enable_sampling_tools()
             .enable_roots()
             .build(),
         Implementation::new("mrtr-test-client", "0.0.0"),
@@ -880,6 +897,25 @@ async fn undeclared_mode_in_two_request_round_fails_whole_round() -> anyhow::Res
         assert_eq!(URL_ELICITATIONS.load(Ordering::SeqCst), 0);
         // Only round 0 reached the server; the form answer was never sent.
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn undeclared_tool_sampling_input_request_is_rejected() -> anyhow::Result<()> {
+    // The server refuses the round with -32021 before the client's own
+    // sampling-tools guard (-32602) can run.
+    let server = MrtrServer::default();
+    with_pair(server, ProtocolVersion::V_2026_07_28, |client| async move {
+        let err = client
+            .call_tool(CallToolRequestParams::new("tool_sampling"))
+            .await
+            .expect_err("a client without `sampling.tools` must not fulfill tool sampling");
+        let ServiceError::McpError(error) = err else {
+            panic!("expected an MCP error, got {err:?}");
+        };
+        assert_eq!(error.code, ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY);
         Ok(())
     })
     .await
