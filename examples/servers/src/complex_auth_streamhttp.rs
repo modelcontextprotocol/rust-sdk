@@ -660,13 +660,15 @@ async fn oauth_token(
     }
 }
 
-/// The client id from an HTTP Basic `Authorization` header, if present.
+/// The client id from an HTTP Basic `Authorization` header, if present. The
+/// scheme name is case-insensitive (RFC 9110 section 11.1).
 fn basic_auth_client_id(headers: &HeaderMap) -> Option<String> {
-    let encoded = headers
-        .get(header::AUTHORIZATION)?
-        .to_str()
-        .ok()?
-        .strip_prefix("Basic ")?;
+    let authorization = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, encoded) = authorization.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let encoded = encoded.trim_start();
     let credentials = String::from_utf8(BASE64_STANDARD.decode(encoded).ok()?).ok()?;
     let (client_id, _client_secret) = credentials.split_once(':')?;
     Some(client_id.to_string())
@@ -1270,7 +1272,35 @@ mod tests {
         let code = issue_code(&store).await;
         let attempt = redeem_with(&store, &code, "", Some(REDIRECT), Some(VERIFIER)).await;
         assert_eq!(attempt, (StatusCode::BAD_REQUEST, "invalid_request".into()));
-        // a client that authenticates with HTTP Basic does not repeat the id
+        // a client that authenticates with HTTP Basic does not repeat the id, and the
+        // scheme name is case-insensitive (RFC 9110 section 11.1)
+        for authorization in [
+            "Basic bWNwLWNsaWVudDpzZWNyZXQ=",
+            "basic bWNwLWNsaWVudDpzZWNyZXQ=",
+            "bAsIc bWNwLWNsaWVudDpzZWNyZXQ=",
+            "Basic  bWNwLWNsaWVudDpzZWNyZXQ=",
+        ] {
+            let code = issue_code(&store).await;
+            let body = serde_urlencoded::to_string([
+                ("grant_type", "authorization_code"),
+                ("code", code.as_str()),
+                ("redirect_uri", REDIRECT),
+                ("code_verifier", VERIFIER),
+            ])
+            .unwrap();
+            let request = Request::builder()
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::AUTHORIZATION, authorization)
+                .body(Body::from(body))
+                .unwrap();
+            let response = oauth_token(State(store.clone()), request)
+                .await
+                .into_response();
+            assert_eq!(response.status(), StatusCode::OK, "{authorization}");
+        }
+        // another scheme does not name a client
+        let code = issue_code(&store).await;
         let body = serde_urlencoded::to_string([
             ("grant_type", "authorization_code"),
             ("code", code.as_str()),
@@ -1281,12 +1311,12 @@ mod tests {
         let request = Request::builder()
             .method("POST")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .header(header::AUTHORIZATION, "Basic bWNwLWNsaWVudDpzZWNyZXQ=")
+            .header(header::AUTHORIZATION, "Bearer bWNwLWNsaWVudDpzZWNyZXQ=")
             .body(Body::from(body))
             .unwrap();
         let response = oauth_token(State(store.clone()), request)
             .await
             .into_response();
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 }
