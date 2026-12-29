@@ -1189,7 +1189,19 @@ impl<R: ServiceRole> Peer<R> {
         request_id_provider: Arc<dyn RequestIdProvider>,
         peer_info: Option<R::PeerInfo>,
     ) -> (Peer<R>, ProxyOutbound<R>) {
-        let (tx, rx) = mpsc::channel(Self::CLIENT_CHANNEL_BUFFER_SIZE);
+        Self::new_with_capacity(
+            request_id_provider,
+            peer_info,
+            Self::CLIENT_CHANNEL_BUFFER_SIZE,
+        )
+    }
+
+    pub(crate) fn new_with_capacity(
+        request_id_provider: Arc<dyn RequestIdProvider>,
+        peer_info: Option<R::PeerInfo>,
+        channel_capacity: usize,
+    ) -> (Peer<R>, ProxyOutbound<R>) {
+        let (tx, rx) = mpsc::channel(channel_capacity.max(1));
         (
             Self {
                 tx,
@@ -1733,11 +1745,21 @@ where
     T: IntoTransport<R, E, A>,
     E: std::error::Error + Send + Sync + 'static,
 {
-    let (peer, peer_rx) = Peer::new(Arc::new(AtomicU32RequestIdProvider::default()), peer_info);
+    let transport = transport.into_transport();
+    let peer_channel_capacity = if transport.is_single_request() {
+        1
+    } else {
+        Peer::<R>::CLIENT_CHANNEL_BUFFER_SIZE
+    };
+    let (peer, peer_rx) = Peer::new_with_capacity(
+        Arc::new(AtomicU32RequestIdProvider::default()),
+        peer_info,
+        peer_channel_capacity,
+    );
     R::configure_direct_peer(&peer, &service.get_info());
     serve_inner(
         service,
-        transport.into_transport(),
+        transport,
         peer,
         peer_rx,
         VecDeque::new(),
@@ -1791,8 +1813,13 @@ where
     T: Transport<R> + 'static,
 {
     const SINK_PROXY_BUFFER_SIZE: usize = 64;
+    let sink_proxy_buffer_size = if transport.is_single_request() {
+        1
+    } else {
+        SINK_PROXY_BUFFER_SIZE
+    };
     let (sink_proxy_tx, mut sink_proxy_rx) =
-        tokio::sync::mpsc::channel::<TxJsonRpcMessage<R>>(SINK_PROXY_BUFFER_SIZE);
+        tokio::sync::mpsc::channel::<TxJsonRpcMessage<R>>(sink_proxy_buffer_size);
     let peer_info = peer.peer_info();
     if R::IS_CLIENT {
         tracing::info!(?peer_info, "Service started as client");
@@ -1999,14 +2026,20 @@ where
                             continue;
                         };
                         ct.cancel();
-                        let send = transport.send(m);
-                        let current_span = tracing::Span::current();
-                        response_send_tasks.spawn(async move {
-                            let send_result = send.await;
-                            if let Err(error) = send_result {
+                        if transport.is_single_request() {
+                            if let Err(error) = transport.send(m).await {
                                 tracing::error!(%error, "fail to response message");
                             }
-                        }.instrument(current_span));
+                        } else {
+                            let send = transport.send(m);
+                            let current_span = tracing::Span::current();
+                            response_send_tasks.spawn(async move {
+                                let send_result = send.await;
+                                if let Err(error) = send_result {
+                                    tracing::error!(%error, "fail to response message");
+                                }
+                            }.instrument(current_span));
+                        }
                     }
                 }
                 Event::ProxyMessage(PeerSinkMessage::Request {

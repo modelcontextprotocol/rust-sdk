@@ -195,6 +195,14 @@ where
     /// dropped `send` future left buffered in the transport, so that the peer never sees a partial
     /// message at the end of the stream (see `send`).
     fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Returns whether this transport carries exactly one inbound request.
+    ///
+    /// Stateless transports can use bounded single-request proxy buffers while
+    /// long-lived transports retain the existing multi-message capacity.
+    fn is_single_request(&self) -> bool {
+        false
+    }
 }
 
 pub trait IntoTransport<R, E, A>: Send + 'static
@@ -235,7 +243,10 @@ where
     pub fn new(
         message: RxJsonRpcMessage<R>,
     ) -> (Self, tokio::sync::mpsc::Receiver<TxJsonRpcMessage<R>>) {
-        let (sender, receiver) = tokio::sync::mpsc::channel(16);
+        // A stateless HTTP request has one input message and one response
+        // stream. Capacity one preserves progress/SSE backpressure while
+        // avoiding the multi-message allocation used by long-lived sessions.
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
         (
             Self {
                 message: Some(message),
@@ -281,6 +292,34 @@ where
     fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
         self.message.take();
         std::future::ready(Ok(()))
+    }
+
+    fn is_single_request(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(all(test, feature = "server"))]
+mod oneshot_transport_tests {
+    use super::*;
+    use crate::{
+        model::{ClientJsonRpcMessage, ClientRequest, JsonRpcRequest, PingRequest, RequestId},
+        service::RoleServer,
+    };
+
+    #[test]
+    fn stateless_transport_uses_single_request_capacity() {
+        let request = ClientJsonRpcMessage::Request(JsonRpcRequest::new(
+            RequestId::Number(1),
+            ClientRequest::PingRequest(PingRequest {
+                method: Default::default(),
+                extensions: Default::default(),
+            }),
+        ));
+        let (transport, receiver) = OneshotTransport::<RoleServer>::new(request);
+
+        assert!(transport.is_single_request());
+        assert_eq!(receiver.capacity(), 1);
     }
 }
 
