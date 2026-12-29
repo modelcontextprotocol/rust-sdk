@@ -2,10 +2,13 @@
 use std::sync::Arc;
 
 use rmcp::{
-    ClientHandler, ServerHandler, ServiceExt,
+    ClientHandler, ErrorData, RoleClient, RoleServer, ServerHandler, ServiceError, ServiceExt,
+    handler::server::router::Router,
     model::{
-        ClientRequest, ClientResult, CustomRequest, CustomResult, ServerRequest, ServerResult,
+        ClientRequest, ClientResult, CustomRequest, CustomResult, ErrorCode, ServerCapabilities,
+        ServerConfig, ServerRequest, ServerResult,
     },
+    service::{RequestContext, RunningService},
 };
 use serde_json::json;
 use tokio::sync::{Mutex, Notify};
@@ -186,5 +189,130 @@ async fn test_custom_server_request_reaches_client() -> anyhow::Result<()> {
     assert_eq!(response, json!({ "status": "ok" }));
 
     client.cancel().await?;
+    Ok(())
+}
+
+const GREETING_EXTENSION: &str = "com.example/greeting";
+const GREET_METHOD: &str = "com.example/greeting/greet";
+
+#[derive(serde::Deserialize)]
+struct GreetParams {
+    name: String,
+}
+
+/// An extension written against the `on_custom_request` catch-all: it declares
+/// itself in `capabilities.extensions` and types its own params.
+struct GreetingServer;
+
+impl ServerHandler for GreetingServer {
+    fn get_info(&self) -> ServerConfig {
+        let extensions = [(GREETING_EXTENSION.to_string(), Default::default())].into();
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_extensions_with(extensions)
+                .build(),
+        )
+    }
+
+    async fn on_custom_request(
+        &self,
+        request: CustomRequest,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CustomResult, ErrorData> {
+        if request.method != GREET_METHOD {
+            return Err(ErrorData::new(
+                ErrorCode::METHOD_NOT_FOUND,
+                request.method,
+                None,
+            ));
+        }
+        let params = request
+            .params_as::<GreetParams>()
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?
+            .ok_or_else(|| ErrorData::invalid_params("missing params", None))?;
+        Ok(CustomResult::new(
+            json!({ "greeting": format!("Hello, {}!", params.name) }),
+        ))
+    }
+}
+
+async fn send_custom(
+    client: &RunningService<RoleClient, ()>,
+    method: &str,
+    params: Option<serde_json::Value>,
+) -> Result<serde_json::Value, ErrorData> {
+    let request = ClientRequest::CustomRequest(CustomRequest::new(method, params));
+    match client.send_request(request).await {
+        Ok(ServerResult::CustomResult(result)) => Ok(result.0),
+        Err(ServiceError::McpError(error)) => Err(error),
+        other => panic!("expected a custom result or an MCP error, got: {other:?}"),
+    }
+}
+
+async fn assert_greeting_extension_works(
+    server: impl rmcp::Service<RoleServer>,
+) -> anyhow::Result<()> {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let (server, client) =
+        tokio::try_join!(async { Ok(server.serve(server_transport).await?) }, async {
+            anyhow::Ok(().serve(client_transport).await?)
+        })?;
+
+    let info = client.peer_info().expect("server info");
+    let extensions = info.capabilities.extensions.as_ref();
+    assert!(extensions.is_some_and(|entries| entries.contains_key(GREETING_EXTENSION)));
+
+    let greeting = send_custom(&client, GREET_METHOD, Some(json!({ "name": "Ada" }))).await;
+    assert_eq!(greeting, Ok(json!({ "greeting": "Hello, Ada!" })));
+
+    for malformed in [None, Some(json!({})), Some(json!({ "name": 1 }))] {
+        let error = send_custom(&client, GREET_METHOD, malformed.clone())
+            .await
+            .expect_err("malformed params must be rejected");
+        assert_eq!(error.code, ErrorCode::INVALID_PARAMS, "{malformed:?}");
+    }
+
+    let error = send_custom(&client, "com.example/other", None)
+        .await
+        .expect_err("unknown method must be rejected");
+    assert_eq!(error.code, ErrorCode::METHOD_NOT_FOUND);
+    assert_eq!(error.message, "com.example/other");
+
+    client.cancel().await?;
+    server.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_custom_extension_on_handler() -> anyhow::Result<()> {
+    assert_greeting_extension_works(GreetingServer).await
+}
+
+/// `Router` serves tools and prompts itself, but must leave the wrapped
+/// handler's extensions and custom methods reachable.
+#[tokio::test]
+async fn test_custom_extension_through_router() -> anyhow::Result<()> {
+    assert_greeting_extension_works(Router::new(GreetingServer)).await
+}
+
+#[tokio::test]
+async fn test_custom_request_without_handler_is_method_not_found() -> anyhow::Result<()> {
+    struct PlainServer;
+    impl ServerHandler for PlainServer {}
+
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let (server, client) = tokio::try_join!(
+        async { Ok(PlainServer.serve(server_transport).await?) },
+        async { anyhow::Ok(().serve(client_transport).await?) }
+    )?;
+
+    let error = send_custom(&client, GREET_METHOD, Some(json!({ "name": "Ada" })))
+        .await
+        .expect_err("no custom handler is installed");
+    assert_eq!(error.code, ErrorCode::METHOD_NOT_FOUND);
+    assert_eq!(error.message, GREET_METHOD);
+
+    client.cancel().await?;
+    server.cancel().await?;
     Ok(())
 }
