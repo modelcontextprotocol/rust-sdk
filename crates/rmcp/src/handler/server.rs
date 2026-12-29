@@ -169,6 +169,10 @@ pub(crate) fn validate_request_meta<S: Service<RoleServer>>(
 
 /// MRTR (2026-07-28): servers MUST NOT send an `inputRequests` entry that the
 /// client has not declared support for in its capabilities.
+///
+/// Every missing capability in the result is collected into a single
+/// `ClientCapabilities` value so the client learns all of them at once instead
+/// of one failed call at a time.
 fn reject_undeclared_input_requests(
     result: &InputRequiredResult,
     client_capabilities: Option<&ClientCapabilities>,
@@ -176,40 +180,35 @@ fn reject_undeclared_input_requests(
     let Some(requests) = &result.input_requests else {
         return Ok(());
     };
+    let mut required = ClientCapabilities::default();
     for request in requests.values() {
-        let required = match request {
+        match request {
             InputRequest::ListRoots(_) => {
-                if client_capabilities.is_some_and(|caps| caps.roots.is_some()) {
-                    continue;
+                if !client_capabilities.is_some_and(|caps| caps.roots.is_some()) {
+                    required
+                        .roots
+                        .get_or_insert_with(RootsCapabilities::default);
                 }
-                #[allow(deprecated)]
-                ClientCapabilities::builder().enable_roots().build()
             }
             InputRequest::Elicitation(request) => {
                 let elicitation = client_capabilities.and_then(|caps| caps.elicitation.as_ref());
                 match &request.params {
                     ElicitRequestParams::FormElicitationParams { .. } => {
-                        if elicitation.is_some_and(|el| el.supports_form()) {
-                            continue;
-                        }
-                        ClientCapabilities {
-                            elicitation: Some(ElicitationCapability {
-                                form: Some(FormElicitationCapability::new()),
-                                url: None,
-                            }),
-                            ..Default::default()
+                        if !elicitation.is_some_and(|el| el.supports_form()) {
+                            required
+                                .elicitation
+                                .get_or_insert_with(ElicitationCapability::default)
+                                .form
+                                .get_or_insert_with(FormElicitationCapability::new);
                         }
                     }
                     ElicitRequestParams::UrlElicitationParams { .. } => {
-                        if elicitation.is_some_and(|el| el.supports_url()) {
-                            continue;
-                        }
-                        ClientCapabilities {
-                            elicitation: Some(ElicitationCapability {
-                                form: None,
-                                url: Some(UrlElicitationCapability::new()),
-                            }),
-                            ..Default::default()
+                        if !elicitation.is_some_and(|el| el.supports_url()) {
+                            required
+                                .elicitation
+                                .get_or_insert_with(ElicitationCapability::default)
+                                .url
+                                .get_or_insert_with(UrlElicitationCapability::new);
                         }
                     }
                 }
@@ -221,23 +220,19 @@ fn reject_undeclared_input_requests(
                 if sampling.is_some_and(|s| !wants_tools || s.tools.is_some()) {
                     continue;
                 }
+                let required_sampling = required
+                    .sampling
+                    .get_or_insert_with(SamplingCapability::default);
                 if wants_tools {
-                    ClientCapabilities {
-                        sampling: Some(SamplingCapability {
-                            tools: Some(JsonObject::new()),
-                            context: None,
-                        }),
-                        ..Default::default()
-                    }
-                } else {
-                    #[allow(deprecated)]
-                    ClientCapabilities::builder().enable_sampling().build()
+                    required_sampling.tools.get_or_insert_with(JsonObject::new);
                 }
             }
-        };
-        return Err(McpError::missing_required_client_capability(required));
+        }
     }
-    Ok(())
+    if required == ClientCapabilities::default() {
+        return Ok(());
+    }
+    Err(McpError::missing_required_client_capability(required))
 }
 
 /// SEP-2663: a client that did not declare the tasks capability cannot parse
