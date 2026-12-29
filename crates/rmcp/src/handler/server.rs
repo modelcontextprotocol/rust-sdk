@@ -81,30 +81,41 @@ fn invalid_handler_result(error: impl std::fmt::Display) -> McpError {
 pub(crate) fn shape_result_for_protocol_version(
     result: Result<ServerResult, McpError>,
     protocol_version: Option<&ProtocolVersion>,
+    client_capabilities: Option<&ClientCapabilities>,
 ) -> Result<ServerResult, McpError> {
     // ISO `YYYY-MM-DD` versions compare lexically the same as chronologically.
     let is_2026_07_28_or_later = protocol_version
         .is_some_and(|version| version.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
     let result = result.and_then(|mut result| {
-        if matches!(result, ServerResult::InputRequiredResult(_)) && !is_2026_07_28_or_later {
-            Err(McpError::invalid_request(
-                "InputRequiredResult requires negotiated protocol version 2026-07-28 or newer",
-                None,
-            ))
-        } else {
-            // 2026-07-28 requires `resultType` on every result and caching
-            // hints on cacheable results; older peers keep the legacy shape
-            // without them and without non-object tool output (SEP-2106).
-            if is_2026_07_28_or_later {
-                result.fill_missing_result_type();
-                result.fill_missing_cache_hints();
-            } else {
-                result.strip_result_type_for_legacy_peer();
-                result.strip_cache_hints_for_legacy_peer();
-                result.strip_non_object_output_for_legacy_peer();
+        if let ServerResult::InputRequiredResult(input_required) = &result {
+            if !is_2026_07_28_or_later {
+                return Err(McpError::invalid_request(
+                    "InputRequiredResult requires negotiated protocol version 2026-07-28 or newer",
+                    None,
+                ));
             }
-            Ok(result)
+            reject_undeclared_input_requests(
+                input_required.input_requests.as_ref(),
+                client_capabilities,
+            )?;
         }
+        if let ServerResult::GetTaskResult(get_task) = &result
+            && let TaskPayload::InputRequired { input_requests } = &get_task.task.payload
+        {
+            reject_undeclared_input_requests(Some(input_requests), client_capabilities)?;
+        }
+        // 2026-07-28 requires `resultType` on every result and caching
+        // hints on cacheable results; older peers keep the legacy shape
+        // without them and without non-object tool output (SEP-2106).
+        if is_2026_07_28_or_later {
+            result.fill_missing_result_type();
+            result.fill_missing_cache_hints();
+        } else {
+            result.strip_result_type_for_legacy_peer();
+            result.strip_cache_hints_for_legacy_peer();
+            result.strip_non_object_output_for_legacy_peer();
+        }
+        Ok(result)
     });
 
     // Peers on 2026-07-28+ get the standard INVALID_PARAMS code for
@@ -164,6 +175,76 @@ pub(crate) fn validate_request_meta<S: Service<RoleServer>>(
     Ok(requires_request_metadata)
 }
 
+/// MRTR (2026-07-28): servers MUST NOT send an `inputRequests` entry that the
+/// client has not declared support for in its capabilities. This covers both
+/// `InputRequiredResult` and the `inputRequests` of a `tasks/get` response
+/// whose task is in the `input_required` state (`TaskPayload::InputRequired`).
+///
+/// Every missing capability in the requests is collected into a single
+/// `ClientCapabilities` value so the client learns all of them at once instead
+/// of one failed call at a time.
+fn reject_undeclared_input_requests(
+    requests: Option<&InputRequests>,
+    client_capabilities: Option<&ClientCapabilities>,
+) -> Result<(), McpError> {
+    let Some(requests) = requests else {
+        return Ok(());
+    };
+    let mut required = ClientCapabilities::default();
+    for request in requests.values() {
+        match request {
+            InputRequest::ListRoots(_) => {
+                if !client_capabilities.is_some_and(|caps| caps.roots.is_some()) {
+                    required
+                        .roots
+                        .get_or_insert_with(RootsCapabilities::default);
+                }
+            }
+            InputRequest::Elicitation(request) => {
+                let elicitation = client_capabilities.and_then(|caps| caps.elicitation.as_ref());
+                match &request.params {
+                    ElicitRequestParams::FormElicitationParams { .. } => {
+                        if !elicitation.is_some_and(|el| el.supports_form()) {
+                            required
+                                .elicitation
+                                .get_or_insert_with(ElicitationCapability::default)
+                                .form
+                                .get_or_insert_with(FormElicitationCapability::new);
+                        }
+                    }
+                    ElicitRequestParams::UrlElicitationParams { .. } => {
+                        if !elicitation.is_some_and(|el| el.supports_url()) {
+                            required
+                                .elicitation
+                                .get_or_insert_with(ElicitationCapability::default)
+                                .url
+                                .get_or_insert_with(UrlElicitationCapability::new);
+                        }
+                    }
+                }
+            }
+            InputRequest::CreateMessage(request) => {
+                let sampling = client_capabilities.and_then(|caps| caps.sampling.as_ref());
+                let wants_tools =
+                    request.params.tools.is_some() || request.params.tool_choice.is_some();
+                if sampling.is_some_and(|s| !wants_tools || s.tools.is_some()) {
+                    continue;
+                }
+                let required_sampling = required
+                    .sampling
+                    .get_or_insert_with(SamplingCapability::default);
+                if wants_tools {
+                    required_sampling.tools.get_or_insert_with(JsonObject::new);
+                }
+            }
+        }
+    }
+    if required == ClientCapabilities::default() {
+        return Ok(());
+    }
+    Err(McpError::missing_required_client_capability(required))
+}
+
 /// SEP-2663: a client that did not declare the tasks capability cannot parse
 /// a task handle, so a handler that returns one anyway is refused.
 pub(crate) fn reject_undeclared_task(
@@ -186,6 +267,7 @@ impl<H: ServerHandler> Service<RoleServer> for H {
     ) -> Result<<RoleServer as ServiceRole>::Resp, McpError> {
         // `context` is moved into the dispatch below, so read the negotiated version first.
         let protocol_version = context.protocol_version();
+        let client_capabilities = context.client_capabilities();
         let requires_request_metadata = !matches!(&request, ClientRequest::InitializeRequest(_))
             && validate_request_meta(
                 self,
@@ -376,7 +458,11 @@ impl<H: ServerHandler> Service<RoleServer> for H {
                     .map(ServerResult::ListResourcesResult)
             }
         };
-        shape_result_for_protocol_version(result, protocol_version.as_ref())
+        shape_result_for_protocol_version(
+            result,
+            protocol_version.as_ref(),
+            client_capabilities.as_ref(),
+        )
     }
 
     async fn handle_notification(

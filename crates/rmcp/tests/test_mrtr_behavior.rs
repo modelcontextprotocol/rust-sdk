@@ -21,7 +21,10 @@ use rmcp::{
     },
     model::*,
     prompt, prompt_handler, prompt_router,
-    service::{RequestContext, RoleClient, RoleServer, Service, ServiceError, serve_directly},
+    service::{
+        PeerRequestOptions, RequestContext, RoleClient, RoleServer, Service, ServiceError,
+        serve_directly,
+    },
     tool, tool_handler, tool_router,
 };
 use schemars::JsonSchema;
@@ -474,9 +477,17 @@ impl ClientHandler for MrtrClient {
 // Harness
 // =============================================================================
 
+/// Capabilities of `MrtrClient` / the paired server peer: the requests the
+/// MRTR tests ask for. `sampling.tools` is deliberately left undeclared so the
+/// tool-enabled sampling test exercises the undeclared-capability rejection.
+#[allow(deprecated)]
 fn client_info(protocol_version: ProtocolVersion) -> InitializeRequestParams {
     InitializeRequestParams::new(
-        ClientCapabilities::builder().enable_elicitation().build(),
+        ClientCapabilities::builder()
+            .enable_elicitation()
+            .enable_sampling()
+            .enable_roots()
+            .build(),
         Implementation::new("mrtr-test-client", "0.0.0"),
     )
     .with_protocol_version(protocol_version)
@@ -859,7 +870,9 @@ async fn undeclared_url_elicitation_input_request_is_rejected() -> anyhow::Resul
         let ServiceError::McpError(error) = err else {
             panic!("expected an MCP error, got {err:?}");
         };
-        assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+        // Server refuses undeclared input requests with -32021 before the
+        // client ever runs its own -32602 guard.
+        assert_eq!(error.code, ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY);
         assert_eq!(URL_ELICITATIONS.load(Ordering::SeqCst), 0);
         Ok(())
     })
@@ -880,7 +893,7 @@ async fn undeclared_mode_in_two_request_round_fails_whole_round() -> anyhow::Res
         let ServiceError::McpError(error) = err else {
             panic!("expected an MCP error, got {err:?}");
         };
-        assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+        assert_eq!(error.code, ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY);
         assert_eq!(URL_ELICITATIONS.load(Ordering::SeqCst), 0);
         // Only round 0 reached the server; the form answer was never sent.
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -891,6 +904,8 @@ async fn undeclared_mode_in_two_request_round_fails_whole_round() -> anyhow::Res
 
 #[tokio::test(flavor = "current_thread")]
 async fn undeclared_tool_sampling_input_request_is_rejected() -> anyhow::Result<()> {
+    // The server refuses the round with -32021 before the client's own
+    // sampling-tools guard (-32602) can run.
     let server = MrtrServer::default();
     with_pair(server, ProtocolVersion::V_2026_07_28, |client| async move {
         let err = client
@@ -900,7 +915,7 @@ async fn undeclared_tool_sampling_input_request_is_rejected() -> anyhow::Result<
         let ServiceError::McpError(error) = err else {
             panic!("expected an MCP error, got {err:?}");
         };
-        assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+        assert_eq!(error.code, ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY);
         Ok(())
     })
     .await
@@ -1060,4 +1075,448 @@ async fn request_state_codec_seals_and_verifies_through_the_loop() -> anyhow::Re
             anyhow::Ok(())
         })
         .await
+}
+
+// =============================================================================
+// Server-side MRTR capability enforcement (2026-07-28 spec: servers MUST NOT
+// send inputRequests that the client has not declared support for)
+// =============================================================================
+
+#[derive(Clone, Default)]
+struct CapabilityProbeServer;
+
+impl ServerHandler for CapabilityProbeServer {
+    fn get_info(&self) -> ServerConfig {
+        let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
+        info.protocol_version = ProtocolVersion::V_2026_07_28;
+        info
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let mut requests = InputRequests::new();
+        match request.name.as_ref() {
+            "form" => {
+                requests.insert("input".into(), elicitation_request("Name?"));
+            }
+            "url" => {
+                requests.insert("input".into(), url_elicitation_request());
+            }
+            "sampling" => {
+                requests.insert("input".into(), sampling_request());
+            }
+            "sampling_tools" => {
+                let mut params = CreateMessageRequestParams::new(
+                    vec![SamplingMessage::user_text("Pick a tool")],
+                    100,
+                );
+                params.tools = Some(vec![Tool::new(
+                    "lookup",
+                    "Look up",
+                    serde_json::Map::default(),
+                )]);
+                params.tool_choice = Some(ToolChoice::auto());
+                requests.insert(
+                    "input".into(),
+                    InputRequest::CreateMessage(CreateMessageRequest::new(params)),
+                );
+            }
+            "roots" => {
+                requests.insert("input".into(), roots_request());
+            }
+            "all" => {
+                requests.insert("form".into(), elicitation_request("Name?"));
+                requests.insert("url".into(), url_elicitation_request());
+                requests.insert("sampling".into(), sampling_request());
+                let mut params = CreateMessageRequestParams::new(
+                    vec![SamplingMessage::user_text("Pick a tool")],
+                    100,
+                );
+                params.tools = Some(vec![Tool::new(
+                    "lookup",
+                    "Look up",
+                    serde_json::Map::default(),
+                )]);
+                params.tool_choice = Some(ToolChoice::auto());
+                requests.insert(
+                    "sampling_tools".into(),
+                    InputRequest::CreateMessage(CreateMessageRequest::new(params)),
+                );
+                requests.insert("roots".into(), roots_request());
+            }
+            "state_only" => {
+                return Ok(InputRequiredResult::from_request_state("only-state").into());
+            }
+            _ => unreachable!(),
+        }
+        Ok(InputRequiredResult::new(Some(requests), None).into())
+    }
+}
+
+struct ProbeClient {
+    caps: ClientCapabilities,
+}
+
+impl ClientHandler for ProbeClient {
+    fn get_info(&self) -> ClientConfig {
+        InitializeRequestParams::new(
+            self.caps.clone(),
+            Implementation::new("cap-probe-client", "0.0.0"),
+        )
+        .with_protocol_version(ProtocolVersion::V_2026_07_28)
+    }
+}
+
+async fn probe_tool_once(
+    server: impl Service<RoleServer>,
+    client_caps: ClientCapabilities,
+    tool: &'static str,
+) -> Result<CallToolResponse, ErrorData> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (server_transport, client_transport) = tokio::io::duplex(8192);
+            let server_peer_info = InitializeRequestParams::new(
+                client_caps.clone(),
+                Implementation::new("cap-probe-client", "0.0.0"),
+            )
+            .with_protocol_version(ProtocolVersion::V_2026_07_28);
+            let server_task = tokio::task::spawn_local({
+                let server_peer_info = server_peer_info.clone();
+                async move {
+                    let running = serve_directly::<RoleServer, _, _, _, _>(
+                        server,
+                        server_transport,
+                        Some(server_peer_info),
+                    );
+                    running.waiting().await?;
+                    anyhow::Ok(())
+                }
+            });
+            let client = serve_directly::<RoleClient, _, _, _, _>(
+                ProbeClient {
+                    caps: client_caps.clone(),
+                },
+                client_transport,
+                Some(server_info(ProtocolVersion::V_2026_07_28).into()),
+            );
+            let response = client
+                .call_tool_once(CallToolRequestParams::new(tool))
+                .await;
+            server_task.abort();
+            match response {
+                Ok(value) => Ok(value),
+                Err(ServiceError::McpError(error)) => Err(error),
+                Err(other) => panic!("expected CallToolResponse or McpError, got {other:?}"),
+            }
+        })
+        .await
+}
+
+/// Sends one `tools/call` whose request `_meta` declares `request_caps`,
+/// independently of the capabilities in the session's `initialize` / peer info.
+async fn probe_tool_with_request_meta(
+    server: impl Service<RoleServer>,
+    session_caps: Option<ClientCapabilities>,
+    request_caps: ClientCapabilities,
+    tool: &'static str,
+) -> Result<ServerResult, ErrorData> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (server_transport, client_transport) = tokio::io::duplex(8192);
+            let server_peer_info = session_caps.map(|caps| {
+                InitializeRequestParams::new(caps, Implementation::new("cap-probe-client", "0.0.0"))
+                    .with_protocol_version(ProtocolVersion::V_2026_07_28)
+            });
+            let server_task = tokio::task::spawn_local(async move {
+                let running = serve_directly::<RoleServer, _, _, _, _>(
+                    server,
+                    server_transport,
+                    server_peer_info,
+                );
+                running.waiting().await?;
+                anyhow::Ok(())
+            });
+            let client = serve_directly::<RoleClient, _, _, _, _>(
+                ProbeClient {
+                    caps: ClientCapabilities::builder()
+                        .enable_elicitation()
+                        .enable_sampling()
+                        .enable_sampling_tools()
+                        .enable_roots()
+                        .build(),
+                },
+                client_transport,
+                Some(server_info(ProtocolVersion::V_2026_07_28).into()),
+            );
+            let mut caller_meta = RequestMetaObject::new();
+            caller_meta.set_protocol_version(ProtocolVersion::V_2026_07_28);
+            caller_meta.set_client_info(Implementation::new("cap-probe-client", "0.0.0"));
+            caller_meta.set_client_capabilities(request_caps);
+            let response = client
+                .send_request_with_option(
+                    ClientRequest::CallToolRequest(CallToolRequest::new(
+                        CallToolRequestParams::new(tool),
+                    )),
+                    PeerRequestOptions::no_options().with_meta(caller_meta),
+                )
+                .await
+                .expect("send tools/call with request metadata")
+                .await_response()
+                .await;
+            server_task.abort();
+            match response {
+                Ok(value) => Ok(value),
+                Err(ServiceError::McpError(error)) => Err(error),
+                Err(other) => panic!("expected ServerResult or McpError, got {other:?}"),
+            }
+        })
+        .await
+}
+
+fn missing_capability_data(err: &ErrorData) -> serde_json::Value {
+    assert_eq!(err.code, ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY);
+    err.data.as_ref().unwrap()["requiredCapabilities"].clone()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn server_rejects_undeclared_form_elicitation() {
+    let err = probe_tool_once(CapabilityProbeServer, ClientCapabilities::default(), "form")
+        .await
+        .expect_err("undeclared form elicitation must be rejected by the server");
+    assert_eq!(
+        missing_capability_data(&err),
+        json!({"elicitation": {"form": {}}})
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn server_rejects_undeclared_url_elicitation_for_form_only_client() {
+    let form_only = ClientCapabilities::builder().enable_elicitation().build();
+    let err = probe_tool_once(CapabilityProbeServer, form_only, "url")
+        .await
+        .expect_err("form-only client has not declared url elicitation");
+    assert_eq!(
+        missing_capability_data(&err),
+        json!({"elicitation": {"url": {}}})
+    );
+
+    let url_only: ClientCapabilities =
+        serde_json::from_value(json!({"elicitation": {"url": {}}})).unwrap();
+    let err = probe_tool_once(CapabilityProbeServer, url_only.clone(), "form")
+        .await
+        .expect_err("url-only client has not declared form mode");
+    assert_eq!(
+        missing_capability_data(&err),
+        json!({"elicitation": {"form": {}}})
+    );
+
+    assert!(
+        probe_tool_once(CapabilityProbeServer, url_only, "url")
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn server_rejects_undeclared_sampling_and_sampling_tools_and_roots() {
+    let err = probe_tool_once(
+        CapabilityProbeServer,
+        ClientCapabilities::default(),
+        "sampling",
+    )
+    .await
+    .expect_err("undeclared sampling must be rejected");
+    assert_eq!(missing_capability_data(&err), json!({"sampling": {}}));
+
+    let err = probe_tool_once(
+        CapabilityProbeServer,
+        ClientCapabilities::default(),
+        "sampling_tools",
+    )
+    .await
+    .expect_err("tool-enabled sampling needs sampling.tools even without sampling");
+    assert_eq!(
+        missing_capability_data(&err),
+        json!({"sampling": {"tools": {}}})
+    );
+
+    let plain_sampling: ClientCapabilities =
+        serde_json::from_value(json!({"sampling": {}})).unwrap();
+    assert!(
+        probe_tool_once(CapabilityProbeServer, plain_sampling.clone(), "sampling")
+            .await
+            .is_ok()
+    );
+
+    let err = probe_tool_once(CapabilityProbeServer, plain_sampling, "sampling_tools")
+        .await
+        .expect_err("sampling without tools capability must not receive tools");
+    assert_eq!(
+        missing_capability_data(&err),
+        json!({"sampling": {"tools": {}}})
+    );
+
+    let tools_sampling: ClientCapabilities =
+        serde_json::from_value(json!({"sampling": {"tools": {}}})).unwrap();
+    assert!(
+        probe_tool_once(CapabilityProbeServer, tools_sampling, "sampling_tools")
+            .await
+            .is_ok()
+    );
+
+    let err = probe_tool_once(
+        CapabilityProbeServer,
+        ClientCapabilities::default(),
+        "roots",
+    )
+    .await
+    .expect_err("undeclared roots must be rejected");
+    assert_eq!(missing_capability_data(&err), json!({"roots": {}}));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn server_allows_declared_elicitation_and_state_only_results() {
+    let form_caps = ClientCapabilities::builder().enable_elicitation().build();
+    assert!(
+        probe_tool_once(CapabilityProbeServer, form_caps, "form")
+            .await
+            .is_ok()
+    );
+
+    assert!(
+        probe_tool_once(
+            CapabilityProbeServer,
+            ClientCapabilities::default(),
+            "state_only",
+        )
+        .await
+        .is_ok()
+    );
+
+    let make_router = || {
+        Router::new(MrtrServer::default()).with_tool(
+            rmcp::handler::server::router::tool::ToolRoute::new_dyn(
+                Tool::new("routed_form", "routed", serde_json::Map::default()),
+                |_ctx: rmcp::handler::server::tool::ToolCallContext<'_, MrtrServer>| {
+                    Box::pin(
+                        async move { Ok(CallToolResponse::from(single_elicitation("router"))) },
+                    )
+                },
+            ),
+        )
+    };
+
+    let err = probe_tool_once(make_router(), ClientCapabilities::default(), "routed_form")
+        .await
+        .expect_err("router-dispatched tools must also be checked");
+    assert_eq!(
+        missing_capability_data(&err),
+        json!({"elicitation": {"form": {}}})
+    );
+
+    assert!(
+        probe_tool_once(
+            make_router(),
+            ClientCapabilities::builder().enable_elicitation().build(),
+            "routed_form",
+        )
+        .await
+        .is_ok()
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn server_checks_request_meta_capabilities_not_session_capabilities() {
+    // Session declared every capability, but this request's `_meta` declares
+    // none: the server must read `_meta`, not `peer_info()`.
+    let full_caps = ClientCapabilities::builder()
+        .enable_elicitation()
+        .enable_sampling()
+        .enable_sampling_tools()
+        .enable_roots()
+        .build();
+    let err = probe_tool_with_request_meta(
+        CapabilityProbeServer,
+        Some(full_caps),
+        ClientCapabilities::default(),
+        "form",
+    )
+    .await
+    .expect_err(
+        "request _meta without elicitation must be rejected even if the session declared it",
+    );
+    assert_eq!(
+        missing_capability_data(&err),
+        json!({"elicitation": {"form": {}}})
+    );
+
+    // Session declared nothing, but this request's `_meta` declares form
+    // elicitation: the server must accept it.
+    let result = probe_tool_with_request_meta(
+        CapabilityProbeServer,
+        Some(ClientCapabilities::default()),
+        ClientCapabilities::builder().enable_elicitation().build(),
+        "form",
+    )
+    .await
+    .expect("request _meta declaring form elicitation must be accepted");
+    assert!(matches!(result, ServerResult::InputRequiredResult(_)));
+
+    // No session peer info at all (stateless / inline lifecycle): the check
+    // still uses the request's `_meta` capabilities.
+    let result = probe_tool_with_request_meta(
+        CapabilityProbeServer,
+        None,
+        ClientCapabilities::builder().enable_elicitation().build(),
+        "form",
+    )
+    .await
+    .expect("inline request _meta declaring form elicitation must be accepted");
+    assert!(matches!(result, ServerResult::InputRequiredResult(_)));
+
+    let err = probe_tool_with_request_meta(
+        CapabilityProbeServer,
+        None,
+        ClientCapabilities::default(),
+        "form",
+    )
+    .await
+    .expect_err("inline request _meta without elicitation must be rejected");
+    assert_eq!(
+        missing_capability_data(&err),
+        json!({"elicitation": {"form": {}}})
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn server_reports_all_missing_capabilities_in_one_error() {
+    let err = probe_tool_once(CapabilityProbeServer, ClientCapabilities::default(), "all")
+        .await
+        .expect_err("a client with no capabilities is missing every requested capability");
+    assert_eq!(
+        missing_capability_data(&err),
+        json!({
+            "roots": {},
+            "sampling": {"tools": {}},
+            "elicitation": {"form": {}, "url": {}}
+        })
+    );
+
+    // Declared capabilities are excluded; everything still missing is reported
+    // together.
+    let form_only = ClientCapabilities::builder().enable_elicitation().build();
+    let err = probe_tool_once(CapabilityProbeServer, form_only, "all")
+        .await
+        .expect_err("form elicitation alone does not cover url, sampling tools, or roots");
+    assert_eq!(
+        missing_capability_data(&err),
+        json!({
+            "roots": {},
+            "sampling": {"tools": {}},
+            "elicitation": {"url": {}}
+        })
+    );
 }

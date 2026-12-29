@@ -1405,6 +1405,34 @@ async fn call_tool(&self, request: CallToolRequestParams, _ctx: RequestContext<R
 }
 ```
 
+The MRTR specification says servers MUST NOT send an `inputRequests` entry the
+client has not declared support for. The SDK enforces this: if a result asks
+for form or URL elicitation, sampling, tool-enabled sampling, or roots the
+client did not declare, the server answers `-32021` (Missing Required Client
+Capability) with every missing capability in `data.requiredCapabilities`
+instead of sending the input request. The same check applies to the
+`inputRequests` map of a `tasks/get` response whose task is `input_required`,
+so a client that only declared the tasks extension is not sent undeclared
+input requests by polling. Clients with a `2026-07-28` or newer
+negotiated version must therefore declare the capabilities they implement:
+implementing `ClientHandler::create_message` or `list_roots` alone is not
+enough — declare `sampling` (and `sampling.tools` for tool-enabled sampling),
+`roots`, or `elicitation` in `get_info()`. The Sampling client example in the
+[Sampling section](#client-side-handling-sampling) implements `create_message`
+and therefore needs:
+
+```rust, ignore
+fn get_info(&self) -> ClientConfig {
+    ClientConfig::new(
+        ClientCapabilities::builder().enable_sampling().build(),
+        Implementation::new("my-client", "0.1.0"),
+    )
+}
+```
+
+Per-request capabilities in `_meta` (inline lifecycle) take precedence over the
+session's capabilities.
+
 > **`requestState` is untrusted.** [SEP-2322 requires servers to validate
 > it](https://modelcontextprotocol.io/seps/2322-MRTR#protocol-requirements-for-ephemeral-workflow)
 > because the client echoes it back verbatim. A stateless server that stores

@@ -135,6 +135,7 @@ where
         context: crate::service::RequestContext<RoleServer>,
     ) -> Result<<RoleServer as crate::service::ServiceRole>::Resp, crate::ErrorData> {
         let protocol_version = context.protocol_version();
+        let client_capabilities = context.client_capabilities();
         match request {
             ClientRequest::InitializeRequest(request) => self
                 .service
@@ -180,7 +181,11 @@ where
                                 reject_undeclared_task(&response, client_declared_tasks)?;
                                 Ok(ServerResult::from(response))
                             });
-                    shape_result_for_protocol_version(result, protocol_version.as_ref())
+                    shape_result_for_protocol_version(
+                        result,
+                        protocol_version.as_ref(),
+                        client_capabilities.as_ref(),
+                    )
                 } else {
                     self.service
                         .handle_request(ClientRequest::CallToolRequest(request), context)
@@ -198,6 +203,7 @@ where
                             ..Default::default()
                         })),
                         protocol_version.as_ref(),
+                        client_capabilities.as_ref(),
                     );
                 }
                 let cursor_check = reject_cursor(request.params.as_ref());
@@ -244,6 +250,7 @@ where
                 shape_result_for_protocol_version(
                     Ok(ServerResult::ListToolsResult(result)),
                     protocol_version.as_ref(),
+                    client_capabilities.as_ref(),
                 )
             }
             ClientRequest::GetPromptRequest(request) => {
@@ -260,7 +267,11 @@ where
                         .get_prompt(prompt_context)
                         .await
                         .map(ServerResult::from);
-                    shape_result_for_protocol_version(result, protocol_version.as_ref())
+                    shape_result_for_protocol_version(
+                        result,
+                        protocol_version.as_ref(),
+                        client_capabilities.as_ref(),
+                    )
                 } else {
                     self.service
                         .handle_request(ClientRequest::GetPromptRequest(request), context)
@@ -313,6 +324,7 @@ where
                 shape_result_for_protocol_version(
                     Ok(ServerResult::ListPromptsResult(result)),
                     protocol_version.as_ref(),
+                    client_capabilities.as_ref(),
                 )
             }
             rest => self.service.handle_request(rest, context).await,
