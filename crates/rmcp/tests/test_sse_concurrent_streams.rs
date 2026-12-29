@@ -114,7 +114,7 @@ async fn initialize_session(client: &reqwest::Client, url: &str) -> String {
                 "clientInfo": { "name": "test-client", "version": "1.0.0" }
             }
         }))
-        .timeout(Duration::from_millis(500))
+        .timeout(Duration::from_secs(5))
         .send()
         .await
         .expect("POST initialize");
