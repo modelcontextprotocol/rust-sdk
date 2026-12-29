@@ -491,7 +491,7 @@ async fn handle_authorize(
     let metadata = fetch_and_validate_client_metadata(&client_id_url)
         .await
         .map_err(|e| bad_request(&e))?;
-    complete_authorization(state, params, client_id_raw, redirect_uri, &metadata).await
+    complete_authorization(state, params, redirect_uri, &metadata).await
 }
 
 /// The part of the authorization step after the client metadata document is
@@ -501,10 +501,11 @@ async fn handle_authorize(
 async fn complete_authorization(
     state: &AppState,
     params: &AuthorizeQuery,
-    client_id: &str,
     redirect_uri: &str,
     metadata: &Value,
 ) -> Result<Response, Response> {
+    // `handle_authorize` has checked that the request names a client id.
+    let client_id = params.client_id.as_deref().unwrap_or_default();
     validate_redirect_uri(redirect_uri, metadata).map_err(|e| bad_request(&e))?;
 
     let mut url = Url::parse(redirect_uri)
@@ -1068,12 +1069,10 @@ mod tests {
     #[tokio::test]
     async fn code_is_bound_to_the_client_id_as_the_client_sent_it() {
         // This id is not in normalized form: the host has capitals and the port
-        // is the default one. The metadata document names the normalized form.
+        // is the default one. Only the redirect URIs of the metadata matter here,
+        // because the document is checked when it is fetched.
         let sent = "https://APP.example:443/client.json";
-        let metadata = serde_json::json!({
-            "client_id": "https://app.example/client.json",
-            "redirect_uris": [REDIRECT],
-        });
+        let metadata = serde_json::json!({ "redirect_uris": [REDIRECT] });
         let params = AuthorizeQuery {
             client_id: Some(sent.into()),
             redirect_uri: Some(REDIRECT.into()),
@@ -1084,7 +1083,7 @@ mod tests {
             code_challenge_method: Some("S256".into()),
         };
         let state = AppState::new();
-        let response = complete_authorization(&state, &params, sent, REDIRECT, &metadata)
+        let response = complete_authorization(&state, &params, REDIRECT, &metadata)
             .await
             .unwrap();
         let location = response.headers()[header::LOCATION].to_str().unwrap();
