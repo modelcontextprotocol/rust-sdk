@@ -1112,21 +1112,47 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         client: C,
         config: &StreamableHttpClientTransportConfig,
     ) -> Result<(ServerJsonRpcMessage, Option<String>), StreamableHttpError<C::Error>> {
-        response
-            .expect_initialized_with(move |stream, session_id| {
-                Self::reconnecting_response_stream(
-                    stream,
-                    client,
-                    session_id.map(Arc::from),
-                    config.uri.clone(),
-                    config.auth_header.clone(),
-                    config.custom_headers.clone(),
-                    config.max_sse_event_size,
-                    config.retry_config.clone(),
-                )
-                .into_events()
-            })
-            .await
+        // Start a single deadline when the first retry is scheduled. This includes backoff,
+        // the GET itself and a resumed stream that never delivers the initialize result.
+        #[derive(Debug)]
+        struct InitializeRetry {
+            policy: Arc<dyn SseRetryPolicy>,
+            started: Arc<tokio::sync::Notify>,
+        }
+
+        impl SseRetryPolicy for InitializeRetry {
+            fn retry(&self, current_times: usize) -> Option<Duration> {
+                let delay = self.policy.retry(current_times)?;
+                self.started.notify_one();
+                Some(delay)
+            }
+        }
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let retry = InitializeRetry {
+            policy: config.retry_config.clone(),
+            started: started.clone(),
+        };
+        let read = response.expect_initialized_with(move |stream, session_id| {
+            Self::reconnecting_response_stream(
+                stream,
+                client,
+                session_id.map(Arc::from),
+                config.uri.clone(),
+                config.auth_header.clone(),
+                config.custom_headers.clone(),
+                config.max_sse_event_size,
+                Arc::new(retry),
+            )
+            .into_events()
+        });
+        tokio::pin!(read);
+        tokio::select! {
+            result = &mut read => result,
+            _ = started.notified() => tokio::time::timeout(config.session_recovery_timeout, read)
+                .await
+                .unwrap_or(Err(StreamableHttpError::SessionRecoveryTimeout)),
+        }
     }
 
     /// Performs a transparent re-initialization handshake after a session-expired 404.
@@ -2257,6 +2283,9 @@ pub struct StreamableHttpClientTransportConfig {
     pub control_request_timeout: Duration,
     /// Maximum wait for old POSTs to finish before session recovery (default: five seconds).
     /// The new initialization handshake has a separate timeout of the same length.
+    /// During startup or discovery fallback, the same budget bounds resuming an interrupted
+    /// initialize SSE response, from the first retry through receipt of the result. It does
+    /// not limit an uninterrupted initial response.
     /// An unfinished old POST returns [`StreamableHttpError::SessionRecoveryTimeout`]
     /// and is not retried because the server may have processed it.
     pub session_recovery_timeout: Duration,
@@ -2337,7 +2366,7 @@ impl StreamableHttpClientTransportConfig {
         self
     }
 
-    /// Set the separate timeouts for waiting for old POSTs and creating a replacement session.
+    /// Set the timeout for each recovery phase and for resuming an interrupted initialization.
     pub fn session_recovery_timeout(mut self, timeout: Duration) -> Self {
         self.session_recovery_timeout = timeout;
         self

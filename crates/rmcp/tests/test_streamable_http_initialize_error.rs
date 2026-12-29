@@ -331,6 +331,109 @@ fn interrupted_initialize() -> Response<Body> {
         .unwrap()
 }
 
+#[rstest::rstest]
+#[case::startup(false)]
+#[case::discovery_fallback(true)]
+#[tokio::test]
+async fn initialize_resume_has_one_deadline(#[case] fallback: bool) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let posts = log.clone();
+    let gets = log.clone();
+    let router = Router::new().route(
+        "/mcp",
+        post(move |body: Bytes| {
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            let method = request["method"].as_str().unwrap();
+            posts.lock().unwrap().push(method.to_owned());
+            async move {
+                if request["method"] == "server/discover" {
+                    return json_response(
+                        json!({"jsonrpc":"2.0","id": request["id"],
+                        "error":{"code":-32601,"message":"Method not found"}}),
+                        None,
+                    );
+                }
+                interrupted_initialize()
+            }
+        })
+        .get(move |headers: HeaderMap| {
+            assert_eq!(headers["last-event-id"], "17");
+            gets.lock().unwrap().push("GET".into());
+            async move {
+                if fallback {
+                    // A second interruption must not reset the budget.
+                    return interrupted_initialize();
+                }
+                // A standalone stream can stay open without ever answering initialize.
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(stream::pending::<
+                        Result<Bytes, std::io::Error>,
+                    >()))
+                    .unwrap()
+            }
+        }),
+    );
+    let config = StreamableHttpClientTransportConfig::with_uri(spawn(router).await)
+        .session_recovery_timeout(Duration::from_millis(250));
+    let mode = if fallback {
+        ClientLifecycleMode::Auto {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            legacy_version: Some(ProtocolVersion::V_2025_11_25),
+        }
+    } else {
+        ClientLifecycleMode::Initialize
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        ClientConfig::default()
+            .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
+            .serve_with_lifecycle(StreamableHttpClientTransport::from_config(config), mode),
+    )
+    .await
+    .expect("the recovery budget must bound initialize");
+    assert!(result.is_err());
+    let log = log.lock().unwrap();
+    assert_eq!(log.iter().filter(|s| *s == "initialize").count(), 1);
+    assert!(log.iter().any(|s| s == "GET"));
+    assert!(!log.iter().any(|s| s == "notifications/initialized"));
+}
+
+#[tokio::test]
+async fn uninterrupted_initialize_does_not_use_the_recovery_budget() {
+    let router = Router::new().route(
+        "/mcp",
+        post(|body: Bytes| async move {
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            if request["method"] == "initialize" {
+                let response = initialize_result(request["id"].clone());
+                let events = stream::once(async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Ok::<_, std::io::Error>(format!("data: {response}\n\n"))
+                });
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(events))
+                    .unwrap()
+            } else {
+                Response::builder().status(202).body(Body::empty()).unwrap()
+            }
+        }),
+    );
+    let config = StreamableHttpClientTransportConfig::with_uri(spawn(router).await)
+        .session_recovery_timeout(Duration::from_millis(10));
+    let client = tokio::time::timeout(
+        Duration::from_secs(3),
+        ClientConfig::default()
+            .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
+            .serve(StreamableHttpClientTransport::from_config(config)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    client.cancel().await.unwrap();
+}
+
 #[tokio::test]
 async fn cancellation_stops_an_in_flight_initialize_resume() {
     let resuming = Arc::new(tokio::sync::Notify::new());
