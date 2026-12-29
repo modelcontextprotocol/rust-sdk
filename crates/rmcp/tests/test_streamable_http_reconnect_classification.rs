@@ -27,7 +27,7 @@ use rmcp::{
     },
     transport::{
         StreamableHttpClientTransport,
-        common::client_side_sse::FixedInterval,
+        common::client_side_sse::{ExponentialBackoff, FixedInterval, SseRetryPolicy},
         streamable_http_client::{
             AuthRequiredError, InsufficientScopeError, StreamableHttpClient,
             StreamableHttpClientTransportConfig, StreamableHttpError, StreamableHttpPostResponse,
@@ -296,6 +296,28 @@ impl Harness {
         ping_responses: impl IntoIterator<Item = PingResponse>,
         get_responses: impl IntoIterator<Item = GetResponse>,
     ) -> anyhow::Result<Self> {
+        let mut retry_config = FixedInterval::default();
+        retry_config.max_times = None;
+        retry_config.duration = RETRY_INTERVAL;
+        Self::start_with_retry_policy(
+            session_id,
+            replacement_session_id,
+            reinit_on_expired_session,
+            Arc::new(retry_config),
+            ping_responses,
+            get_responses,
+        )
+        .await
+    }
+
+    async fn start_with_retry_policy(
+        session_id: Option<&'static str>,
+        replacement_session_id: Option<&'static str>,
+        reinit_on_expired_session: bool,
+        retry_config: Arc<dyn SseRetryPolicy>,
+        ping_responses: impl IntoIterator<Item = PingResponse>,
+        get_responses: impl IntoIterator<Item = GetResponse>,
+    ) -> anyhow::Result<Self> {
         let state = Arc::new(ScriptState {
             get_responses: Mutex::new(get_responses.into_iter().collect()),
             ping_responses: Mutex::new(ping_responses.into_iter().collect()),
@@ -308,10 +330,7 @@ impl Harness {
             ping_sessions: Mutex::new(Vec::new()),
         });
         let mut config = StreamableHttpClientTransportConfig::with_uri("http://scripted/mcp");
-        let mut retry_config = FixedInterval::default();
-        retry_config.max_times = None;
-        retry_config.duration = RETRY_INTERVAL;
-        config.retry_config = Arc::new(retry_config);
+        config.retry_config = retry_config;
         config.auth_header = Some("Bearer test-token".to_owned());
         config.reinit_on_expired_session = reinit_on_expired_session;
         let transport = StreamableHttpClientTransport::with_client(
@@ -580,6 +599,53 @@ async fn established_listener_delivers_notification_after_three_transient_failur
         .await
         .expect("listener should recover and deliver a notification");
     assert_eq!(harness.state.get_calls.load(Ordering::SeqCst), 5);
+    harness.ping().await?;
+    harness.finish().await
+}
+
+#[tokio::test]
+async fn interrupted_post_empty_200_resume_stream_returns_transport_closed_after_max_times()
+-> anyhow::Result<()> {
+    let mut retry_config = ExponentialBackoff::default();
+    retry_config.max_times = Some(3);
+    retry_config.base_duration = Duration::from_millis(10);
+
+    let harness = Harness::start_with_retry_policy(
+        None,
+        None,
+        false,
+        Arc::new(retry_config),
+        [
+            PingResponse::InterruptedSse {
+                event_id: Some("event-1"),
+            },
+            PingResponse::Json,
+        ],
+        [
+            GetResponse::EmptySse,
+            GetResponse::EmptySse,
+            GetResponse::EmptySse,
+            GetResponse::EmptySse,
+            GetResponse::EmptySse,
+        ],
+    )
+    .await?;
+
+    let error = timeout(TEST_TIMEOUT, harness.ping())
+        .await
+        .expect("empty resume stream should stop after max_times")
+        .expect_err("request should fail when empty resumes exhaust max_times");
+    assert!(
+        matches!(error, ServiceError::TransportClosed),
+        "expected TransportClosed, got {error:?}"
+    );
+    harness.assert_get_count_stays(3).await;
+    assert_eq!(harness.state.ping_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        harness.last_event_ids(),
+        vec![Some("event-1".to_owned()); 3]
+    );
+    // Subsequent requests on the transport still succeed.
     harness.ping().await?;
     harness.finish().await
 }
