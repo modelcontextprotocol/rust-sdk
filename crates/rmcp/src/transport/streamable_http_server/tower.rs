@@ -53,8 +53,6 @@ use crate::{
 
 /// Default maximum POST request body size (4 MiB).
 pub(crate) const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
-/// Default maximum number of JSON values in a POST request body.
-pub(crate) const DEFAULT_MAX_REQUEST_BODY_VALUES: usize = 200_000;
 const STATELESS_STREAM_CHANNEL_CAPACITY: usize = 16;
 
 // HTTP lists and parameter lists may contain delimiters in quoted strings.
@@ -326,7 +324,9 @@ pub struct StreamableHttpServerConfig {
     /// array or object counts as one more. The count is taken before the body
     /// is parsed. A body past the limit receives a `413 Payload Too Large`
     /// response.
-    pub max_request_body_values: usize,
+    ///
+    /// The default is `None`: there is no limit, and the body is not counted.
+    pub max_request_body_values: Option<usize>,
     /// Require stateless JSON-RPC request POSTs to carry per-request protocol
     /// signals before handler dispatch.
     ///
@@ -374,7 +374,7 @@ impl Default for StreamableHttpServerConfig {
             validate_empty_origin_allowlist: false,
             session_store: None,
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
-            max_request_body_values: DEFAULT_MAX_REQUEST_BODY_VALUES,
+            max_request_body_values: None,
             stateless_protocol_metadata_required: false,
         }
     }
@@ -446,7 +446,7 @@ impl StreamableHttpServerConfig {
     ///
     /// See [`StreamableHttpServerConfig::max_request_body_values`].
     pub fn with_max_request_body_values(mut self, values: usize) -> Self {
-        self.max_request_body_values = values;
+        self.max_request_body_values = Some(values);
         self
     }
 

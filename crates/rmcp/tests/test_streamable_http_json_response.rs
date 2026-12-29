@@ -403,3 +403,34 @@ async fn json_response_ignored_in_legacy_session_mode() -> anyhow::Result<()> {
     ct.cancel();
     Ok(())
 }
+
+#[tokio::test]
+async fn request_body_over_value_limit_returns_413() -> anyhow::Result<()> {
+    let ct = CancellationToken::new();
+    let (client, url, ct) = spawn_server(
+        StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true)
+            .with_sse_keep_alive(None)
+            .with_max_request_body_values(5)
+            .with_cancellation_token(ct.child_token()),
+    )
+    .await;
+    let post = |body: &'static str| {
+        client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .body(body)
+            .send()
+    };
+
+    // This `ping` has 3 values, and `INIT_BODY` has 10.
+    let under = post(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).await?;
+    assert_eq!(under.status(), 200);
+    let over = post(INIT_BODY).await?;
+    assert_eq!(over.status(), 413);
+
+    ct.cancel();
+    Ok(())
+}

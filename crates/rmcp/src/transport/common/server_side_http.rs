@@ -252,7 +252,7 @@ fn exceeds_value_limit(body: &[u8], limit: usize) -> bool {
 pub(crate) async fn expect_json<B>(
     body: B,
     max_bytes: usize,
-    max_values: usize,
+    max_values: Option<usize>,
 ) -> Result<ClientJsonRpcMessage, Response<BoxBody<Bytes, Infallible>>>
 where
     B: Body + Send + 'static,
@@ -292,7 +292,9 @@ where
         }
     }
 
-    if exceeds_value_limit(&collected, max_values) {
+    if let Some(max_values) = max_values
+        && exceeds_value_limit(&collected, max_values)
+    {
         return Err(payload_too_large_response(format_args!(
             "{max_values} JSON values"
         )));
@@ -376,7 +378,7 @@ mod tests {
     #[tokio::test]
     async fn expect_json_accepts_body_under_limit() {
         let body = Full::new(Bytes::from_static(INITIALIZE_REQUEST.as_bytes()));
-        let result = expect_json(body, 4 * 1024 * 1024, usize::MAX).await;
+        let result = expect_json(body, 4 * 1024 * 1024, None).await;
         assert!(result.is_ok());
     }
 
@@ -386,7 +388,7 @@ mod tests {
         let data = Bytes::copy_from_slice(&INITIALIZE_REQUEST.as_bytes()[..split]).chain(
             Bytes::copy_from_slice(&INITIALIZE_REQUEST.as_bytes()[split..]),
         );
-        let result = expect_json(Full::new(data), 4 * 1024 * 1024, usize::MAX).await;
+        let result = expect_json(Full::new(data), 4 * 1024 * 1024, None).await;
         assert!(result.is_ok());
     }
 
@@ -401,14 +403,14 @@ mod tests {
                 &INITIALIZE_REQUEST.as_bytes()[split..],
             ))),
         ]));
-        let result = expect_json(body, 4 * 1024 * 1024, usize::MAX).await;
+        let result = expect_json(body, 4 * 1024 * 1024, None).await;
         assert!(result.is_ok());
     }
 
     #[tokio::test]
     async fn expect_json_rejects_oversized_body() {
         let big_body = Full::new(Bytes::from(vec![b'x'; 128]));
-        let result = expect_json(big_body, 64, usize::MAX).await;
+        let result = expect_json(big_body, 64, None).await;
         let response = result.unwrap_err();
         assert_eq!(response.status(), http::StatusCode::PAYLOAD_TOO_LARGE);
     }
@@ -419,7 +421,7 @@ mod tests {
             Ok::<_, Infallible>(Frame::data(Bytes::from_static(b"12345678"))),
             Ok(Frame::data(Bytes::from_static(b"9"))),
         ]));
-        let response = expect_json(body, 8, usize::MAX).await.unwrap_err();
+        let response = expect_json(body, 8, None).await.unwrap_err();
         assert_eq!(response.status(), http::StatusCode::PAYLOAD_TOO_LARGE);
     }
 
@@ -431,13 +433,13 @@ mod tests {
             br#"{"jsonrpc":"2.0","id":1,"method":"x","params":{"text":"\"[{,\\","list":[1,2,3]}}"#;
         let call = |max_values| expect_json(Full::new(Bytes::from_static(BODY)), 1024, max_values);
 
-        assert!(call(9).await.is_ok());
-        let response = call(8).await.unwrap_err();
+        assert!(call(Some(9)).await.is_ok());
+        let response = call(Some(8)).await.unwrap_err();
         assert_eq!(response.status(), http::StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     async fn expect_json_error(body: &str) -> JsonRpcError {
-        let response = expect_json(Full::new(Bytes::from(body.to_owned())), 1024, usize::MAX)
+        let response = expect_json(Full::new(Bytes::from(body.to_owned())), 1024, None)
             .await
             .unwrap_err();
         assert_eq!(response.status(), http::StatusCode::BAD_REQUEST, "{body}");
