@@ -332,6 +332,23 @@ impl CachedTx {
         self.tx.is_closed() || self.tx.capacity() > 0
     }
 
+    /// Moves the stream to a new connection of the client. A disconnect that is still queued
+    /// was meant for the old connection, which ends here, so it is done: its sender is answered
+    /// and the messages queued around it go out on the new connection. Returns whether there
+    /// was one.
+    fn reconnect(&mut self, tx: Sender<ServerSseMessage>) -> bool {
+        self.tx = tx;
+        let queued = self.pending.len();
+        for item in std::mem::take(&mut self.pending) {
+            if matches!(item.after, AfterSend::CloseStream(_)) {
+                let _ = item.done.send(Ok(()));
+            } else {
+                self.pending.push_back(item);
+            }
+        }
+        self.pending.len() < queued
+    }
+
     fn next_event_id(&self) -> EventId {
         let index = self.cache.back().map_or(self.starting_index, |m| {
             m.event_id
@@ -938,7 +955,7 @@ impl LocalSessionWorker {
                     .ok_or(SessionError::ChannelClosed(Some(http_request_id)))?;
                 let is_completed = request_wise.completed_at.is_some();
                 let (tx, rx) = tokio::sync::mpsc::channel(self.session_config.channel_capacity);
-                request_wise.tx.tx = tx;
+                request_wise.tx.reconnect(tx);
                 request_wise.tx.sync(last_event_id.next_index()).await?;
                 if is_completed {
                     // Drop the sender after replaying so the stream ends
@@ -992,7 +1009,10 @@ impl LocalSessionWorker {
         if is_replacing_dead_primary {
             // Primary common channel is dead — replace it.
             tracing::debug!("Replacing dead common channel with new primary");
-            self.common.tx = tx;
+            if self.common.reconnect(tx) {
+                // The disconnect also covers the shadow streams.
+                self.shadow_txs.clear();
+            }
             if let Some(from_index) = from_index {
                 self.common.sync(from_index).await?;
             }
@@ -3028,5 +3048,109 @@ mod resume_replay_tests {
             "{result:?}"
         );
         assert!(replayed_ids(&mut common).is_empty());
+    }
+
+    /// A client can reconnect while a disconnect still waits behind a full stream. The
+    /// disconnect was meant for the connection that the client has left, so it must not end
+    /// the new one.
+    #[tokio::test]
+    async fn resume_with_a_disconnect_waiting_keeps_the_new_stream_open() {
+        for retry in [Some(Duration::from_millis(50)), None] {
+            let (_handle, mut worker) = create_local_session("test-session", small_stream_config());
+            // Not read, and not dropped: a dropped stream would take the disconnect at once.
+            let stalled = worker.establish_request_wise_channel().await.unwrap();
+            let http_request_id = stalled.http_request_id.unwrap();
+            let token = ProgressToken(NumberOrString::Number(9));
+            worker.register_resource(ResourceKey::ProgressToken(token.clone()), http_request_id);
+            let request_id = RequestId::Number(2);
+            worker.register_resource(
+                ResourceKey::McpRequestId(request_id.clone()),
+                http_request_id,
+            );
+
+            // Two fit in the stream. One waits ahead of the disconnect, two behind it.
+            let mut deliveries = Vec::new();
+            for n in 0..3 {
+                let message = progress(&token, n as f64);
+                deliveries.push(worker.handle_server_message(message).await.unwrap());
+            }
+            let mut disconnect = worker
+                .close_sse_stream(Some(http_request_id), retry)
+                .await
+                .unwrap();
+            let response = ServerJsonRpcMessage::response(
+                ServerResult::EmptyResult(EmptyResult {}),
+                request_id,
+            );
+            for message in [progress(&token, 3.0), response] {
+                deliveries.push(worker.handle_server_message(message).await.unwrap());
+            }
+            assert_eq!(take_delivered(&mut deliveries), 2);
+            assert!(matches!(
+                disconnect.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+
+            // The client read the first event before its connection went quiet.
+            let mut resumed = worker.resume("0/0".parse().unwrap()).await.unwrap();
+            let mut read = Vec::new();
+            while let Some(event) = {
+                worker.flush(StreamKey::Request(http_request_id)).await;
+                resumed.inner.recv().await
+            } {
+                assert!(event.message.is_some(), "not a message: {event:?}");
+                read.push(event.event_id.unwrap());
+            }
+            // Everything arrives once and in order, and the stream ends with the response.
+            assert_eq!(read, ["1/0", "2/0", "3/0", "4/0"]);
+            assert_eq!(take_delivered(&mut deliveries), 3);
+            assert!(worker.tx_router[&http_request_id].completed_at.is_some());
+            // The caller of the disconnect is answered: the stream it closed has ended.
+            assert!(matches!(disconnect.try_recv(), Ok(Ok(()))));
+        }
+    }
+
+    /// The same for the standalone stream, where a disconnect ends the shadow streams too.
+    #[tokio::test]
+    async fn standalone_resume_with_a_disconnect_waiting_keeps_the_new_stream_open() {
+        let (_handle, mut worker) = create_local_session("test-session", small_stream_config());
+        let stalled = worker.establish_common_channel().await.unwrap();
+        let mut shadow = worker.establish_common_channel().await.unwrap();
+        let mut deliveries = Vec::new();
+        for _ in 0..3 {
+            let message = tool_list_changed();
+            deliveries.push(worker.handle_server_message(message).await.unwrap());
+        }
+        let mut disconnect = worker
+            .close_sse_stream(None, Some(Duration::from_millis(50)))
+            .await
+            .unwrap();
+        deliveries.push(
+            worker
+                .handle_server_message(tool_list_changed())
+                .await
+                .unwrap(),
+        );
+        assert_eq!(take_delivered(&mut deliveries), 2);
+
+        // The client's new connection is handled before the room its old one left.
+        drop(stalled);
+        let mut resumed = worker.resume("1".parse().unwrap()).await.unwrap();
+        let mut read = Vec::new();
+        for _ in 0..3 {
+            worker.flush(StreamKey::Common).await;
+            read.extend(replayed_ids(&mut resumed));
+        }
+        assert_eq!(read, ["2", "3", "4"]);
+        assert!(matches!(
+            resumed.inner.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(take_delivered(&mut deliveries), 2);
+        assert!(matches!(disconnect.try_recv(), Ok(Ok(()))));
+        assert!(matches!(
+            shadow.inner.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
     }
 }
