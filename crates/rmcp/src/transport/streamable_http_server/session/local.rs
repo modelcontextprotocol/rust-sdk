@@ -530,11 +530,34 @@ impl LocalSessionWorker {
         // late resume requests.
         let (closed_tx, _) = tokio::sync::mpsc::channel(1);
         channel.tx.tx = closed_tx;
+        self.remove_routes(resources, http_request_id);
+    }
+    fn remove_routes(
+        &mut self,
+        resources: impl IntoIterator<Item = ResourceKey>,
+        http_request_id: HttpRequestId,
+    ) {
         for resource in resources {
             // A newer request may have registered the same progress token since.
             if self.resource_router.get(&resource) == Some(&http_request_id) {
                 self.resource_router.remove(&resource);
             }
+        }
+    }
+    fn close_request_wise_channel(&mut self, http_request_id: HttpRequestId) {
+        let Some(channel) = self.tx_router.remove(&http_request_id) else {
+            return;
+        };
+        // A final response that was still queued is dropped here and can no longer complete the
+        // request. Without one the routes stay, so a later response fails with `ChannelClosed`
+        // instead of going to the common stream.
+        let has_final_response = channel
+            .tx
+            .pending
+            .iter()
+            .any(|queued| matches!(queued.after, AfterSend::CompleteRequest(_)));
+        if has_final_response {
+            self.remove_routes(channel.resources, http_request_id);
         }
     }
     fn unregister_resource(&mut self, resource: &ResourceKey) {
@@ -1512,7 +1535,7 @@ impl Worker for LocalSessionWorker {
                     id,
                     responder,
                 }) => {
-                    let _handle_result = self.tx_router.remove(&id);
+                    self.close_request_wise_channel(id);
                     let _ = responder.send(Ok(()));
                 }
                 InnerEvent::FromHttpService(SessionEvent::Resume {
@@ -2916,5 +2939,94 @@ mod resume_replay_tests {
             .await
             .unwrap();
         assert_eq!(replayed_ids(&mut new), ["0/1"]);
+    }
+
+    /// Closing a request's channel by hand drops the final response queued on it, and with it
+    /// the step that would have removed the request's routes.
+    #[tokio::test]
+    async fn manual_close_with_a_queued_final_response_removes_its_routes() {
+        let config = SessionConfig {
+            channel_capacity: 1,
+            ..small_stream_config()
+        };
+        let (_handle, mut worker) = create_local_session("test-session", config);
+        let unread = worker.establish_request_wise_channel().await.unwrap();
+        let http_request_id = unread.http_request_id.unwrap();
+        let token = ProgressToken(NumberOrString::Number(9));
+        worker.register_resource(ResourceKey::ProgressToken(token.clone()), http_request_id);
+        let request_id = RequestId::Number(2);
+        worker.register_resource(
+            ResourceKey::McpRequestId(request_id.clone()),
+            http_request_id,
+        );
+        worker
+            .handle_server_message(progress(&token, 1.0))
+            .await
+            .unwrap();
+        let mut response = worker
+            .handle_server_message(ServerJsonRpcMessage::response(
+                ServerResult::EmptyResult(EmptyResult {}),
+                request_id,
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            response.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        worker.close_request_wise_channel(http_request_id);
+        assert!(
+            worker.resource_router.is_empty(),
+            "routes left behind: {:?}",
+            worker.resource_router
+        );
+        // The sender of the response learns that it did not go out.
+        assert!(matches!(
+            response.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+    }
+
+    /// A response that is sent only after its channel was closed by hand has no stream to go
+    /// to. Its sender is told, and it does not end up on the standalone stream.
+    #[tokio::test]
+    async fn response_sent_after_a_manual_close_fails_instead_of_going_to_the_common_stream() {
+        let config = SessionConfig {
+            channel_capacity: 1,
+            ..small_stream_config()
+        };
+        let (_handle, mut worker) = create_local_session("test-session", config);
+        let mut common = worker.establish_common_channel().await.unwrap();
+        let unread = worker.establish_request_wise_channel().await.unwrap();
+        let http_request_id = unread.http_request_id.unwrap();
+        let token = ProgressToken(NumberOrString::Number(9));
+        worker.register_resource(ResourceKey::ProgressToken(token.clone()), http_request_id);
+        let request_id = RequestId::Number(2);
+        worker.register_resource(
+            ResourceKey::McpRequestId(request_id.clone()),
+            http_request_id,
+        );
+        // Something is queued when the channel closes, but not the final response.
+        for n in 0..2 {
+            worker
+                .handle_server_message(progress(&token, n as f64))
+                .await
+                .unwrap();
+        }
+        assert_eq!(worker.tx_router[&http_request_id].tx.pending.len(), 1);
+
+        worker.close_request_wise_channel(http_request_id);
+        let result = worker
+            .handle_server_message(ServerJsonRpcMessage::response(
+                ServerResult::EmptyResult(EmptyResult {}),
+                request_id,
+            ))
+            .await;
+        assert!(
+            matches!(result, Err(SessionError::ChannelClosed(Some(id))) if id == http_request_id),
+            "{result:?}"
+        );
+        assert!(replayed_ids(&mut common).is_empty());
     }
 }
