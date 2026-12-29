@@ -57,16 +57,13 @@ impl TokenStore {
     }
 }
 
-// Extract authorization token
+// Extract authorization token. The scheme name is case-insensitive (RFC 9110
+// section 11.1). The token itself is not.
 fn extract_token(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("Authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|auth_header| {
-            auth_header
-                .strip_prefix("Bearer ")
-                .map(|stripped| stripped.to_string())
-        })
+    let auth_header = headers.get("Authorization")?.to_str().ok()?;
+    let (scheme, token) = auth_header.split_once(' ')?;
+    let token = token.trim_start();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then(|| token.to_string())
 }
 
 // Authorization middleware
@@ -170,4 +167,48 @@ async fn main() -> Result<()> {
         .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::HeaderValue;
+
+    use super::*;
+
+    fn headers(authorization: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "Authorization",
+            HeaderValue::from_str(authorization).unwrap(),
+        );
+        headers
+    }
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive_and_needs_a_token() {
+        for good in ["Bearer abc", "bearer abc", "BEARER abc", "Bearer   abc"] {
+            assert_eq!(
+                extract_token(&headers(good)).as_deref(),
+                Some("abc"),
+                "{good:?}"
+            );
+        }
+        // the token keeps its case
+        assert_eq!(
+            extract_token(&headers("bearer AbC")).as_deref(),
+            Some("AbC")
+        );
+        for bad in ["Bearer", "Bearer ", "Basic abc", "Bearerx abc", "abc"] {
+            assert_eq!(extract_token(&headers(bad)), None, "{bad:?}");
+        }
+        assert_eq!(extract_token(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn only_known_tokens_are_valid() {
+        let store = TokenStore::new();
+        let token = extract_token(&headers("bearer demo-token")).unwrap();
+        assert!(store.is_valid(&token));
+        assert!(!store.is_valid("DEMO-TOKEN"));
+    }
 }

@@ -48,6 +48,7 @@ hyper = { version = "1" }
 hyper-util = { version = "0", features = ["server"] }
 tokio-util = { version = "0.7" }
 url = "2.5"
+sha2 = "0.11"
 
 [dev-dependencies]
 tokio-stream = { version = "0.1" }
