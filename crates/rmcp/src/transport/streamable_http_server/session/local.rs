@@ -38,6 +38,11 @@ pub struct LocalSessionManager {
     pub sessions: tokio::sync::RwLock<HashMap<SessionId, LocalSessionHandle>>,
     pub session_config: SessionConfig,
     event_store: Option<Arc<dyn EventStore>>,
+    /// Ids of ended sessions whose handle was reclaimed by `create_session` before their
+    /// owner's `close_session` ran. `close_session` is id-based, so such an id must not be
+    /// handed to a restored session until that call has arrived and cleared it here.
+    /// Lock order: `sessions` before `retired`.
+    retired: std::sync::Mutex<HashSet<SessionId>>,
 }
 
 impl LocalSessionManager {
@@ -57,6 +62,7 @@ impl LocalSessionManager {
             .read()
             .await
             .get(id)
+            .filter(|handle| !handle.is_terminated())
             .cloned()
             .ok_or_else(|| LocalSessionManagerError::SessionNotFound(id.clone()))
     }
@@ -82,7 +88,22 @@ impl SessionManager for LocalSessionManager {
             self.session_config.clone(),
             self.event_store.clone(),
         );
-        self.sessions.write().await.insert(id.clone(), handle);
+        {
+            let mut sessions = self.sessions.write().await;
+            // Reclaim the handles of sessions whose worker ended on its own (keep-alive,
+            // init timeout, the service finishing), so a manager nobody closes them on does
+            // not keep their channels forever. Their ids stay reserved (see `retired`)
+            // until the owner's `close_session` arrives.
+            let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+            sessions.retain(|id, handle| {
+                let ended = handle.is_terminated();
+                if ended {
+                    retired.insert(id.clone());
+                }
+                !ended
+            });
+            sessions.insert(id.clone(), handle);
+        }
         Ok((id, WorkerTransport::spawn(worker)))
     }
     async fn initialize_session(
@@ -97,6 +118,10 @@ impl SessionManager for LocalSessionManager {
     async fn close_session(&self, id: &SessionId) -> Result<(), Self::Error> {
         let handle = {
             let mut sessions = self.sessions.write().await;
+            self.retired
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
             sessions.remove(id)
         };
         if let Some(handle) = handle {
@@ -110,7 +135,9 @@ impl SessionManager for LocalSessionManager {
     }
     async fn has_session(&self, id: &SessionId) -> Result<bool, Self::Error> {
         let sessions = self.sessions.read().await;
-        Ok(sessions.contains_key(id))
+        Ok(sessions
+            .get(id)
+            .is_some_and(|handle| !handle.is_terminated()))
     }
     fn is_session_gone(&self, error: &Self::Error) -> bool {
         matches!(
@@ -172,8 +199,18 @@ impl SessionManager for LocalSessionManager {
         id: SessionId,
     ) -> Result<RestoreOutcome<Self::Transport>, Self::Error> {
         let mut sessions = self.sessions.write().await;
-        if sessions.contains_key(&id) {
-            // A concurrent request already restored this session.
+        let retired = self
+            .retired
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&id);
+        if retired || sessions.contains_key(&id) {
+            // Either a concurrent request already restored this session, or its worker has
+            // ended and its owner has not run `close_session` yet (the entry is still mapped,
+            // or `create_session` reclaimed it and kept the id in `retired`). That call is
+            // id-based, so replacing the session now would let it remove and close the
+            // restored one. Report it as present; once `close_session` has run, the next
+            // restore rebuilds the session.
             return Ok(RestoreOutcome::AlreadyPresent);
         }
         let (handle, worker) = create_local_session_with_event_store(
@@ -922,6 +959,14 @@ impl LocalSessionHandle {
     /// Get the session id
     pub fn id(&self) -> &SessionId {
         &self.id
+    }
+
+    /// Whether the session worker has ended, so the session can serve no more requests.
+    ///
+    /// A worker ends on its own when the keep-alive or init timeout lapses or the service
+    /// stops, without [`LocalSessionManager::close_session`] being called.
+    pub fn is_terminated(&self) -> bool {
+        self.worker_done.is_cancelled()
     }
 
     /// Close the session. For an initialized session, returns once the session worker has
@@ -2253,5 +2298,201 @@ mod resume_replay_tests {
 
         let mut receiver = worker.establish_common_channel().await.unwrap();
         assert_eq!(replayed_ids(&mut receiver).len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod manager_dead_session_tests {
+    use super::*;
+    use crate::{
+        model::{
+            ClientCapabilities, Implementation, InitializeRequest, InitializeRequestParams,
+            InitializeResult, ProtocolVersion, ServerCapabilities,
+        },
+        transport::{Transport, streamable_http_server::session::SessionManager},
+    };
+
+    const KEEP_ALIVE: Duration = Duration::from_secs(10);
+
+    fn manager() -> LocalSessionManager {
+        LocalSessionManager {
+            session_config: SessionConfig {
+                keep_alive: Some(KEEP_ALIVE),
+                sse_retry: None,
+                ..SessionConfig::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Create and initialize a session through the manager. Returns the id and
+    /// the server-side transport (keep it alive: dropping it ends the session).
+    async fn open_session(
+        manager: &LocalSessionManager,
+    ) -> (SessionId, WorkerTransport<LocalSessionWorker>) {
+        let (id, mut transport) = manager.create_session().await.unwrap();
+        let init = tokio::spawn({
+            let handle = manager.session_handle(&id).await.unwrap();
+            async move {
+                handle
+                    .initialize(ClientJsonRpcMessage::request(
+                        ClientRequest::InitializeRequest(InitializeRequest::new(
+                            InitializeRequestParams::new(
+                                ClientCapabilities::default(),
+                                Implementation::new("test", "1.0"),
+                            ),
+                        )),
+                        RequestId::Number(1),
+                    ))
+                    .await
+            }
+        });
+        transport.receive().await.expect("initialize forwarded");
+        transport
+            .send(ServerJsonRpcMessage::response(
+                crate::model::ServerResult::InitializeResult(
+                    InitializeResult::new(ServerCapabilities::default())
+                        .with_protocol_version(ProtocolVersion::default()),
+                ),
+                RequestId::Number(1),
+            ))
+            .await
+            .unwrap();
+        init.await.unwrap().unwrap();
+        (id, transport)
+    }
+
+    /// Let the idle keep-alive lapse and the worker finish winding down.
+    async fn expire(session: &LocalSessionHandle) {
+        tokio::time::advance(KEEP_ALIVE + Duration::from_secs(1)).await;
+        session.worker_done.cancelled().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_session_is_not_reported_as_present() {
+        let manager = manager();
+        let (id, _transport) = open_session(&manager).await;
+        let handle = manager.session_handle(&id).await.unwrap();
+        expire(&handle).await;
+
+        assert!(!manager.has_session(&id).await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_sessions_do_not_accumulate_in_the_manager() {
+        let manager = manager();
+        let mut transports = Vec::new();
+        let mut handles = Vec::new();
+        for _ in 0..5 {
+            let (id, transport) = open_session(&manager).await;
+            handles.push(manager.session_handle(&id).await.unwrap());
+            transports.push(transport);
+        }
+        for handle in &handles {
+            expire(handle).await;
+        }
+        // Opening another session is the next time the manager runs.
+        let (_live, _transport) = open_session(&manager).await;
+
+        assert_eq!(
+            manager.sessions.read().await.len(),
+            1,
+            "only the live session may remain in the manager"
+        );
+    }
+
+    /// `StreamableHttpService` calls `close_session` for a session after its worker has
+    /// ended, and that call is id-based. A dead handle must therefore stay in the map until
+    /// that cleanup has run: if `restore_session` replaced it first, the late cleanup would
+    /// remove and close the restored session.
+    #[tokio::test(start_paused = true)]
+    async fn restore_does_not_replace_a_dead_handle_ahead_of_its_pending_close() {
+        let manager = manager();
+        let (id, _transport) = open_session(&manager).await;
+        let handle = manager.session_handle(&id).await.unwrap();
+        expire(&handle).await;
+
+        // The old worker's `close_session` has not run yet.
+        let outcome = manager.restore_session(id.clone()).await.unwrap();
+        assert!(
+            matches!(outcome, RestoreOutcome::AlreadyPresent),
+            "the dead handle is still owned by the old worker's cleanup"
+        );
+
+        // The old cleanup runs, then a restore may replace it.
+        manager.close_session(&id).await.unwrap();
+        assert!(!manager.has_session(&id).await.unwrap());
+        let restored = manager.restore_session(id.clone()).await.unwrap();
+        assert!(matches!(restored, RestoreOutcome::Restored(_)));
+        assert!(manager.has_session(&id).await.unwrap());
+    }
+
+    /// The race itself: the pending cleanup of the old worker must never take a session
+    /// restored under the same id with it, whichever order the two run in.
+    #[tokio::test(start_paused = true)]
+    async fn pending_close_of_the_old_worker_cannot_kill_a_restored_session() {
+        let manager = manager();
+        let (id, _transport) = open_session(&manager).await;
+        let handle = manager.session_handle(&id).await.unwrap();
+        expire(&handle).await;
+
+        // Restore first (as a request racing with the old worker's cleanup would) ...
+        let restored = manager.restore_session(id.clone()).await.unwrap();
+        // ... then the old worker's cleanup.
+        manager.close_session(&id).await.unwrap();
+
+        match restored {
+            // Either the restore was refused until the cleanup ran, so nothing is left to
+            // kill, or the restored session must have survived the cleanup.
+            RestoreOutcome::AlreadyPresent => assert!(!manager.has_session(&id).await.unwrap()),
+            RestoreOutcome::Restored(_transport) => {
+                assert!(
+                    manager.has_session(&id).await.unwrap(),
+                    "the old worker's close_session removed the restored session"
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Reclaiming a dead entry in `create_session` must not release its id to a restore
+    /// before the old worker's `close_session` has run (that call is id-based and would
+    /// remove and close the restored session).
+    #[tokio::test(start_paused = true)]
+    async fn reclaiming_a_dead_entry_keeps_its_id_reserved_until_the_pending_close() {
+        let manager = manager();
+        let (a, _transport_a) = open_session(&manager).await;
+        let handle_a = manager.session_handle(&a).await.unwrap();
+        expire(&handle_a).await;
+
+        // An unrelated session is created before A's owner ran `close_session`.
+        let (_b, _transport_b) = open_session(&manager).await;
+
+        // A restore of A must still be refused ...
+        let outcome = manager.restore_session(a.clone()).await.unwrap();
+        assert!(
+            matches!(outcome, RestoreOutcome::AlreadyPresent),
+            "restore replaced a session whose cleanup is still pending"
+        );
+        assert!(!manager.has_session(&a).await.unwrap());
+
+        // ... so the late cleanup has nothing to take down ...
+        manager.close_session(&a).await.unwrap();
+
+        // ... and the id is restorable afterwards, and stays so.
+        let restored = manager.restore_session(a.clone()).await.unwrap();
+        assert!(matches!(restored, RestoreOutcome::Restored(_)));
+        assert!(manager.has_session(&a).await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closed_session_stays_closed_and_live_session_is_unaffected() {
+        let manager = manager();
+        let (live, _live_transport) = open_session(&manager).await;
+        let (closed, _closed_transport) = open_session(&manager).await;
+        manager.close_session(&closed).await.unwrap();
+
+        assert!(!manager.has_session(&closed).await.unwrap());
+        assert!(manager.has_session(&live).await.unwrap());
     }
 }
