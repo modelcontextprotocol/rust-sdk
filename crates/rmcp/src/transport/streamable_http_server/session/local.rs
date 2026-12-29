@@ -531,7 +531,10 @@ impl LocalSessionWorker {
         let (closed_tx, _) = tokio::sync::mpsc::channel(1);
         channel.tx.tx = closed_tx;
         for resource in resources {
-            self.resource_router.remove(&resource);
+            // A newer request may have registered the same progress token since.
+            if self.resource_router.get(&resource) == Some(&http_request_id) {
+                self.resource_router.remove(&resource);
+            }
         }
     }
     fn unregister_resource(&mut self, resource: &ResourceKey) {
@@ -2863,5 +2866,55 @@ mod resume_replay_tests {
             receiver.inner.recv().await.is_none(),
             "the stream ends after the response"
         );
+    }
+
+    /// A final response can complete its request long after the client has started another one
+    /// with the same progress token. The token then belongs to the newer request.
+    #[tokio::test]
+    async fn delayed_completion_keeps_a_progress_token_a_newer_request_registered() {
+        let config = SessionConfig {
+            channel_capacity: 1,
+            ..small_stream_config()
+        };
+        let (_handle, mut worker) = create_local_session("test-session", config);
+        let token = ProgressToken(NumberOrString::Number(9));
+        let token_key = ResourceKey::ProgressToken(token.clone());
+
+        let mut old = worker.establish_request_wise_channel().await.unwrap();
+        let old_id = old.http_request_id.unwrap();
+        let old_request = RequestId::Number(2);
+        let old_request_key = ResourceKey::McpRequestId(old_request.clone());
+        worker.register_resource(old_request_key.clone(), old_id);
+        worker.register_resource(token_key.clone(), old_id);
+        // The progress notification fills the stream, so the final response waits behind it.
+        worker
+            .handle_server_message(progress(&token, 1.0))
+            .await
+            .unwrap();
+        worker
+            .handle_server_message(ServerJsonRpcMessage::response(
+                ServerResult::EmptyResult(EmptyResult {}),
+                old_request,
+            ))
+            .await
+            .unwrap();
+        assert!(worker.tx_router[&old_id].completed_at.is_none());
+
+        let mut new = worker.establish_request_wise_channel().await.unwrap();
+        let new_id = new.http_request_id.unwrap();
+        worker.register_resource(ResourceKey::McpRequestId(RequestId::Number(3)), new_id);
+        worker.register_resource(token_key.clone(), new_id);
+
+        assert_eq!(replayed_ids(&mut old), ["0/0"]);
+        worker.flush(StreamKey::Request(old_id)).await;
+        assert!(worker.tx_router[&old_id].completed_at.is_some());
+        assert!(!worker.resource_router.contains_key(&old_request_key));
+
+        assert_eq!(worker.resource_router.get(&token_key), Some(&new_id));
+        worker
+            .handle_server_message(progress(&token, 2.0))
+            .await
+            .unwrap();
+        assert_eq!(replayed_ids(&mut new), ["0/1"]);
     }
 }
