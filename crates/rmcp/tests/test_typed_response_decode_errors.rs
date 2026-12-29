@@ -406,6 +406,12 @@ fn skills_and_directory_init_result() -> InitializeResult {
     Some("unexpected"),
     "unknown field `unexpected`"
 )]
+#[case::subscribe_unknown_field_next_to_meta(
+    "resources/subscribe",
+    json!({ "_meta": {}, "unexpected": true }),
+    Some("unexpected"),
+    "unknown field `unexpected`"
+)]
 #[case::unsubscribe_unknown_field(
     "resources/unsubscribe",
     json!({ "unexpected": true }),
@@ -633,7 +639,7 @@ async fn subscription_final_response_keeps_the_decode_error() {
                             "io.modelcontextprotocol/subscriptionId": id
                         },
                         "notifications": {
-                            "notifications/tools/list_changed": {}
+                            "toolsListChanged": true
                         }
                     }
                 });
@@ -657,6 +663,7 @@ async fn subscription_final_response_keeps_the_decode_error() {
                     .listen(SubscriptionFilter::builder().tools_list_changed().build())
                     .await
                     .expect("valid acknowledgment should establish the subscription");
+                assert_eq!(sub.acknowledged().tools_list_changed, Some(true));
                 sub.next().await
             };
             let ((), result) = tokio::join!(respond, listen);
@@ -666,6 +673,31 @@ async fn subscription_final_response_keeps_the_decode_error() {
                 None,
                 "resultType",
             );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn subscription_response_before_acknowledgment_keeps_the_decode_error() {
+    LocalSet::new()
+        .run_until(async {
+            let (transport, peer) = tokio::io::duplex(4096);
+            let mut peer = BufReader::new(peer);
+            let client = serve_directly::<RoleClient, _, _, _, _>(
+                (),
+                transport,
+                Some(InitializeResult::default().into()),
+            );
+            let ((), result) = tokio::join!(
+                reply(
+                    &mut peer,
+                    "subscriptions/listen",
+                    json!({ "result": { "extra": true } }),
+                ),
+                client.listen(SubscriptionFilter::builder().tools_list_changed().build()),
+            );
+            let error = result.expect_err("a malformed response should fail");
+            assert_decode_error(&error, "subscriptions/listen", None, "resultType");
         })
         .await;
 }

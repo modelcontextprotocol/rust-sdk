@@ -24,7 +24,7 @@ use crate::{
         CompleteResult, CompletionContext, CompletionInfo, ConstString, CreateMessageRequestMethod,
         CreateTaskResult, DEFAULT_LIST_ALL_MAX_PAGES, DEFAULT_MRTR_MAX_ROUNDS, DiscoverRequest,
         DiscoverRequestMethod, DiscoverRequestParams, DiscoverResult,
-        ElicitationCreateRequestMethod, EmptyResult, ErrorCode, ErrorData, GetExtensions, GetMeta,
+        ElicitationCreateRequestMethod, ErrorCode, ErrorData, GetExtensions, GetMeta,
         GetPromptRequest, GetPromptRequestMethod, GetPromptRequestParams, GetPromptResponse,
         GetPromptResult, GetSkillRequest, GetSkillRequestMethod, GetSkillRequestParams,
         GetSkillResult, GetTaskMethod, GetTaskParams, GetTaskRequest, GetTaskResult,
@@ -1506,7 +1506,7 @@ macro_rules! method {
             if is_empty_result(&result) {
                 Ok(())
             } else {
-                Err(unexpected_typed_result::<EmptyResult>(method, result))
+                Err(unexpected_typed_result::<TaskAckResult>(method, result))
             }
         }
     };
@@ -1630,7 +1630,10 @@ impl Peer<RoleClient> {
                 };
                 match response {
                     Ok(Err(error)) => Err(error),
-                    Ok(Ok(_)) => Err(ServiceError::UnexpectedResponse),
+                    Ok(Ok(result)) => Err(unexpected_typed_result::<SubscriptionsListenResult>(
+                        SubscriptionsListenRequestMethod::VALUE,
+                        result,
+                    )),
                     Err(_) => Err(ServiceError::TransportClosed),
                 }
             }
