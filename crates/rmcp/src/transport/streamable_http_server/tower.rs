@@ -883,9 +883,11 @@ mod standard_header_init_tests {
     use super::*;
     use crate::{
         model::{
-            CallToolRequest, CallToolRequestParams, ClientNotification, CustomRequest,
-            GetPromptRequest, GetPromptRequestParams, GetTaskParams, GetTaskRequest,
-            InitializedNotification, ReadResourceRequest, ReadResourceRequestParams,
+            CallToolRequest, CallToolRequestParams, CancelTaskParams, CancelTaskRequest,
+            ClientNotification, CustomRequest, GetPromptRequest, GetPromptRequestParams,
+            GetTaskParams, GetTaskRequest, InitializedNotification, InputResponses,
+            ReadResourceRequest, ReadResourceRequestParams, Request, SubscribeRequestParams,
+            UnsubscribeRequestParams, UpdateTaskParams, UpdateTaskRequest,
         },
         transport::common::http_header::HEADER_MCP_NAME,
     };
@@ -1040,44 +1042,73 @@ mod standard_header_init_tests {
         assert!(validate_standard_headers(&headers, &msg, |_| Some(Arc::clone(&schema))).is_err());
     }
 
+    fn assert_name_header_enforced(request: ClientRequest, method: &str, name: &str) {
+        let msg = ClientJsonRpcMessage::request(request, RequestId::Number(1));
+        let no_schema = |_: &str| -> Option<Arc<JsonObject>> {
+            panic!("tool_schema must not be called for non-tools/call requests")
+        };
+        // Missing or mismatched Mcp-Name must be rejected, so removing a
+        // name-carrying arm cannot pass silently by skipping the check.
+        assert!(validate_standard_headers(&headers_with(Some(method)), &msg, no_schema).is_err());
+        let mut wrong = headers_with(Some(method));
+        wrong.insert(HEADER_MCP_NAME, http::HeaderValue::from_static("wrong"));
+        assert!(validate_standard_headers(&wrong, &msg, no_schema).is_err());
+
+        let mut headers = headers_with(Some(method));
+        headers.insert(HEADER_MCP_NAME, http::HeaderValue::from_str(name).unwrap());
+        assert!(validate_standard_headers(&headers, &msg, no_schema).is_ok());
+    }
+
     #[test]
     fn name_carrying_and_custom_requests_validate_headers() {
-        let prompt = ClientJsonRpcMessage::request(
+        assert_name_header_enforced(
             ClientRequest::GetPromptRequest(GetPromptRequest::new(GetPromptRequestParams::new(
                 "summarize",
             ))),
-            RequestId::Number(1),
+            "prompts/get",
+            "summarize",
         );
-        let mut headers = headers_with(Some("prompts/get"));
-        assert!(validate_standard_headers(&headers, &prompt, no_tool_schema).is_err());
-        headers.insert(HEADER_MCP_NAME, http::HeaderValue::from_static("summarize"));
-        assert!(
-            validate_standard_headers(&headers, &prompt, |_| {
-                panic!("tool_schema must not be called for non-tools/call requests")
-            })
-            .is_ok()
-        );
-
-        let resource = ClientJsonRpcMessage::request(
+        assert_name_header_enforced(
             ClientRequest::ReadResourceRequest(ReadResourceRequest::new(
                 ReadResourceRequestParams::new("file:///demo.txt"),
             )),
-            RequestId::Number(2),
+            "resources/read",
+            "file:///demo.txt",
         );
-        let mut headers = headers_with(Some("resources/read"));
-        headers.insert(
-            HEADER_MCP_NAME,
-            http::HeaderValue::from_static("file:///demo.txt"),
+        assert_name_header_enforced(
+            ClientRequest::SubscribeRequest(Request::new(SubscribeRequestParams::new(
+                "file:///demo.txt",
+            ))),
+            "resources/subscribe",
+            "file:///demo.txt",
         );
-        assert!(validate_standard_headers(&headers, &resource, no_tool_schema).is_ok());
-
-        let task = ClientJsonRpcMessage::request(
+        assert_name_header_enforced(
+            ClientRequest::UnsubscribeRequest(Request::new(UnsubscribeRequestParams::new(
+                "file:///demo.txt",
+            ))),
+            "resources/unsubscribe",
+            "file:///demo.txt",
+        );
+        assert_name_header_enforced(
             ClientRequest::GetTaskRequest(GetTaskRequest::new(GetTaskParams::new("task-42"))),
-            RequestId::Number(3),
+            "tasks/get",
+            "task-42",
         );
-        let mut headers = headers_with(Some("tasks/get"));
-        headers.insert(HEADER_MCP_NAME, http::HeaderValue::from_static("task-42"));
-        assert!(validate_standard_headers(&headers, &task, no_tool_schema).is_ok());
+        assert_name_header_enforced(
+            ClientRequest::UpdateTaskRequest(UpdateTaskRequest::new(UpdateTaskParams::new(
+                "task-42",
+                InputResponses::new(),
+            ))),
+            "tasks/update",
+            "task-42",
+        );
+        assert_name_header_enforced(
+            ClientRequest::CancelTaskRequest(CancelTaskRequest::new(CancelTaskParams::new(
+                "task-42",
+            ))),
+            "tasks/cancel",
+            "task-42",
+        );
 
         let custom = ClientJsonRpcMessage::request(
             ClientRequest::CustomRequest(CustomRequest::new(
@@ -1218,7 +1249,19 @@ fn validate_standard_headers(
                         .and_then(|p| p.get("arguments"))
                         .and_then(serde_json::Value::as_object),
                 ),
-                _ => (None, None),
+                ClientRequest::PingRequest(_)
+                | ClientRequest::InitializeRequest(_)
+                | ClientRequest::DiscoverRequest(_)
+                | ClientRequest::CompleteRequest(_)
+                | ClientRequest::SetLevelRequest(_)
+                | ClientRequest::ListPromptsRequest(_)
+                | ClientRequest::ListResourcesRequest(_)
+                | ClientRequest::ListResourceTemplatesRequest(_)
+                | ClientRequest::SubscriptionsListenRequest(_)
+                | ClientRequest::ListToolsRequest(_)
+                | ClientRequest::ListSkillsRequest(_)
+                | ClientRequest::GetSkillRequest(_)
+                | ClientRequest::ReadResourceDirectoryRequest(_) => (None, None),
             };
             // For tools/call, look up the tool schema so Mcp-Param-* headers are validated.
             let schema = if method == "tools/call" {

@@ -437,7 +437,7 @@ pub(crate) fn validate_parsed_request_headers(
 ///
 /// Returns `Err(reason)` when a required header is missing or its value does not
 /// match the body; the caller maps this to a JSON-RPC `-32020` error (HTTP 400).
-#[cfg(feature = "server-side-http")]
+#[cfg(all(test, feature = "server-side-http"))]
 pub(crate) fn validate_request_headers(
     headers: &http::HeaderMap,
     request: &Value,
