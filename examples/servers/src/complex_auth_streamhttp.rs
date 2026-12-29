@@ -1033,7 +1033,7 @@ mod tests {
         client_id: &str,
         verifier: Option<&str>,
     ) -> StatusCode {
-        redeem_with(store, code, client_id, Some(REDIRECT), verifier)
+        redeem_with(store, code, Some(client_id), Some(REDIRECT), verifier)
             .await
             .0
     }
@@ -1042,13 +1042,12 @@ mod tests {
     async fn redeem_with(
         store: &Arc<McpOAuthStore>,
         code: &str,
-        client_id: &str,
+        client_id: Option<&str>,
         redirect_uri: Option<&str>,
         verifier: Option<&str>,
     ) -> (StatusCode, String) {
         let mut fields = vec![("grant_type", "authorization_code"), ("code", code)];
-        // an empty client id is left out of the request
-        if !client_id.is_empty() {
+        if let Some(client_id) = client_id {
             fields.push(("client_id", client_id));
         }
         if let Some(redirect_uri) = redirect_uri {
@@ -1154,7 +1153,7 @@ mod tests {
         let attempt = redeem_with(
             &store,
             &code,
-            "mcp-client",
+            Some("mcp-client"),
             Some("http://localhost:8080/other"),
             Some(VERIFIER),
         )
@@ -1171,11 +1170,12 @@ mod tests {
     async fn redirect_uri_may_be_left_out() {
         let store = Arc::new(McpOAuthStore::new());
         let code = issue_code(&store).await;
-        let attempt = redeem_with(&store, &code, "mcp-client", None, Some(VERIFIER)).await;
+        let attempt = redeem_with(&store, &code, Some("mcp-client"), None, Some(VERIFIER)).await;
         assert_eq!(attempt.0, StatusCode::OK);
         // an empty value counts as left out
         let code = issue_code(&store).await;
-        let attempt = redeem_with(&store, &code, "mcp-client", Some(""), Some(VERIFIER)).await;
+        let attempt =
+            redeem_with(&store, &code, Some("mcp-client"), Some(""), Some(VERIFIER)).await;
         assert_eq!(attempt.0, StatusCode::OK);
     }
 
@@ -1270,9 +1270,12 @@ mod tests {
     async fn token_request_needs_a_client_id() {
         let store = Arc::new(McpOAuthStore::new());
         let code = issue_code(&store).await;
-        // neither a client_id field nor an Authorization header
-        let attempt = redeem_with(&store, &code, "", Some(REDIRECT), Some(VERIFIER)).await;
-        assert_eq!(attempt, (StatusCode::BAD_REQUEST, "invalid_request".into()));
+        // neither a client_id field nor an Authorization header, or an empty one
+        for client_id in [None, Some("")] {
+            let attempt =
+                redeem_with(&store, &code, client_id, Some(REDIRECT), Some(VERIFIER)).await;
+            assert_eq!(attempt, (StatusCode::BAD_REQUEST, "invalid_request".into()));
+        }
         // a client that authenticates with HTTP Basic does not repeat the id, and the
         // scheme name is case-insensitive (RFC 9110 section 11.1)
         for authorization in [
@@ -1326,20 +1329,19 @@ mod tests {
         // a 10 character verifier that does match its own challenge
         let short = "short-code";
         let store = Arc::new(McpOAuthStore::new());
+        let code = issue_code(&store).await;
+        let session_id = code.replacen("mcp-code-", "", 1);
         store
-            .create_auth_session(
-                "mcp-client".into(),
-                REDIRECT.into(),
-                pkce_s256_challenge(short),
-                None,
-                None,
-                "short-session".into(),
-            )
-            .await;
+            .auth_sessions
+            .write()
+            .await
+            .get_mut(&session_id)
+            .unwrap()
+            .code_challenge = pkce_s256_challenge(short);
         let attempt = redeem_with(
             &store,
-            "mcp-code-short-session",
-            "mcp-client",
+            &code,
+            Some("mcp-client"),
             Some(REDIRECT),
             Some(short),
         )
