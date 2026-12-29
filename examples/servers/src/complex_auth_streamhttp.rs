@@ -1046,11 +1046,11 @@ mod tests {
         redirect_uri: Option<&str>,
         verifier: Option<&str>,
     ) -> (StatusCode, String) {
-        let mut fields = vec![
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("client_id", client_id),
-        ];
+        let mut fields = vec![("grant_type", "authorization_code"), ("code", code)];
+        // an empty client id is left out of the request
+        if !client_id.is_empty() {
+            fields.push(("client_id", client_id));
+        }
         if let Some(redirect_uri) = redirect_uri {
             fields.push(("redirect_uri", redirect_uri));
         }
@@ -1270,6 +1270,7 @@ mod tests {
     async fn token_request_needs_a_client_id() {
         let store = Arc::new(McpOAuthStore::new());
         let code = issue_code(&store).await;
+        // neither a client_id field nor an Authorization header
         let attempt = redeem_with(&store, &code, "", Some(REDIRECT), Some(VERIFIER)).await;
         assert_eq!(attempt, (StatusCode::BAD_REQUEST, "invalid_request".into()));
         // a client that authenticates with HTTP Basic does not repeat the id, and the
@@ -1318,5 +1319,31 @@ mod tests {
             .await
             .into_response();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn verifier_must_have_the_rfc_7636_form_even_if_it_matches_the_challenge() {
+        // a 10 character verifier that does match its own challenge
+        let short = "short-code";
+        let store = Arc::new(McpOAuthStore::new());
+        store
+            .create_auth_session(
+                "mcp-client".into(),
+                REDIRECT.into(),
+                pkce_s256_challenge(short),
+                None,
+                None,
+                "short-session".into(),
+            )
+            .await;
+        let attempt = redeem_with(
+            &store,
+            "mcp-code-short-session",
+            "mcp-client",
+            Some(REDIRECT),
+            Some(short),
+        )
+        .await;
+        assert_eq!(attempt, (StatusCode::BAD_REQUEST, "invalid_grant".into()));
     }
 }

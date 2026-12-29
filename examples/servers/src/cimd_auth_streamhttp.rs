@@ -585,6 +585,16 @@ async fn token(State(state): State<AppState>, Form(form): Form<TokenRequest>) ->
         }
     };
 
+    // `client_id` is required (RFC 6749 section 4.1.3). A request without it is
+    // malformed, so it does not spend the code.
+    if form.client_id.as_deref().unwrap_or_default().is_empty() {
+        let body = serde_json::json!({
+            "error": "invalid_request",
+            "error_description": "client_id is required",
+        });
+        return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+    }
+
     let record_opt = {
         let mut codes = state.auth_codes.write().await;
         codes.remove(&code)
@@ -863,17 +873,35 @@ mod tests {
         redirect_uri: Option<&str>,
         verifier: Option<&str>,
     ) -> StatusCode {
+        redeem_with(state, Some(client_id), redirect_uri, verifier)
+            .await
+            .0
+    }
+
+    // Returns the status and the `error` field of the response body.
+    async fn redeem_with(
+        state: &AppState,
+        client_id: Option<&str>,
+        redirect_uri: Option<&str>,
+        verifier: Option<&str>,
+    ) -> (StatusCode, String) {
         let form = TokenRequest {
             grant_type: Some("authorization_code".into()),
             code: Some("code-1".into()),
-            client_id: Some(client_id.into()),
+            client_id: client_id.map(Into::into),
             redirect_uri: redirect_uri.map(Into::into),
             code_verifier: verifier.map(Into::into),
         };
-        token(State(state.clone()), Form(form))
+        let response = token(State(state.clone()), Form(form))
             .await
-            .into_response()
-            .status()
+            .into_response();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let error = json["error"].as_str().unwrap_or_default().to_string();
+        (status, error)
     }
 
     #[tokio::test]
@@ -907,8 +935,8 @@ mod tests {
         for (client_id, redirect_uri, verifier) in cases {
             let state = state_with_code().await;
             assert_eq!(
-                redeem(&state, client_id, redirect_uri, verifier).await,
-                StatusCode::BAD_REQUEST
+                redeem_with(&state, Some(client_id), redirect_uri, verifier).await,
+                (StatusCode::BAD_REQUEST, "invalid_grant".to_string())
             );
             assert!(state.access_tokens.read().await.is_empty());
             // the failed attempt used the code up
@@ -982,8 +1010,43 @@ mod tests {
             .unwrap()
             .expires_at = SystemTime::now() - Duration::from_secs(1);
         assert_eq!(
+            redeem_with(&state, Some(CLIENT), Some(REDIRECT), Some(VERIFIER)).await,
+            (StatusCode::BAD_REQUEST, "invalid_grant".to_string())
+        );
+        assert!(state.access_tokens.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_client_id_is_invalid_request_and_keeps_the_code() {
+        let state = state_with_code().await;
+        for client_id in [None, Some("")] {
+            assert_eq!(
+                redeem_with(&state, client_id, Some(REDIRECT), Some(VERIFIER)).await,
+                (StatusCode::BAD_REQUEST, "invalid_request".to_string())
+            );
+        }
+        // the code was not spent
+        assert_eq!(
             redeem(&state, CLIENT, Some(REDIRECT), Some(VERIFIER)).await,
-            StatusCode::BAD_REQUEST
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn verifier_must_have_the_rfc_7636_form_even_if_it_matches_the_challenge() {
+        // a 10 character verifier that does match its own challenge
+        let short = "short-code";
+        let state = state_with_code().await;
+        state
+            .auth_codes
+            .write()
+            .await
+            .get_mut("code-1")
+            .unwrap()
+            .code_challenge = pkce_s256_challenge(short);
+        assert_eq!(
+            redeem_with(&state, Some(CLIENT), Some(REDIRECT), Some(short)).await,
+            (StatusCode::BAD_REQUEST, "invalid_grant".to_string())
         );
         assert!(state.access_tokens.read().await.is_empty());
     }
