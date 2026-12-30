@@ -412,12 +412,16 @@ pub trait CredentialStore: Send + Sync {
 #[derive(Debug, Default, Clone)]
 pub struct InMemoryCredentialStore {
     credentials: Arc<RwLock<Option<StoredCredentials>>>,
+    /// Serializes refreshes between managers that share this store (a clone
+    /// keeps the same lock), so a rotating token endpoint sees one refresh.
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl InMemoryCredentialStore {
     pub fn new() -> Self {
         Self {
             credentials: Arc::new(RwLock::new(None)),
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }
@@ -436,6 +440,11 @@ impl CredentialStore for InMemoryCredentialStore {
     async fn clear(&self) -> Result<(), AuthError> {
         *self.credentials.write().await = None;
         Ok(())
+    }
+
+    async fn acquire_refresh_guard(&self) -> Result<Option<CredentialRefreshGuard>, AuthError> {
+        let guard = Arc::clone(&self.refresh_lock).lock_owned().await;
+        Ok(Some(CredentialRefreshGuard::new(guard)))
     }
 }
 
@@ -3088,7 +3097,9 @@ impl AuthorizationManager {
                     remaining_secs = remaining,
                     "Access token expired or nearly expired, refreshing."
                 );
-                return self.try_refresh_or_reauth().await;
+                return self
+                    .try_refresh_or_reauth_if_stale(creds.access_token().secret())
+                    .await;
             }
         }
 
@@ -3102,8 +3113,25 @@ impl AuthorizationManager {
     /// refresh token or the server rejected it, return `AuthorizationRequired`
     /// so the caller can re-prompt the user. Infrastructure errors (e.g. store
     /// I/O failures, misconfigured client) are propagated as-is.
-    pub(crate) async fn try_refresh_or_reauth(&self) -> Result<String, AuthError> {
-        match self.refresh_token().await {
+    /// Refresh only if the stored token is still `stale_token`.
+    ///
+    /// Several requests can fail against the same expired token, and a server
+    /// that rotates access tokens invalidates each token it replaces. When a
+    /// concurrent caller already refreshed, reuse what it stored instead of
+    /// refreshing again and killing the token the other caller is about to
+    /// retry with.
+    pub(crate) async fn try_refresh_or_reauth_if_stale(
+        &self,
+        stale_token: &str,
+    ) -> Result<String, AuthError> {
+        self.try_refresh_or_reauth_inner(Some(stale_token)).await
+    }
+
+    async fn try_refresh_or_reauth_inner(
+        &self,
+        stale_token: Option<&str>,
+    ) -> Result<String, AuthError> {
+        match self.refresh_token_inner(stale_token).await {
             Ok(new_creds) => {
                 tracing::info!("Refreshed access token.");
                 Ok(new_creds.access_token().secret().to_string())
@@ -3118,6 +3146,13 @@ impl AuthorizationManager {
 
     /// refresh access token
     pub async fn refresh_token(&self) -> Result<OAuthTokenResponse, AuthError> {
+        self.refresh_token_inner(None).await
+    }
+
+    async fn refresh_token_inner(
+        &self,
+        stale_token: Option<&str>,
+    ) -> Result<OAuthTokenResponse, AuthError> {
         let oauth_client = self
             .oauth_client
             .as_ref()
@@ -3157,6 +3192,15 @@ impl AuthorizationManager {
             .token_response
             .as_ref()
             .ok_or(AuthError::AuthorizationRequired)?;
+
+        if let Some(stale) = stale_token
+            && current_credentials.access_token().secret() != stale
+        {
+            tracing::debug!(
+                "credentials changed while waiting for the refresh guard; reusing the stored token"
+            );
+            return Ok(current_credentials.clone());
+        }
 
         let refresh_token = current_credentials
             .refresh_token()
@@ -13451,7 +13495,10 @@ mod tests {
         let manager = manager_with_refresh_error("invalid_grant").await;
         let before = manager.credential_store.load().await.unwrap();
 
-        let err = manager.try_refresh_or_reauth().await.unwrap_err();
+        let err = manager
+            .try_refresh_or_reauth_if_stale("old-token")
+            .await
+            .unwrap_err();
 
         assert!(
             matches!(err, AuthError::AuthorizationRequired),
@@ -13468,7 +13515,10 @@ mod tests {
     async fn temporary_refresh_failure_does_not_require_reauthorization() {
         let manager = manager_with_refresh_error("temporarily_unavailable").await;
 
-        let err = manager.try_refresh_or_reauth().await.unwrap_err();
+        let err = manager
+            .try_refresh_or_reauth_if_stale("old-token")
+            .await
+            .unwrap_err();
 
         assert!(
             matches!(err, AuthError::TokenRefreshFailed(_)),
@@ -15007,5 +15057,84 @@ mod tests {
             .filter_map(|(k, v)| (k == "redirect_uri").then(|| v.into_owned()))
             .collect();
         assert_eq!(token_redirects, vec![configured_callback]);
+    }
+
+    #[tokio::test]
+    async fn stale_refresh_is_coalesced_across_managers_sharing_a_store() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::{Router, body::Body, http::Response, routing::post};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/token",
+            post(move || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "access_token": format!("t{n}"),
+                                "token_type": "Bearer",
+                                "refresh_token": format!("r{n}"),
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let store = InMemoryCredentialStore::new();
+        store
+            .save(StoredCredentials {
+                client_id: "my-client".to_string(),
+                token_response: Some(make_token_response_with_refresh("old-token", "r0")),
+                granted_scopes: vec![],
+                token_received_at: Some(AuthorizationManager::now_epoch_secs()),
+                issuer: Some(format!("http://{addr}/token")),
+            })
+            .await
+            .unwrap();
+
+        let metadata = AuthorizationMetadata {
+            authorization_endpoint: format!("http://{addr}/authorize"),
+            token_endpoint: format!("http://{addr}/token"),
+            ..Default::default()
+        };
+        let mut first = manager_with_metadata(Some(metadata.clone())).await;
+        first.configure_client(test_client_config()).unwrap();
+        first.set_credential_store(store.clone());
+        let mut second = manager_with_metadata(Some(metadata)).await;
+        second.configure_client(test_client_config()).unwrap();
+        second.set_credential_store(store);
+
+        let (a, b) = tokio::join!(
+            first.try_refresh_or_reauth_if_stale("old-token"),
+            second.try_refresh_or_reauth_if_stale("old-token"),
+        );
+
+        assert_eq!(a.unwrap(), "t1");
+        assert_eq!(
+            b.unwrap(),
+            "t1",
+            "the second caller reuses the token the first stored"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "only one refresh may reach a rotating token endpoint"
+        );
+
+        // An explicit refresh still refreshes, even though the stored token changed.
+        first.refresh_token().await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }

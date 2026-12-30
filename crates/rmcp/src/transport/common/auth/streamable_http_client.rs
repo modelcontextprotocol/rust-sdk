@@ -54,7 +54,7 @@ where
                 };
                 let refreshed = {
                     let manager = self.auth_manager.lock().await;
-                    manager.try_refresh_or_reauth().await
+                    manager.try_refresh_or_reauth_if_stale(&sent_token).await
                 };
                 match refreshed {
                     Ok(fresh_token) if fresh_token != sent_token => call(Some(fresh_token)).await,
@@ -568,6 +568,65 @@ mod tests {
         assert!(
             matches!(error, StreamableHttpError::AuthRequired(_)),
             "a definitively rejected refresh token must surface the challenge, got: {error:?}"
+        );
+    }
+
+    /// Another caller already refreshed while this request was in flight: the
+    /// retry uses that stored token and does not refresh (and rotate) again.
+    #[tokio::test]
+    async fn reactive_retry_reuses_a_token_another_caller_stored() {
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(UnreachableTokenEndpoint),
+        )
+        .await
+        .unwrap();
+        manager.set_metadata(AuthorizationMetadata {
+            authorization_endpoint: "https://auth.example.com/authorize".into(),
+            token_endpoint: "https://auth.example.com/token".into(),
+            ..Default::default()
+        });
+        manager.configure_client_id("client").unwrap();
+
+        let mut token_response = OAuthTokenResponse::new(
+            AccessToken::new("new-token".into()),
+            BasicTokenType::Bearer,
+            VendorExtraTokenFields::default(),
+        );
+        token_response.set_refresh_token(Some(RefreshToken::new("stored-refresh".into())));
+        let store = InMemoryCredentialStore::new();
+        store
+            .save(
+                StoredCredentials::new("client".into(), Some(token_response), vec![], None)
+                    .with_issuer(Some("https://auth.example.com/token".into())),
+            )
+            .await
+            .unwrap();
+        manager.set_credential_store(store);
+
+        let seen: Arc<Mutex<Option<Option<String>>>> = Arc::new(Mutex::new(None));
+        let seen_in_call = Arc::clone(&seen);
+        let result = AuthClient::new(reqwest::Client::new(), manager)
+            .call_reacting_to_challenges(Some("stale-token".into()), move |token| {
+                let seen_in_call = Arc::clone(&seen_in_call);
+                async move {
+                    *seen_in_call.lock().unwrap() = Some(token.clone());
+                    if token.as_deref() == Some("new-token") {
+                        Ok("retried")
+                    } else {
+                        Err(StreamableHttpError::AuthRequired(AuthRequiredError::new(
+                            "Bearer".into(),
+                        )))
+                    }
+                }
+            })
+            .await;
+
+        assert_eq!(result.unwrap(), "retried");
+        assert_eq!(
+            seen.lock().unwrap().clone().flatten().as_deref(),
+            Some("new-token"),
+            "the retry must use the token the other caller stored, not the rejected one"
         );
     }
 }
