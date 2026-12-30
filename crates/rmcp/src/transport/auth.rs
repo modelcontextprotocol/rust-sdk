@@ -3109,6 +3109,23 @@ impl AuthorizationManager {
         Ok(creds.access_token().secret().to_string())
     }
 
+    /// True when the token's recorded expiry says it is expired (or within the
+    /// proactive refresh buffer). Missing expiry information counts as "not
+    /// expired", matching [`Self::get_access_token_with_clock`].
+    fn stored_token_expired(
+        credentials: &OAuthTokenResponse,
+        token_received_at: Option<u64>,
+    ) -> bool {
+        let (Some(expires_in), Some(received_at)) = (credentials.expires_in(), token_received_at)
+        else {
+            return false;
+        };
+        let elapsed = Self::now_epoch_secs().saturating_sub(received_at);
+        let remaining = expires_in.as_secs().saturating_sub(elapsed);
+        let buffer = Self::REFRESH_BUFFER_SECS.min(expires_in.as_secs() / 2);
+        remaining < buffer.max(1)
+    }
+
     /// Attempt to refresh the token. If refresh fails because there is no
     /// refresh token or the server rejected it, return `AuthorizationRequired`
     /// so the caller can re-prompt the user. Infrastructure errors (e.g. store
@@ -3195,10 +3212,19 @@ impl AuthorizationManager {
 
         if let Some(stale) = stale_token
             && current_credentials.access_token().secret() != stale
+            && !Self::stored_token_expired(
+                current_credentials,
+                stored_credentials.token_received_at,
+            )
         {
             tracing::debug!(
                 "credentials changed while waiting for the refresh guard; reusing the stored token"
             );
+            // The manager that ran the exchange already updated its scope state;
+            // mirror the stored grant so later scope upgrades start from it too.
+            if !stored_credentials.granted_scopes.is_empty() {
+                *self.current_scopes.write().await = stored_credentials.granted_scopes.clone();
+            }
             return Ok(current_credentials.clone());
         }
 
@@ -15136,5 +15162,76 @@ mod tests {
         // An explicit refresh still refreshes, even though the stored token changed.
         first.refresh_token().await.unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn expired_replacement_token_is_refreshed_not_reused() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::{Router, body::Body, http::Response, routing::post};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/token",
+            post(move || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "access_token": "t1",
+                                "token_type": "Bearer",
+                                "refresh_token": "r1",
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let store = InMemoryCredentialStore::new();
+        store
+            .save(StoredCredentials {
+                client_id: "my-client".to_string(),
+                token_response: Some(make_token_response_with_refresh("stored-token", "r0")),
+                granted_scopes: vec![],
+                // Received two hours ago: the 3600s lifetime has elapsed.
+                token_received_at: Some(
+                    AuthorizationManager::now_epoch_secs().saturating_sub(7200),
+                ),
+                issuer: Some(format!("http://{addr}/token")),
+            })
+            .await
+            .unwrap();
+
+        let metadata = AuthorizationMetadata {
+            authorization_endpoint: format!("http://{addr}/authorize"),
+            token_endpoint: format!("http://{addr}/token"),
+            ..Default::default()
+        };
+        let mut manager = manager_with_metadata(Some(metadata)).await;
+        manager.configure_client(test_client_config()).unwrap();
+        manager.set_credential_store(store);
+
+        // The stored token differs from the one the request sent, but it is
+        // already expired, so it must be refreshed rather than reused.
+        let token = manager
+            .try_refresh_or_reauth_if_stale("old-token")
+            .await
+            .unwrap();
+        assert_eq!(token, "t1");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "an expired replacement token may not be reused"
+        );
     }
 }

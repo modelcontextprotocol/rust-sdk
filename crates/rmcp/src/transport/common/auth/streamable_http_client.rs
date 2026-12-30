@@ -59,7 +59,7 @@ where
                 match refreshed {
                     Ok(fresh_token) if fresh_token != sent_token => call(Some(fresh_token)).await,
                     Ok(_) => Err(StreamableHttpError::AuthRequired(challenge)),
-                    // `try_refresh_or_reauth` already reports the cases that need a
+                    // `try_refresh_or_reauth_if_stale` already reports the cases that need a
                     // new authorization; anything else is retryable or infrastructural.
                     Err(AuthError::AuthorizationRequired) => {
                         debug!("token refresh after server rejection requires authorization");
