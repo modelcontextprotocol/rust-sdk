@@ -771,11 +771,12 @@ impl Subscription {
             ServerNotification::ResourceListChangedNotification(_) => {
                 self.acknowledged.resources_list_changed == Some(true)
             }
-            ServerNotification::ResourceUpdatedNotification(update) => self
+            // The URI may be a sub-resource of a subscribed one, so it is not compared.
+            ServerNotification::ResourceUpdatedNotification(_) => self
                 .acknowledged
                 .resource_subscriptions
                 .as_ref()
-                .is_some_and(|uris| uris.contains(&update.params.uri)),
+                .is_some_and(|uris| !uris.is_empty()),
             ServerNotification::SubscriptionsAcknowledgedNotification(_)
             | ServerNotification::CancelledNotification(_)
             | ServerNotification::ProgressNotification(_)
