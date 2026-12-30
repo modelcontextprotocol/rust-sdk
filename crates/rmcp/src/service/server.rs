@@ -44,6 +44,10 @@ impl ServiceRole for RoleServer {
     type InitializeError = ServerInitializeError;
     const IS_CLIENT: bool = false;
 
+    fn configure_direct_peer(peer: &Peer<Self>, _info: &Self::Info) {
+        peer.start_tool_notifications();
+    }
+
     fn peer_request_method(peer_request: &Self::PeerReq) -> Option<&str> {
         Some(peer_request.method())
     }
@@ -713,6 +717,7 @@ where
                 // Dispatch the request from inside the service loop rather than
                 // inline: its handler may send notifications through `peer`, which
                 // only complete once the loop drains `peer_rx`.
+                peer.start_tool_notifications();
                 return Ok(serve_inner(
                     service,
                     transport,
@@ -837,6 +842,7 @@ where
     // Streamable HTTP has no ordering guarantee between POSTs, and the MCP spec uses
     // SHOULD NOT (not MUST NOT) for pre-initialized messages, so any request arriving
     // before initialized is processed normally.
+    peer.start_tool_notifications();
     Ok(serve_inner(
         service,
         transport,
@@ -986,6 +992,42 @@ macro_rules! method {
 }
 
 impl Peer<RoleServer> {
+    pub(crate) fn queue_tool_list_changed(&self) {
+        if self.tx.is_closed() {
+            tracing::warn!("failed to send tools/list_changed notification: transport closed");
+            return;
+        }
+        self.state.tool_notifications.add_permits(1);
+    }
+
+    pub(crate) fn start_tool_notifications(&self) {
+        spawn_service_task(self.clone().send_tool_notifications());
+    }
+
+    // Changes can arrive before startup, on a different runtime or on a plain
+    // thread. Dispatch on the service executor without waiting for a stalled
+    // transport write to finish before starting the next notification.
+    async fn send_tool_notifications(self) {
+        let mut sends = futures::stream::FuturesUnordered::new();
+        let mut closed = false;
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.tx.closed(), if !closed => closed = true,
+                Some(result) = futures::StreamExt::next(&mut sends), if !sends.is_empty() => {
+                    if let Err(e) = result {
+                        tracing::warn!("failed to send tools/list_changed notification: {e}");
+                    }
+                }
+                Ok(permit) = self.state.tool_notifications.acquire(), if !closed => {
+                    permit.forget();
+                    sends.push(self.notify_tool_list_changed());
+                }
+                else => break,
+            }
+        }
+    }
+
     /// Check if the client supports sampling tools capability.
     pub fn supports_sampling_tools(&self) -> bool {
         if let Some(client_info) = self.peer_info() {

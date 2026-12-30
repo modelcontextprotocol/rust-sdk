@@ -347,18 +347,6 @@ fn test_notifier_batches_merge_and_tracks_disabled_names() {
 }
 
 #[test]
-fn test_notifier_with_disabled_after_registration() {
-    let (notifier, counter) = counter_notifier();
-    let mut router = build_router();
-    router.set_notifier(notifier);
-
-    let router = router.with_disabled("async_function");
-    assert_eq!(counter.load(Ordering::SeqCst), 1);
-    let _ = router.with_disabled("async_function");
-    assert_eq!(counter.load(Ordering::SeqCst), 1);
-}
-
-#[test]
 fn test_notifier_skips_nonexistent_tools() {
     let (notifier, counter) = counter_notifier();
     let mut router = build_router();
@@ -386,10 +374,57 @@ fn test_no_notifier_no_panic() {
 }
 
 #[test]
+fn test_router_builders_are_silent() {
+    let (notifier, counter) = counter_notifier();
+    let mut router = ToolRouter::new();
+    router.set_notifier(notifier);
+
+    let router = router.with_route((async_function_tool_attr(), async_function)) + build_router();
+    assert_eq!(router.list_all().len(), 4);
+    let mut router = router.with_disabled("async_function");
+    assert_eq!(router.list_all().len(), 3);
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+
+    router += ToolRouter::new().with_disabled("async_function2");
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn test_clone_route_changes_require_a_new_notifier() {
+    let (notifier, count) = counter_notifier();
+    let mut router = build_router();
+    router.set_notifier(notifier);
+
+    let mut view = router.clone();
+    view.remove_route("async_function");
+    view.add_route(ToolRoute::new(async_function_tool_attr(), async_function));
+    view.merge(ToolRouter::new().with_disabled("async_function"));
+    view += ToolRouter::new().with_disabled("async_function2");
+    assert_eq!(view.list_all().len(), 2);
+    assert_eq!(router.list_all().len(), 4);
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+
+    let (notifier, view_count) = counter_notifier();
+    view.set_notifier(notifier);
+    view.remove_route("async_method");
+    assert_eq!(view_count.load(Ordering::SeqCst), 1);
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    router.remove_route("async_function");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn test_clone_shares_notifier() {
     let (notifier, counter) = counter_notifier();
     let mut router = build_router();
     router.set_notifier(notifier);
+    let mut view = router.clone().with_disabled("async_function");
+    assert_eq!(view.list_all().len(), 3);
+    view.clear_notifier();
+    view.remove_route("async_function2");
+    view.merge(build_router());
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+
     let mut cloned = router.clone();
 
     assert!(cloned.disable_route("async_function"));

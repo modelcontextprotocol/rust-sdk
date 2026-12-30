@@ -640,6 +640,8 @@ struct PeerState<T, N> {
     responses: std::sync::Mutex<HashMap<RequestId, PendingResponse<T>>>,
     subscription_channels: std::sync::RwLock<SubscriptionChannelMap<N>>,
     timeout_cancellation_semaphore: OnceLock<Arc<Semaphore>>,
+    #[cfg(feature = "server")]
+    tool_notifications: Semaphore,
 }
 
 impl<T, N> PeerState<T, N> {
@@ -648,6 +650,8 @@ impl<T, N> PeerState<T, N> {
             responses: Default::default(),
             subscription_channels: Default::default(),
             timeout_cancellation_semaphore: OnceLock::new(),
+            #[cfg(feature = "server")]
+            tool_notifications: Semaphore::new(0),
         }
     }
 

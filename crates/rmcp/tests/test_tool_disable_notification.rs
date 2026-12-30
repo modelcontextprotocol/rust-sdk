@@ -124,8 +124,9 @@ impl ClientHandler for TestToolClient {
 }
 
 #[tokio::test]
-async fn test_disable_enable_sends_tool_list_changed() {
+async fn test_route_changes_send_tool_list_changed() {
     let server = TestToolServer::new();
+    let router = server.router.clone();
     let trigger_disable = server.trigger_disable.clone();
     let trigger_enable = server.trigger_enable.clone();
 
@@ -160,6 +161,83 @@ async fn test_disable_enable_sends_tool_list_changed() {
     let tools = client_service.peer().list_tools(None).await.unwrap();
     assert_eq!(tools.tools.len(), 2);
 
+    std::thread::spawn(move || router.blocking_write().remove_route("tool_a"))
+        .join()
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), client_notify.notified())
+        .await
+        .expect("timed out waiting for removal from a non-Tokio thread");
+    assert_eq!(notification_count.load(Ordering::SeqCst), 3);
+    let tools = client_service.peer().list_tools(None).await.unwrap();
+    assert_eq!(tools.tools.len(), 1);
+    assert_eq!(tools.tools[0].name, "tool_b");
+
     client_service.cancel().await.unwrap();
     server_handle.abort();
+}
+
+#[test]
+fn test_tool_change_when_initialize_resumes_on_another_runtime() {
+    struct PausedServer {
+        tools: TestToolServer,
+        entered: Arc<Notify>,
+        resume: Arc<Notify>,
+    }
+
+    impl ServerHandler for PausedServer {
+        async fn initialize(
+            &self,
+            request: rmcp::model::InitializeRequestParams,
+            context: rmcp::service::RequestContext<RoleServer>,
+        ) -> Result<rmcp::model::InitializeResult, rmcp::ErrorData> {
+            self.tools
+                .router
+                .write()
+                .await
+                .bind_peer_notifier(&context.peer);
+            self.entered.notify_one();
+            self.resume.notified().await;
+            self.negotiate_initialize(&request)
+        }
+    }
+
+    let entered = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let tools = TestToolServer::new();
+    let router = tools.router.clone();
+    let server = PausedServer {
+        tools,
+        entered: entered.clone(),
+        resume: resume.clone(),
+    };
+    let client = TestToolClient::new();
+    let changed = client.notify.clone();
+    let (a, b) = tokio::io::duplex(4096);
+    let mut handshake = std::pin::pin!(async { tokio::join!(server.serve(a), client.serve(b)) });
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    runtime().block_on(async {
+        tokio::select! {
+            _ = entered.notified() => {}
+            _ = &mut handshake => panic!("initialize did not pause"),
+        }
+    });
+    runtime().block_on(async {
+        // The first runtime is gone and the second has not polled initialize yet.
+        std::thread::spawn(move || router.blocking_write().disable_route("tool_a"))
+            .join()
+            .unwrap();
+        resume.notify_one();
+        let (server, client) = handshake.await;
+        let (server, client) = (server.unwrap(), client.unwrap());
+        tokio::time::timeout(std::time::Duration::from_secs(5), changed.notified())
+            .await
+            .expect("lost notification after switching runtimes");
+        client.cancel().await.unwrap();
+        server.cancel().await.unwrap();
+    });
 }

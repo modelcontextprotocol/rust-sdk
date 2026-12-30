@@ -321,6 +321,15 @@ where
         self
     }
 }
+
+/// A collection of tool routes. A clone has its own routes and inherits the
+/// notifier only for [`enable_route`](Self::enable_route) and
+/// [`disable_route`](Self::disable_route). This lets a `tools/list` handler
+/// add, remove or merge routes on a temporary clone without triggering a refresh.
+///
+/// If a clone becomes the live router, call [`set_notifier`](Self::set_notifier)
+/// or [`bind_peer_notifier`](Self::bind_peer_notifier) on it to announce those
+/// changes too. Use [`clear_notifier`](Self::clear_notifier) to silence all changes.
 #[non_exhaustive]
 pub struct ToolRouter<S> {
     #[allow(clippy::type_complexity)]
@@ -331,6 +340,7 @@ pub struct ToolRouter<S> {
     disabled: std::collections::HashSet<Cow<'static, str>>,
 
     notifier: Option<Arc<dyn Fn() + Send + Sync>>,
+    notify_on_route_changes: bool,
 }
 
 impl<S> std::fmt::Debug for ToolRouter<S> {
@@ -354,6 +364,7 @@ impl<S> Default for ToolRouter<S> {
             transparent_when_not_found: false,
             disabled: std::collections::HashSet::new(),
             notifier: None,
+            notify_on_route_changes: false,
         }
     }
 }
@@ -365,6 +376,7 @@ impl<S> Clone for ToolRouter<S> {
             transparent_when_not_found: self.transparent_when_not_found,
             disabled: self.disabled.clone(),
             notifier: self.notifier.clone(),
+            notify_on_route_changes: false,
         }
     }
 }
@@ -393,7 +405,7 @@ where
     where
         R: IntoToolRoute<S, A>,
     {
-        self.add_route(route.into_tool_route());
+        self.insert_route(route.into_tool_route());
         self
     }
 
@@ -441,7 +453,7 @@ where
     fn insert_route(&mut self, item: ToolRoute<S>) -> bool {
         let new_name = &item.attr.name;
         validate_and_warn_tool_name(new_name);
-        let changed = self.notifier.is_some()
+        let changed = self.notify_on_route_changes
             && !self.disabled.contains(new_name)
             && self
                 .map
@@ -452,13 +464,18 @@ where
     }
 
     pub fn merge(&mut self, other: ToolRouter<S>) {
+        let changed = self.merge_routes(other);
+        self.notify_if_changed(changed);
+    }
+
+    fn merge_routes(&mut self, other: Self) -> bool {
         let mut changed =
-            self.notifier.is_some() && other.disabled.iter().any(|name| self.has_route(name));
+            self.notify_on_route_changes && other.disabled.iter().any(|name| self.has_route(name));
         self.disabled.extend(other.disabled);
         for item in other.map.into_values() {
             changed |= self.insert_route(item);
         }
-        self.notify_if_changed(changed);
+        changed
     }
 
     /// Remove a tool route from the router.
@@ -469,8 +486,11 @@ where
     /// disabled state. To also clear the disabled marker, call
     /// [`enable_route`](Self::enable_route) afterwards.
     pub fn remove_route(&mut self, name: &str) {
-        let removed = self.map.remove(name).is_some();
-        self.notify_if_changed(removed && !self.disabled.contains(name));
+        if let Some(removed) = self.map.remove(name) {
+            self.notify_if_changed(
+                self.notify_on_route_changes && !self.disabled.contains(&removed.attr.name),
+            );
+        }
     }
 
     /// Returns `true` if the tool is registered **and** not currently
@@ -506,37 +526,37 @@ where
         self.map.contains_key(name) && self.disabled.contains(name)
     }
 
-    /// Builder-style variant of [`disable_route`](Self::disable_route).
+    /// Disable a tool without notifying. Use [`disable_route`](Self::disable_route)
+    /// to announce a change to the live router.
     ///
     /// The name is recorded even if no matching route has been added yet,
     /// so it can be called before [`with_route`](Self::with_route) in a
     /// builder chain.
     pub fn with_disabled(mut self, name: impl Into<Cow<'static, str>>) -> Self {
-        self.disable_route(name);
+        self.disabled.insert(name.into());
         self
     }
 
-    /// Install a callback invoked when the visible tool list changes.
+    /// Install a callback invoked once when an in-place operation on this
+    /// router changes the visible tool definitions. This includes `+=`.
+    /// Builders such as [`with_route`](Self::with_route) and
+    /// [`with_disabled`](Self::with_disabled) are silent, as is `+`.
     pub fn set_notifier(&mut self, f: impl Fn() + Send + Sync + 'static) {
         self.notifier = Some(Arc::new(f));
+        self.notify_on_route_changes = true;
     }
 
+    /// Remove the callback from this router without affecting other clones.
     pub fn clear_notifier(&mut self) {
         self.notifier = None;
+        self.notify_on_route_changes = false;
     }
 
     /// Install a notifier that sends `notifications/tools/list_changed`
-    /// via the given peer.
+    /// via the given peer. Changes can come from outside the service runtime.
     pub fn bind_peer_notifier(&mut self, peer: &crate::service::Peer<crate::RoleServer>) {
         let peer = peer.clone();
-        self.set_notifier(move || {
-            let peer = peer.clone();
-            tokio::spawn(async move {
-                if let Err(e) = peer.notify_tool_list_changed().await {
-                    tracing::warn!("failed to send tools/list_changed notification: {e}");
-                }
-            });
-        });
+        self.set_notifier(move || peer.queue_tool_list_changed());
     }
 
     /// Deferred notifier: no-op until the peer slot is filled.
@@ -549,12 +569,7 @@ where
         let slot_clone = peer_slot.clone();
         let notifier = move || {
             if let Some(peer) = slot_clone.get() {
-                let peer = peer.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = peer.notify_tool_list_changed().await {
-                        tracing::warn!("failed to send tools/list_changed notification: {e}");
-                    }
-                });
+                peer.queue_tool_list_changed();
             }
         };
         (notifier, peer_slot)
@@ -617,7 +632,7 @@ where
     type Output = Self;
 
     fn add(mut self, other: ToolRouter<S>) -> Self::Output {
-        self.merge(other);
+        self.merge_routes(other);
         self
     }
 }
