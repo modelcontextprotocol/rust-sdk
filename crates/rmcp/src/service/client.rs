@@ -771,7 +771,9 @@ impl Subscription {
             ServerNotification::ResourceListChangedNotification(_) => {
                 self.acknowledged.resources_list_changed == Some(true)
             }
-            // The URI may be a sub-resource of a subscribed one, so it is not compared.
+            // Any update is accepted once a resource subscription was acknowledged. The
+            // specification lets a server send the URI of a sub-resource, and the client
+            // cannot tell from the URIs alone whether one resource belongs to another.
             ServerNotification::ResourceUpdatedNotification(_) => self
                 .acknowledged
                 .resource_subscriptions
