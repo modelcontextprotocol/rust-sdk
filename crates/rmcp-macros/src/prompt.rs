@@ -3,7 +3,7 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::{Expr, Ident, ImplItemFn, ReturnType, ext::IdentExt};
 
-use crate::common::{extract_doc_line, none_expr};
+use crate::common::{extract_doc_comments, none_expr};
 
 #[derive(FromMeta, Default, Debug)]
 #[darling(default)]
@@ -110,7 +110,7 @@ pub fn prompt(attr: TokenStream, input: TokenStream) -> syn::Result<TokenStream>
     let description = if let Some(description) = attribute.description {
         Some(description.into())
     } else {
-        fn_item.attrs.iter().try_fold(None, extract_doc_line)?
+        extract_doc_comments(&fn_item.attrs)?
     };
     let arguments = arguments_expr;
 

@@ -936,3 +936,109 @@ async fn test_direct_service_tools_call_rejects_explicit_null_arguments_with_inv
 
     assert_null_arguments_rejected(DirectService).await
 }
+
+struct DocCommentServer;
+
+#[tool_router]
+impl DocCommentServer {
+    /// Run a shell command.
+    ///
+    /// Returns stdout. Example:
+    ///
+    /// ```python
+    /// for f in files:
+    ///     print(f)
+    /// ```
+    #[tool]
+    fn run(&self) -> String {
+        String::new()
+    }
+
+    /// Supported modes:
+    ///
+    /// - fast
+    ///   - cached
+    ///   - uncached
+    /// - thorough
+    #[tool]
+    fn nested_list(&self) -> String {
+        String::new()
+    }
+
+    /**
+        Block description.
+
+        ```python
+        for f in files:
+            print(f)
+        ```
+    */
+    #[tool]
+    fn block_doc(&self) -> String {
+        String::new()
+    }
+
+    #[allow(clippy::empty_docs)]
+    ///
+    ///
+    #[tool]
+    fn blank_only_doc(&self) -> String {
+        String::new()
+    }
+
+    /// Intro.
+    ///
+    #[doc = concat!("from ", "macro")]
+    ///
+    /// Outro.
+    #[tool]
+    fn macro_mixed_doc(&self) -> String {
+        String::new()
+    }
+
+    /// First paragraph.
+    ///
+    ///     indented
+    #[tool(description = "Explicit override")]
+    fn explicit_override(&self) -> String {
+        String::new()
+    }
+}
+
+#[test]
+fn test_tool_doc_comments_preserve_blank_lines_and_indentation() {
+    assert_eq!(
+        DocCommentServer::run_tool_attr().description.as_deref(),
+        Some(
+            "Run a shell command.\n\nReturns stdout. Example:\n\n```python\nfor f in files:\n    print(f)\n```"
+        )
+    );
+    assert_eq!(
+        DocCommentServer::nested_list_tool_attr()
+            .description
+            .as_deref(),
+        Some("Supported modes:\n\n- fast\n  - cached\n  - uncached\n- thorough")
+    );
+    assert_eq!(
+        DocCommentServer::block_doc_tool_attr()
+            .description
+            .as_deref(),
+        Some("Block description.\n\n```python\nfor f in files:\n    print(f)\n```")
+    );
+    assert_eq!(
+        DocCommentServer::blank_only_doc_tool_attr().description,
+        None
+    );
+    assert_eq!(
+        DocCommentServer::macro_mixed_doc_tool_attr()
+            .description
+            .as_deref(),
+        Some("Intro.\n\nfrom macro\n\nOutro.")
+    );
+    assert_eq!(
+        DocCommentServer::explicit_override_tool_attr()
+            .description
+            .as_deref(),
+        Some("Explicit override")
+    );
+}
