@@ -3,7 +3,7 @@ use proc_macro2::TokenStream;
 use quote::{ToTokens, format_ident, quote};
 use syn::{Expr, Ident, ImplItemFn, ReturnType, ext::IdentExt, parse_quote};
 
-use crate::common::extract_doc_line;
+use crate::common::extract_doc_comments;
 
 /// Check if a type is Json<T> and extract the inner type T
 fn extract_json_inner_type(ty: &syn::Type) -> Option<&syn::Type> {
@@ -257,7 +257,7 @@ pub fn tool(attr: TokenStream, input: TokenStream) -> syn::Result<TokenStream> {
 
     let description_expr = match attribute.description {
         Some(description) => Some(description.into()),
-        None => fn_item.attrs.iter().try_fold(None, extract_doc_line)?,
+        None => extract_doc_comments(&fn_item.attrs)?,
     };
     let resolved_tool_attr = ResolvedToolAttribute {
         // `unraw` so that `fn r#move` is named `move`, not `r#move`.

@@ -572,3 +572,97 @@ async fn test_prompt_handler_keeps_hand_written_get_prompt() -> anyhow::Result<(
     server_handle.await??;
     Ok(())
 }
+
+struct DocCommentPromptServer;
+
+#[prompt_router]
+impl DocCommentPromptServer {
+    /// Review a change.
+    ///
+    /// Example:
+    ///
+    /// ```python
+    /// for f in files:
+    ///     print(f)
+    /// ```
+    ///
+    /// Checklist:
+    ///
+    /// - correctness
+    ///   - edge cases
+    /// - style
+    #[prompt]
+    async fn review(&self) -> Vec<PromptMessage> {
+        vec![]
+    }
+
+    /**
+        Block prompt description.
+
+            indented example
+    */
+    #[prompt]
+    async fn block_doc(&self) -> Vec<PromptMessage> {
+        vec![]
+    }
+
+    #[allow(clippy::empty_docs)]
+    ///
+    ///
+    #[prompt]
+    async fn blank_only_doc(&self) -> Vec<PromptMessage> {
+        vec![]
+    }
+
+    /// Header.
+    ///
+    #[doc = concat!("macro ", "body")]
+    ///
+    /// Footer.
+    #[prompt]
+    async fn macro_mixed_doc(&self) -> Vec<PromptMessage> {
+        vec![]
+    }
+
+    /// First paragraph.
+    ///
+    ///     indented
+    #[prompt(description = "Explicit prompt override")]
+    async fn explicit_override(&self) -> Vec<PromptMessage> {
+        vec![]
+    }
+}
+
+#[test]
+fn test_prompt_doc_comments_preserve_blank_lines_and_indentation() {
+    assert_eq!(
+        DocCommentPromptServer::review_prompt_attr()
+            .description
+            .as_deref(),
+        Some(
+            "Review a change.\n\nExample:\n\n```python\nfor f in files:\n    print(f)\n```\n\nChecklist:\n\n- correctness\n  - edge cases\n- style"
+        )
+    );
+    assert_eq!(
+        DocCommentPromptServer::block_doc_prompt_attr()
+            .description
+            .as_deref(),
+        Some("Block prompt description.\n\n    indented example")
+    );
+    assert_eq!(
+        DocCommentPromptServer::blank_only_doc_prompt_attr().description,
+        None
+    );
+    assert_eq!(
+        DocCommentPromptServer::macro_mixed_doc_prompt_attr()
+            .description
+            .as_deref(),
+        Some("Header.\n\nmacro body\n\nFooter.")
+    );
+    assert_eq!(
+        DocCommentPromptServer::explicit_override_prompt_attr()
+            .description
+            .as_deref(),
+        Some("Explicit prompt override")
+    );
+}
