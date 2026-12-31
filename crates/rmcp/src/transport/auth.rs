@@ -3141,17 +3141,35 @@ impl AuthorizationManager {
         &self,
         stale_token: &str,
     ) -> Result<String, AuthError> {
+        self.try_refresh_or_reauth_inner(Some(stale_token))
+            .await
+            .map(|(token, _)| token)
+    }
+
+    /// Like [`Self::try_refresh_or_reauth_if_stale`], but also reports whether
+    /// this call exchanged a refresh token (`true`) or reused the token another
+    /// caller stored while waiting for the guard (`false`).
+    ///
+    /// A caller that got its token by reuse has not spent its refresh attempt
+    /// yet, so a retry the server rejects can still be recovered by refreshing
+    /// the rejected replacement.
+    pub(crate) async fn try_refresh_or_reauth_guarded(
+        &self,
+        stale_token: &str,
+    ) -> Result<(String, bool), AuthError> {
         self.try_refresh_or_reauth_inner(Some(stale_token)).await
     }
 
     async fn try_refresh_or_reauth_inner(
         &self,
         stale_token: Option<&str>,
-    ) -> Result<String, AuthError> {
+    ) -> Result<(String, bool), AuthError> {
         match self.refresh_token_inner(stale_token).await {
-            Ok(new_creds) => {
-                tracing::info!("Refreshed access token.");
-                Ok(new_creds.access_token().secret().to_string())
+            Ok((new_creds, refreshed)) => {
+                if refreshed {
+                    tracing::info!("Refreshed access token.");
+                }
+                Ok((new_creds.access_token().secret().to_string(), refreshed))
             }
             Err(e @ (AuthError::AuthorizationRequired | AuthError::TokenRefreshRejected(_))) => {
                 tracing::warn!(error = %e, "Token refresh not possible, re-authorization required.");
@@ -3163,13 +3181,13 @@ impl AuthorizationManager {
 
     /// refresh access token
     pub async fn refresh_token(&self) -> Result<OAuthTokenResponse, AuthError> {
-        self.refresh_token_inner(None).await
+        self.refresh_token_inner(None).await.map(|(creds, _)| creds)
     }
 
     async fn refresh_token_inner(
         &self,
         stale_token: Option<&str>,
-    ) -> Result<OAuthTokenResponse, AuthError> {
+    ) -> Result<(OAuthTokenResponse, bool), AuthError> {
         let oauth_client = self
             .oauth_client
             .as_ref()
@@ -3225,7 +3243,7 @@ impl AuthorizationManager {
             if !stored_credentials.granted_scopes.is_empty() {
                 *self.current_scopes.write().await = stored_credentials.granted_scopes.clone();
             }
-            return Ok(current_credentials.clone());
+            return Ok((current_credentials.clone(), false));
         }
 
         let refresh_token = current_credentials
@@ -3321,7 +3339,7 @@ impl AuthorizationManager {
         };
         self.credential_store.save(stored).await?;
 
-        Ok(token_result)
+        Ok((token_result, true))
     }
 
     /// prepare request, add authorization header

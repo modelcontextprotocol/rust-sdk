@@ -20,8 +20,9 @@ where
     /// - no usable credentials → the request goes out unauthenticated, and a
     ///   401 propagates as [`StreamableHttpError::AuthRequired`] carrying the
     ///   `WWW-Authenticate` challenge for the caller to authorize with;
-    /// - a token the server rejects (e.g. revoked) → one silent refresh, one
-    ///   retry, then the challenge propagates;
+    /// - a token the server rejects (e.g. revoked) → reuse a token another
+    ///   caller refreshed to, or one silent refresh, then one retry; a
+    ///   replacement that is rejected as well propagates the challenge.
     /// - a refresh that fails for any other reason (credential store, network,
     ///   provider) → that error propagates so the caller can retry instead of
     ///   being sent through a new authorization.
@@ -47,26 +48,43 @@ where
         };
         match call(auth_token.clone()).await {
             Err(StreamableHttpError::AuthRequired(challenge)) => {
-                // One silent recovery attempt: refresh the rejected token and
-                // retry only when the refresh actually produced a new one.
-                let Some(sent_token) = auth_token else {
+                let Some(mut rejected) = auth_token else {
                     return Err(StreamableHttpError::AuthRequired(challenge));
                 };
-                let refreshed = {
-                    let manager = self.auth_manager.lock().await;
-                    manager.try_refresh_or_reauth_if_stale(&sent_token).await
-                };
-                match refreshed {
-                    Ok(fresh_token) if fresh_token != sent_token => call(Some(fresh_token)).await,
-                    Ok(_) => Err(StreamableHttpError::AuthRequired(challenge)),
-                    // `try_refresh_or_reauth_if_stale` already reports the cases that need a
-                    // new authorization; anything else is retryable or infrastructural.
-                    Err(AuthError::AuthorizationRequired) => {
-                        debug!("token refresh after server rejection requires authorization");
-                        Err(StreamableHttpError::AuthRequired(challenge))
+                let mut rejected_challenge = challenge;
+                // At most one reuse and one real refresh: a caller that only
+                // reused a token another request stored has not refreshed yet,
+                // so a rejected replacement still gets a real attempt.
+                for attempt in 0..2 {
+                    let (next_token, refreshed) = {
+                        let manager = self.auth_manager.lock().await;
+                        match manager.try_refresh_or_reauth_guarded(&rejected).await {
+                            Ok(outcome) => outcome,
+                            Err(AuthError::AuthorizationRequired) => {
+                                debug!(
+                                    "token refresh after server rejection requires authorization"
+                                );
+                                return Err(StreamableHttpError::AuthRequired(rejected_challenge));
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                    };
+                    if next_token == rejected {
+                        return Err(StreamableHttpError::AuthRequired(rejected_challenge));
                     }
-                    Err(error) => Err(error.into()),
+                    match call(Some(next_token.clone())).await {
+                        Ok(value) => return Ok(value),
+                        Err(StreamableHttpError::AuthRequired(challenge)) => {
+                            if refreshed || attempt == 1 {
+                                return Err(StreamableHttpError::AuthRequired(challenge));
+                            }
+                            rejected = next_token;
+                            rejected_challenge = challenge;
+                        }
+                        Err(other) => return Err(other),
+                    }
                 }
+                unreachable!("the recovery loop returns within two attempts")
             }
             result => result,
         }
@@ -627,6 +645,83 @@ mod tests {
             seen.lock().unwrap().clone().flatten().as_deref(),
             Some("new-token"),
             "the retry must use the token the other caller stored, not the rejected one"
+        );
+    }
+
+    struct FixedTokenEndpoint;
+
+    impl OAuthHttpClient for FixedTokenEndpoint {
+        fn execute(&self, _: OAuthHttpRequest) -> OAuthHttpClientFuture<'_> {
+            Box::pin(async {
+                Ok(oauth2::http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(br#"{"access_token":"refreshed-token","token_type":"Bearer"}"#.to_vec())
+                    .unwrap())
+            })
+        }
+    }
+
+    /// A replacement token the server rejects (revoked before its recorded
+    /// expiry) must not be reused forever: the request still refreshes once.
+    #[tokio::test]
+    async fn reactive_retry_refreshes_a_rejected_replacement_token() {
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(FixedTokenEndpoint),
+        )
+        .await
+        .unwrap();
+        manager.set_metadata(AuthorizationMetadata {
+            authorization_endpoint: "https://auth.example.com/authorize".into(),
+            token_endpoint: "https://auth.example.com/token".into(),
+            ..Default::default()
+        });
+        manager.configure_client_id("client").unwrap();
+
+        let mut token_response = OAuthTokenResponse::new(
+            AccessToken::new("revoked-token".into()),
+            BasicTokenType::Bearer,
+            VendorExtraTokenFields::default(),
+        );
+        token_response.set_refresh_token(Some(RefreshToken::new("stored-refresh".into())));
+        let store = InMemoryCredentialStore::new();
+        store
+            .save(
+                StoredCredentials::new("client".into(), Some(token_response), vec![], None)
+                    .with_issuer(Some("https://auth.example.com/token".into())),
+            )
+            .await
+            .unwrap();
+        manager.set_credential_store(store);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_in_call = Arc::clone(&seen);
+        let result = AuthClient::new(reqwest::Client::new(), manager)
+            .call_reacting_to_challenges(Some("stale-header-token".into()), move |token| {
+                let seen_in_call = Arc::clone(&seen_in_call);
+                async move {
+                    seen_in_call.lock().unwrap().push(token.clone());
+                    if token.as_deref() == Some("refreshed-token") {
+                        Ok("recovered")
+                    } else {
+                        Err(StreamableHttpError::AuthRequired(AuthRequiredError::new(
+                            "Bearer".into(),
+                        )))
+                    }
+                }
+            })
+            .await;
+
+        assert_eq!(result.unwrap(), "recovered");
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [
+                Some("stale-header-token".to_string()),
+                Some("revoked-token".to_string()),
+                Some("refreshed-token".to_string()),
+            ],
+            "the rejected replacement must lead to a refresh, not a permanent challenge"
         );
     }
 }
