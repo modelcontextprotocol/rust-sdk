@@ -20,9 +20,42 @@ use rmcp::{
     service::RequestContext,
     transport::stdio,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::RwLock;
 use tracing_subscriber::{self, EnvFilter};
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PromptList {
+    Text(String),
+    Array(Vec<String>),
+}
+
+impl PromptList {
+    fn into_items(self) -> Vec<String> {
+        match self {
+            Self::Text(text) => text
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            Self::Array(items) => items,
+        }
+    }
+}
+
+fn deserialize_prompt_list<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    PromptList::deserialize(deserializer).map(PromptList::into_items)
+}
+
+fn deserialize_optional_prompt_list<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    Option::<PromptList>::deserialize(deserializer).map(|list| list.map(PromptList::into_items))
+}
 
 /// Arguments for the code review prompt
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -32,7 +65,8 @@ pub struct CodeReviewArgs {
     pub language: String,
     #[schemars(description = "Path to the file or code snippet")]
     pub file_path: String,
-    #[schemars(description = "Focus areas for the review")]
+    #[schemars(description = "Focus areas for the review (comma-separated text)")]
+    #[serde(default, deserialize_with = "deserialize_optional_prompt_list")]
     pub focus_areas: Option<Vec<String>>,
 }
 
@@ -58,7 +92,8 @@ pub struct WritingAssistantArgs {
     pub audience: String,
     #[schemars(description = "Writing tone: 'formal', 'casual', 'technical', etc.")]
     pub tone: Option<String>,
-    #[schemars(description = "Key points to cover")]
+    #[schemars(description = "Key points to cover (comma-separated text)")]
+    #[serde(deserialize_with = "deserialize_prompt_list")]
     pub key_points: Vec<String>,
 }
 
@@ -68,9 +103,11 @@ pub struct WritingAssistantArgs {
 pub struct DebugAssistantArgs {
     #[schemars(description = "Error message or symptom")]
     pub error_message: String,
-    #[schemars(description = "Technology stack involved")]
+    #[schemars(description = "Technology stack involved (comma-separated text)")]
+    #[serde(deserialize_with = "deserialize_prompt_list")]
     pub stack: Vec<String>,
-    #[schemars(description = "Steps already tried")]
+    #[schemars(description = "Steps already tried (comma-separated text)")]
+    #[serde(default, deserialize_with = "deserialize_optional_prompt_list")]
     pub tried_solutions: Option<Vec<String>>,
 }
 
@@ -404,4 +441,73 @@ async fn main() -> Result<()> {
 
     service.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn prompt_lists_accept_text_and_arrays() -> Result<()> {
+        let (server_io, client_io) = tokio::io::duplex(4096);
+        let (server, client) =
+            tokio::join!(PromptServer::new().serve(server_io), ().serve(client_io));
+        let (server, client) = (server?, client?);
+
+        let cases = [
+            (
+                "code_review",
+                json!({"language": "Rust", "file_path": "lib.rs"}),
+                json!({"focus_areas": "correctness, safety"}),
+                json!({"focus_areas": ["correctness", "safety"]}),
+                3,
+            ),
+            (
+                "code_review",
+                json!({"language": "Rust", "file_path": "lib.rs"}),
+                json!({}),
+                json!({"focus_areas": ["correctness", "performance"]}),
+                3,
+            ),
+            (
+                "writing_assistant",
+                json!({"content_type": "blog", "audience": "Rust users"}),
+                json!({"key_points": "ownership, lifetimes"}),
+                json!({"key_points": ["ownership", "lifetimes"]}),
+                7,
+            ),
+            (
+                "debug_assistant",
+                json!({"error_message": "Type mismatch"}),
+                json!({"stack": "Rust, Tokio"}),
+                json!({"stack": ["Rust", "Tokio"]}),
+                3,
+            ),
+            (
+                "debug_assistant",
+                json!({"error_message": "Type mismatch", "stack": ["Rust", "Tokio"]}),
+                json!({"tried_solutions": "read compiler output, checked types"}),
+                json!({"tried_solutions": ["read compiler output", "checked types"]}),
+                5,
+            ),
+        ];
+
+        for (name, common, arguments, array_args, message_count) in cases {
+            let request = |list_args: serde_json::Value| {
+                let mut arguments = common.as_object().unwrap().clone();
+                arguments.extend(list_args.as_object().unwrap().clone());
+                GetPromptRequestParams::new(name).with_arguments(arguments)
+            };
+            let result = client.get_prompt(request(arguments)).await?;
+            let array_result = client.get_prompt(request(array_args)).await?;
+            assert_eq!(result, array_result, "{name}");
+            assert_eq!(result.messages.len(), message_count, "{name}");
+        }
+
+        client.cancel().await?;
+        server.waiting().await?;
+        Ok(())
+    }
 }
