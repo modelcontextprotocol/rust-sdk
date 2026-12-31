@@ -3153,6 +3153,7 @@ impl AuthorizationManager {
     /// A caller that got its token by reuse has not spent its refresh attempt
     /// yet, so a retry the server rejects can still be recovered by refreshing
     /// the rejected replacement.
+    #[cfg(feature = "transport-streamable-http-client")]
     pub(crate) async fn try_refresh_or_reauth_guarded(
         &self,
         stale_token: &str,
