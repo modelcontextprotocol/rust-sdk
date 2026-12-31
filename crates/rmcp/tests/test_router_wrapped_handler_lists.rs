@@ -49,7 +49,14 @@ impl ServerHandler for PromptHandler {
 struct PaginatedPromptHandler;
 impl ServerHandler for PaginatedPromptHandler {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_prompts().build())
+        ServerHandler::get_info(&DefaultDeclared)
+    }
+    async fn list_tools(
+        &self,
+        req: Option<PaginatedRequestParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        NonPaginatedToolHandler.list_tools(req, ctx).await
     }
     async fn list_prompts(
         &self,
@@ -74,7 +81,14 @@ impl ServerHandler for PaginatedPromptHandler {
 struct PaginatedToolHandler;
 impl ServerHandler for PaginatedToolHandler {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        ServerHandler::get_info(&DefaultDeclared)
+    }
+    async fn list_prompts(
+        &self,
+        req: Option<PaginatedRequestParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, McpError> {
+        NonPaginatedPromptHandler.list_prompts(req, ctx).await
     }
     async fn list_tools(
         &self,
@@ -307,6 +321,30 @@ async fn router_rejects_unissued_cursor_on_non_paginating_handler_tools() {
     let mut r = Router::new(NonPaginatedToolHandler).with_tool(mk_tool_route("routed", "r"));
     r.tool_router.transparent_when_not_found = true;
     let c = connect(r).await;
+    assert_eq!(
+        err_code(c.list_tools(bad_cursor()).await),
+        ErrorCode::INVALID_PARAMS
+    );
+}
+
+#[tokio::test]
+async fn router_rejects_unissued_prompt_cursor_after_tool_pagination() {
+    let mut r = Router::new(PaginatedToolHandler).with_prompt(mk_route("routed", "r", "r"));
+    r.tool_router.transparent_when_not_found = true;
+    let c = connect(r).await;
+    assert!(c.list_tools(None).await.unwrap().next_cursor.is_some());
+    assert_eq!(
+        err_code(c.list_prompts(bad_cursor()).await),
+        ErrorCode::INVALID_PARAMS
+    );
+}
+
+#[tokio::test]
+async fn router_rejects_unissued_tool_cursor_after_prompt_pagination() {
+    let mut r = Router::new(PaginatedPromptHandler).with_tool(mk_tool_route("routed", "r"));
+    r.tool_router.transparent_when_not_found = true;
+    let c = connect(r).await;
+    assert!(c.list_prompts(None).await.unwrap().next_cursor.is_some());
     assert_eq!(
         err_code(c.list_tools(bad_cursor()).await),
         ErrorCode::INVALID_PARAMS
