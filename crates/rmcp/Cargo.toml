@@ -135,7 +135,7 @@ chrono = { version = "0.4.38", optional = true, default-features = false, featur
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation"], optional = true }
+windows-sys = { version = "0.101", features = ["Win32_Foundation"], optional = true }
 
 [features]
 default = ["base64", "chrono", "macros", "server", "skill-digest"]
