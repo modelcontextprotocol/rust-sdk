@@ -728,8 +728,11 @@ impl LocalSessionWorker {
                     .ok_or(SessionError::ChannelClosed(Some(http_request_id)))?;
                 let is_completed = request_wise.completed_at.is_some();
                 let (tx, rx) = tokio::sync::mpsc::channel(self.session_config.channel_capacity);
-                request_wise.tx.tx = tx;
-                request_wise.tx.sync(last_event_id.next_index()).await?;
+                let previous_tx = std::mem::replace(&mut request_wise.tx.tx, tx);
+                if let Err(error) = request_wise.tx.sync(last_event_id.next_index()).await {
+                    request_wise.tx.tx = previous_tx;
+                    return Err(error);
+                }
                 if is_completed {
                     // Drop the sender after replaying so the stream ends
                     // instead of hanging indefinitely.
@@ -2134,7 +2137,10 @@ mod completed_channel_resume_tests {
 #[cfg(test)]
 mod resume_replay_tests {
     use super::*;
-    use crate::model::{NumberOrString, ProgressNotification, ToolListChangedNotification};
+    use crate::model::{
+        EmptyResult, NumberOrString, ProgressNotification, ServerResult,
+        ToolListChangedNotification,
+    };
 
     /// Takes what a resume has replayed. `sync` sends before `resume` returns,
     /// so nothing is still on its way when this runs.
@@ -2201,6 +2207,40 @@ mod resume_replay_tests {
         // Only the priming event `0/0` exists.
         let result = worker.resume("1/0".parse().unwrap()).await;
         assert!(matches!(result, Err(SessionError::InvalidEventId)));
+    }
+
+    #[tokio::test]
+    async fn rejected_request_wise_resume_preserves_active_stream() {
+        let (_handle, mut worker) = create_local_session("test-session", SessionConfig::default());
+        let mut receiver = worker.establish_request_wise_channel().await.unwrap();
+        let http_request_id = receiver.http_request_id.unwrap();
+        let req_id = RequestId::Number(7);
+        let token = ProgressToken(NumberOrString::Number(9));
+        worker.register_resource(ResourceKey::McpRequestId(req_id.clone()), http_request_id);
+        worker.register_resource(ResourceKey::ProgressToken(token.clone()), http_request_id);
+
+        worker
+            .handle_server_message(progress(&token, 1.0))
+            .await
+            .unwrap();
+        assert_eq!(replayed_ids(&mut receiver), ["0/0", "1/0"]);
+
+        // Out-of-range Last-Event-ID is rejected and must not detach the live stream.
+        let err = worker.resume("99/0".parse().unwrap()).await;
+        assert!(matches!(err, Err(SessionError::InvalidEventId)));
+
+        worker
+            .handle_server_message(progress(&token, 2.0))
+            .await
+            .unwrap();
+        worker
+            .handle_server_message(ServerJsonRpcMessage::response(
+                ServerResult::EmptyResult(EmptyResult {}),
+                req_id,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(replayed_ids(&mut receiver), ["2/0", "3/0"]);
     }
 
     #[tokio::test]
