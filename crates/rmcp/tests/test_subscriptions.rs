@@ -18,7 +18,8 @@ use rmcp::{
     ClientHandler, ClientServiceExt, ServerHandler, ServiceExt,
     model::{
         ClientNotification, ClientRequest, DiscoverResult, GetMeta, Implementation,
-        NotificationMetaObject, PromptListChangedNotification, ProtocolVersion, ServerCapabilities,
+        NotificationMetaObject, PromptListChangedNotification, ProtocolVersion,
+        ResourceUpdatedNotification, ResourceUpdatedNotificationParam, ServerCapabilities,
         ServerConfig, ServerNotification, ServerResult, SubscriptionFilter,
         SubscriptionsAcknowledgedNotification, SubscriptionsAcknowledgedNotificationParams,
         SubscriptionsListenResult,
@@ -151,6 +152,45 @@ impl ServerHandler for ResourceSubscriptionServer {
                 "notifications/resources/updated"
             ))
         ));
+        Ok(())
+    }
+}
+
+/// Sends through the peer because the sink only accepts the exact subscribed URI.
+struct SubResourceServer;
+
+impl ServerHandler for SubResourceServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_resources()
+                .enable_resources_subscribe()
+                .build(),
+        )
+    }
+
+    fn accepted_subscription_filter(
+        &self,
+        requested: &SubscriptionFilter,
+    ) -> Option<SubscriptionFilter> {
+        Some(requested.clone())
+    }
+
+    async fn listen(&self, context: SubscriptionContext) -> Result<(), rmcp::ErrorData> {
+        for uri in ["file:///project/config.json", "file:///project"] {
+            let mut notification = ServerNotification::ResourceUpdatedNotification(
+                ResourceUpdatedNotification::new(ResourceUpdatedNotificationParam::new(uri)),
+            );
+            notification
+                .get_meta_mut()
+                .set_subscription_id(context.sink().id().clone());
+            context
+                .request_context()
+                .peer
+                .send_notification(notification)
+                .await
+                .expect("send resource update");
+        }
         Ok(())
     }
 }
@@ -560,7 +600,7 @@ async fn stdio_cancellation_sends_cancelled_for_the_listen_request() -> anyhow::
 }
 
 #[tokio::test]
-async fn resource_updates_are_filtered_by_exact_uri_membership() -> anyhow::Result<()> {
+async fn sink_rejects_resource_updates_for_other_uris() -> anyhow::Result<()> {
     let client = modern_client(ResourceSubscriptionServer).await?;
     let mut subscription = client
         .listen(
@@ -576,6 +616,56 @@ async fn resource_updates_are_filtered_by_exact_uri_membership() -> anyhow::Resu
     };
     assert_eq!(update.params.uri, "file:///accepted");
     assert!(subscription.next().await?.is_none());
+
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sub_resource_update_keeps_the_subscription_open() -> anyhow::Result<()> {
+    let client = modern_client(SubResourceServer).await?;
+    let mut subscription = client
+        .listen(
+            SubscriptionFilter::builder()
+                .resource_subscription("file:///project")
+                .build(),
+        )
+        .await?;
+
+    assert_eq!(
+        subscription.acknowledged().resource_subscriptions,
+        Some(vec!["file:///project".to_owned()])
+    );
+
+    for expected in ["file:///project/config.json", "file:///project"] {
+        let notification = subscription.next().await?.expect("resource update");
+        let ServerNotification::ResourceUpdatedNotification(update) = notification else {
+            panic!("expected resource update");
+        };
+        assert_eq!(update.params.uri, expected);
+    }
+    assert!(subscription.next().await?.is_none());
+    assert!(matches!(
+        subscription.end(),
+        Some(SubscriptionEnd::Graceful(_))
+    ));
+
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_rejects_resource_updates_without_a_resource_subscription() -> anyhow::Result<()> {
+    let client = modern_client(SubResourceServer).await?;
+    let mut subscription = client
+        .listen(SubscriptionFilter::builder().tools_list_changed().build())
+        .await?;
+
+    assert!(matches!(
+        subscription.next().await,
+        Err(rmcp::ServiceError::UnexpectedResponse)
+    ));
+    assert!(matches!(subscription.end(), Some(SubscriptionEnd::Abrupt)));
 
     client.cancel().await?;
     Ok(())
