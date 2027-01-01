@@ -600,7 +600,7 @@ async fn stdio_cancellation_sends_cancelled_for_the_listen_request() -> anyhow::
 }
 
 #[tokio::test]
-async fn resource_updates_are_filtered_by_exact_uri_membership() -> anyhow::Result<()> {
+async fn sink_rejects_resource_updates_for_other_uris() -> anyhow::Result<()> {
     let client = modern_client(ResourceSubscriptionServer).await?;
     let mut subscription = client
         .listen(
