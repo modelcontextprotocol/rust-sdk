@@ -3239,9 +3239,14 @@ impl AuthorizationManager {
             tracing::debug!(
                 "credentials changed while waiting for the refresh guard; reusing the stored token"
             );
-            // The manager that ran the exchange already updated its scope state;
-            // mirror the stored grant so later scope upgrades start from it too.
-            if !stored_credentials.granted_scopes.is_empty() {
+            // The manager that ran the exchange already updated its scope state.
+            // Mirror the scopes the stored access token was actually issued with
+            // (a narrowed refresh keeps the wider original grant only for future
+            // refresh requests), falling back to the grant when it is unrecorded.
+            if let Some(scopes) = current_credentials.scopes() {
+                *self.current_scopes.write().await =
+                    scopes.iter().map(|s| s.as_ref().to_string()).collect();
+            } else if !stored_credentials.granted_scopes.is_empty() {
                 *self.current_scopes.write().await = stored_credentials.granted_scopes.clone();
             }
             return Ok((current_credentials.clone(), false));
@@ -15251,6 +15256,78 @@ mod tests {
             hits.load(Ordering::SeqCst),
             1,
             "an expired replacement token may not be reused"
+        );
+    }
+
+    #[tokio::test]
+    async fn reused_narrowed_token_mirrors_issued_scopes_not_original_grant() {
+        use oauth2::{RefreshToken, Scope};
+
+        let mut stored_token = make_token_response("stored-token", Some(3600));
+        stored_token.set_scopes(Some(vec![Scope::new("read".to_string())]));
+        stored_token.set_refresh_token(Some(RefreshToken::new("r0".to_string())));
+
+        let store = InMemoryCredentialStore::new();
+        store
+            .save(StoredCredentials {
+                client_id: "my-client".to_string(),
+                token_response: Some(stored_token),
+                granted_scopes: vec!["read".to_string(), "write".to_string()],
+                token_received_at: Some(AuthorizationManager::now_epoch_secs()),
+                issuer: Some("http://127.0.0.1:1/token".to_string()),
+            })
+            .await
+            .unwrap();
+        let metadata = AuthorizationMetadata {
+            authorization_endpoint: "http://127.0.0.1:1/authorize".to_string(),
+            token_endpoint: "http://127.0.0.1:1/token".to_string(),
+            ..Default::default()
+        };
+        let mut manager = manager_with_metadata(Some(metadata)).await;
+        manager.configure_client(test_client_config()).unwrap();
+        manager.set_credential_store(store);
+
+        let token = manager
+            .try_refresh_or_reauth_if_stale("old-token")
+            .await
+            .unwrap();
+        assert_eq!(token, "stored-token");
+        assert_eq!(
+            manager.get_current_scopes().await,
+            vec!["read".to_string()],
+            "reuse must mirror the issued access-token scopes, not the wider grant"
+        );
+    }
+
+    #[tokio::test]
+    async fn reused_token_without_scope_keeps_stored_grant() {
+        let store = InMemoryCredentialStore::new();
+        store
+            .save(StoredCredentials {
+                client_id: "my-client".to_string(),
+                token_response: Some(make_token_response_with_refresh("stored-token", "r0")),
+                granted_scopes: vec!["read".to_string(), "write".to_string()],
+                token_received_at: Some(AuthorizationManager::now_epoch_secs()),
+                issuer: Some("http://127.0.0.1:1/token".to_string()),
+            })
+            .await
+            .unwrap();
+        let metadata = AuthorizationMetadata {
+            authorization_endpoint: "http://127.0.0.1:1/authorize".to_string(),
+            token_endpoint: "http://127.0.0.1:1/token".to_string(),
+            ..Default::default()
+        };
+        let mut manager = manager_with_metadata(Some(metadata)).await;
+        manager.configure_client(test_client_config()).unwrap();
+        manager.set_credential_store(store);
+
+        manager
+            .try_refresh_or_reauth_if_stale("old-token")
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.get_current_scopes().await,
+            vec!["read".to_string(), "write".to_string()]
         );
     }
 }
