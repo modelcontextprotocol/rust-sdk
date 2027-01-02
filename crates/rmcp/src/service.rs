@@ -641,7 +641,7 @@ struct PeerState<T, N> {
     subscription_channels: std::sync::RwLock<SubscriptionChannelMap<N>>,
     timeout_cancellation_semaphore: OnceLock<Arc<Semaphore>>,
     #[cfg(feature = "server")]
-    tool_notifications: Semaphore,
+    tool_notifications: tokio::sync::Notify,
 }
 
 impl<T, N> PeerState<T, N> {
@@ -651,7 +651,7 @@ impl<T, N> PeerState<T, N> {
             subscription_channels: Default::default(),
             timeout_cancellation_semaphore: OnceLock::new(),
             #[cfg(feature = "server")]
-            tool_notifications: Semaphore::new(0),
+            tool_notifications: tokio::sync::Notify::new(),
         }
     }
 

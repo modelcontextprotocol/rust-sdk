@@ -997,17 +997,17 @@ impl Peer<RoleServer> {
             tracing::warn!("failed to send tools/list_changed notification: transport closed");
             return;
         }
-        self.state.tool_notifications.add_permits(1);
+        self.state.tool_notifications.notify_one();
     }
 
     pub(crate) fn start_tool_notifications(&self) {
         spawn_service_task(self.clone().send_tool_notifications());
     }
 
-    // Changes can arrive before startup, on a different runtime or on a plain
-    // thread. Dispatch on the service executor without waiting for a stalled
-    // transport write to finish before starting the next notification.
+    // Let a second refresh through if one write stalls. While both are in
+    // flight, Notify remembers one more refresh for all subsequent changes.
     async fn send_tool_notifications(self) {
+        const MAX_IN_FLIGHT: usize = 2;
         let mut sends = futures::stream::FuturesUnordered::new();
         let mut closed = false;
         loop {
@@ -1019,8 +1019,7 @@ impl Peer<RoleServer> {
                         tracing::warn!("failed to send tools/list_changed notification: {e}");
                     }
                 }
-                Ok(permit) = self.state.tool_notifications.acquire(), if !closed => {
-                    permit.forget();
+                _ = self.state.tool_notifications.notified(), if !closed && sends.len() < MAX_IN_FLIGHT => {
                     sends.push(self.notify_tool_list_changed());
                 }
                 else => break,
@@ -1575,5 +1574,31 @@ impl Peer<RoleServer> {
             .await?
             .action;
         Ok(action)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stalled_tool_notifications_keep_one_pending_refresh() {
+        let (peer, mut rx) =
+            Peer::<RoleServer>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        let mut worker = std::pin::pin!(peer.clone().send_tool_notifications());
+        for _ in 0..32 {
+            peer.queue_tool_list_changed();
+            assert!(futures::poll!(&mut worker).is_pending());
+        }
+        assert_eq!(rx.len(), 2);
+
+        for remaining in [2, 1, 0] {
+            let PeerSinkMessage::Notification { responder, .. } = rx.try_recv().unwrap() else {
+                panic!("expected a notification");
+            };
+            responder.send(Ok(())).unwrap();
+            assert!(futures::poll!(&mut worker).is_pending());
+            assert_eq!(rx.len(), remaining);
+        }
     }
 }

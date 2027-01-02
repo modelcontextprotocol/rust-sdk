@@ -501,6 +501,7 @@ where
 
     /// Disable a tool by name. Hidden from `list_all`, `get`, rejected by
     /// `call`. Re-enable with [`enable_route`](Self::enable_route).
+    /// For compatibility, clones still notify when disabling a visible tool.
     ///
     /// Returns `true` if the name was newly added to the disabled set.
     /// The name is recorded even if no matching route exists yet, so routes
@@ -513,6 +514,7 @@ where
 
     /// Re-enable a previously disabled tool. Returns `true` if the name
     /// was in the disabled set.
+    /// For compatibility, clones still notify when a tool becomes visible again.
     pub fn enable_route(&mut self, name: &str) -> bool {
         let removed = self.disabled.remove(name);
         self.notify_if_changed(removed && self.map.contains_key(name));
@@ -554,6 +556,7 @@ where
 
     /// Install a notifier that sends `notifications/tools/list_changed`
     /// via the given peer. Changes can come from outside the service runtime.
+    /// The peer may combine multiple pending changes into one notification.
     pub fn bind_peer_notifier(&mut self, peer: &crate::service::Peer<crate::RoleServer>) {
         let peer = peer.clone();
         self.set_notifier(move || peer.queue_tool_list_changed());
