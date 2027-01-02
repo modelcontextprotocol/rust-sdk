@@ -41,6 +41,10 @@ impl<S> Router<S>
 where
     S: ServerHandler,
 {
+    /// Create a router that announces visible tool changes after initialization.
+    /// If you replace `tool_router` with a clone, call
+    /// [`bind_peer_notifier`](tool::ToolRouter::bind_peer_notifier) on the clone
+    /// to announce additions, removals and merges.
     pub fn new(service: S) -> Self {
         let (notifier, peer_slot) = tool::ToolRouter::<S>::deferred_peer_notifier();
         let mut tool_router = tool::ToolRouter::new();
@@ -87,7 +91,7 @@ where
     /// Adds the capabilities the router serves to `initialize` and `get_info`.
     ///
     /// `tools.listChanged` is forced on because the notifier installed by
-    /// `Router::new` announces every tool route that is enabled or disabled.
+    /// `Router::new` announces changes to the visible tool definitions.
     fn add_router_capabilities(&self, capabilities: &mut ServerCapabilities) {
         self.add_router_discover_capabilities(capabilities);
         capabilities
@@ -343,28 +347,31 @@ mod tests {
     struct DummyHandler;
     impl ServerHandler for DummyHandler {}
 
-    async fn recv_notification(
+    async fn recv_tool_change(
         rx: &mut tokio::sync::mpsc::Receiver<PeerSinkMessage<RoleServer>>,
-    ) -> ServerNotification {
+    ) -> tokio::sync::oneshot::Sender<Result<(), crate::service::ServiceError>> {
         let msg = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
             .await
             .expect("timed out")
             .expect("channel closed");
         match msg {
             PeerSinkMessage::Notification {
-                notification,
+                notification: ServerNotification::ToolListChangedNotification(_),
                 responder,
                 ..
-            } => {
-                let _ = responder.send(Ok(()));
-                notification
-            }
+            } => responder,
             other => panic!("expected notification, got {other:?}"),
         }
     }
 
     #[tokio::test]
     async fn test_router_deferred_notifier_e2e() {
+        tokio::task::LocalSet::new()
+            .run_until(check_deferred_notifier())
+            .await;
+    }
+
+    async fn check_deferred_notifier() {
         let mut router = Router::new(DummyHandler).with_tool(tool::ToolRoute::new_dyn(
             Tool::new("my_tool", "test", Arc::new(Default::default())),
             |_ctx| Box::pin(async { Ok(CallToolResult::default().into()) }),
@@ -373,6 +380,7 @@ mod tests {
         let id_provider: Arc<dyn RequestIdProvider> =
             Arc::new(AtomicU32RequestIdProvider::default());
         let (peer, mut rx) = Peer::<RoleServer>::new(id_provider, None);
+        peer.start_tool_notifications();
 
         let context = crate::service::NotificationContext {
             peer: peer.clone(),
@@ -388,16 +396,13 @@ mod tests {
             .unwrap();
 
         router.tool_router.disable_route("my_tool");
-        assert!(matches!(
-            recv_notification(&mut rx).await,
-            ServerNotification::ToolListChangedNotification(_)
-        ));
+        let first = recv_tool_change(&mut rx).await;
 
+        // A stalled write must not prevent the next change from being sent.
         router.tool_router.enable_route("my_tool");
-        assert!(matches!(
-            recv_notification(&mut rx).await,
-            ServerNotification::ToolListChangedNotification(_)
-        ));
+        let second = recv_tool_change(&mut rx).await;
+        second.send(Ok(())).unwrap();
+        first.send(Ok(())).unwrap();
     }
 
     #[cfg(all(feature = "client", not(feature = "local")))]
